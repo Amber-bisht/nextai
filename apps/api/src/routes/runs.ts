@@ -3,6 +3,7 @@ import { streamSSE } from "hono/streaming";
 import { z } from "zod";
 import { MultiModelRouter } from "../harness/router";
 import {
+  AppSpecSchema,
   HarnessRunner,
   type RunEvent,
   type RunState,
@@ -40,12 +41,22 @@ const CreateRunSchema = z.object({
   envVars: z.record(z.string()).optional(),
   assets: z.array(UploadedAssetSchema).max(5).optional(),
   confirmDestructive: z.boolean().optional(),
+  requirePlanApproval: z.boolean().optional(),
   interactiveMode: z.boolean().optional(),
 });
 
 const ConfirmSchema = z.object({
   confirmed: z.boolean(),
   confirmationPhrase: z.string().optional(),
+});
+
+const ApprovePlanSchema = z.object({
+  approved: z.boolean(),
+  appSpec: AppSpecSchema.optional(),
+});
+
+const ReplanSchema = z.object({
+  feedback: z.string().min(2).max(2000),
 });
 
 const ResumeClarifySchema = z.object({
@@ -120,6 +131,8 @@ function launchRunExecution(
     supabaseToken?: string;
     clarificationAnswers?: Record<string, string>;
     confirmDestructive?: boolean;
+    requirePlanApproval?: boolean;
+    planApproved?: boolean;
     interactiveMode?: boolean;
     existingState?: RunState;
   },
@@ -140,6 +153,8 @@ function launchRunExecution(
       supabaseToken: params.supabaseToken,
       clarificationAnswers: params.clarificationAnswers,
       confirmDestructive: params.confirmDestructive,
+      requirePlanApproval: params.requirePlanApproval,
+      planApproved: params.planApproved,
       interactiveMode: params.interactiveMode,
       existingState: params.existingState,
       onEvent: (evt, state) => {
@@ -172,6 +187,7 @@ export async function startHarnessRun(params: {
   envVars?: Record<string, string>;
   assets?: UploadedAsset[];
   confirmDestructive?: boolean;
+  requirePlanApproval?: boolean;
   interactiveMode?: boolean;
 }): Promise<string> {
   const runId = `run-${crypto.randomUUID().slice(0, 8)}`;
@@ -188,6 +204,7 @@ export async function startHarnessRun(params: {
     envKeys: Object.keys(cleanEnv),
     assets: (params.assets ?? []).map((a) => `public/assets/${a.filename}`),
     confirmDestructive: params.confirmDestructive,
+    requirePlanApproval: params.requirePlanApproval,
     supabaseProjectId: params.supabaseProjectId,
     supabaseProjectName: params.supabaseProjectName,
     checkpoints: [],
@@ -218,6 +235,7 @@ export async function startHarnessRun(params: {
     supabaseDbPassword: dbPass,
     supabaseToken: params.supabaseToken,
     confirmDestructive: params.confirmDestructive,
+    requirePlanApproval: params.requirePlanApproval,
     interactiveMode: params.interactiveMode,
   });
 
@@ -256,6 +274,7 @@ runsRoute.post("/", async (c) => {
     envVars: cleanEnv,
     assets: parsed.data.assets,
     confirmDestructive: parsed.data.confirmDestructive,
+    requirePlanApproval: parsed.data.requirePlanApproval ?? true,
     interactiveMode: parsed.data.interactiveMode ?? true,
   });
 
@@ -369,6 +388,8 @@ runsRoute.post("/:id/confirm", async (c) => {
     supabaseToken: session.supabaseToken ?? entry.pendingSupabaseToken,
     clarificationAnswers: entry.state.clarificationAnswers,
     confirmDestructive: true,
+    requirePlanApproval: entry.state.requirePlanApproval,
+    planApproved: entry.state.planApproved,
     interactiveMode: true,
     existingState: entry.state,
   });
@@ -432,11 +453,108 @@ runsRoute.post("/:id/resume", async (c) => {
     supabaseToken: session.supabaseToken ?? entry.pendingSupabaseToken,
     clarificationAnswers: sanitizedAnswers,
     confirmDestructive: entry.state.confirmDestructive,
+    requirePlanApproval: entry.state.requirePlanApproval,
+    planApproved: entry.state.planApproved,
     interactiveMode: true,
     existingState: entry.state,
   });
 
   return c.json({ ok: true, status: "RESUMED" });
+});
+
+runsRoute.post("/:id/approve-plan", async (c) => {
+  const session = await getSession(c);
+  if (!session.googleUser) {
+    return c.json({ error: "Unauthorized" }, 401);
+  }
+  const entry = await getOrLoadRun(c.req.param("id"), session.googleUser.email);
+  if (!entry) {
+    return c.json({ error: "Run not found" }, 404);
+  }
+  if (entry.state.phase !== "AWAITING_PLAN_APPROVAL") {
+    return c.json({ error: "Run is not awaiting plan approval" }, 400);
+  }
+
+  const body = await c.req.json().catch(() => null);
+  const parsed = ApprovePlanSchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: parsed.error.flatten() }, 400);
+  }
+
+  if (!parsed.data.approved) {
+    entry.state.error = "Build cancelled by user during plan review.";
+    entry.state.finishedAt = Date.now();
+    broadcastEvent(
+      entry,
+      {
+        timestamp: new Date().toISOString(),
+        phase: "FAILED",
+        message: entry.state.error,
+      },
+      entry.state,
+    );
+    return c.json({ ok: true, state: entry.state });
+  }
+
+  if (parsed.data.appSpec) {
+    entry.state.appSpec = parsed.data.appSpec;
+  }
+  entry.state.planApproved = true;
+  await savePersistedRunState(entry.state);
+
+  launchRunExecution(entry, {
+    prompt: entry.state.prompt,
+    design: entry.state.design,
+    envVars: entry.pendingEnvVars,
+    assets: entry.pendingAssets,
+    supabaseProjectId: entry.state.supabaseProjectId,
+    supabaseProjectName: entry.state.supabaseProjectName,
+    supabaseDbPassword: entry.pendingDbPassword,
+    supabaseToken: session.supabaseToken ?? entry.pendingSupabaseToken,
+    clarificationAnswers: entry.state.clarificationAnswers,
+    confirmDestructive: entry.state.confirmDestructive,
+    requirePlanApproval: entry.state.requirePlanApproval,
+    planApproved: true,
+    interactiveMode: true,
+    existingState: entry.state,
+  });
+
+  return c.json({ ok: true, status: "PLAN_APPROVED" });
+});
+
+runsRoute.post("/:id/replan", async (c) => {
+  const session = await getSession(c);
+  if (!session.googleUser) {
+    return c.json({ error: "Unauthorized" }, 401);
+  }
+  const entry = await getOrLoadRun(c.req.param("id"), session.googleUser.email);
+  if (!entry) {
+    return c.json({ error: "Run not found" }, 404);
+  }
+  if (entry.state.phase !== "AWAITING_PLAN_APPROVAL") {
+    return c.json({ error: "Run is not awaiting plan approval" }, 400);
+  }
+
+  const body = await c.req.json().catch(() => null);
+  const parsed = ReplanSchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: parsed.error.flatten() }, 400);
+  }
+
+  const runner = new HarnessRunner(new MultiModelRouter(), sandboxProvider);
+  void runner
+    .replan({
+      state: entry.state,
+      feedback: parsed.data.feedback,
+      onEvent: (evt, state) => broadcastEvent(entry, evt, state),
+    })
+    .then(async (state) => {
+      entry.state = state;
+      await savePersistedRunState(state);
+      await updateProjectByRunId(state.id, { status: state.phase });
+    });
+
+  return c.json({ ok: true, status: "REPLANNING" }, 202);
 });
 
 runsRoute.post("/:id/iterate", async (c) => {

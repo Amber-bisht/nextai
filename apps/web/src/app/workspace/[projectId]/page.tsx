@@ -61,12 +61,26 @@ interface PendingConfirmation {
   matchedSignals: string[];
 }
 
+interface AppSpec {
+  appName: string;
+  summary: string;
+  routes: string[];
+  apiRoutes: string[];
+  dbTables: string[];
+  prismaSchema: string;
+  storageBuckets: string[];
+  sqlMigration: string;
+  packages: string[];
+  implementationPlan: string[];
+}
+
 interface RunStateSnapshot {
   id: string;
   phase: string;
   envKeys?: string[];
   migrationApplied?: boolean;
   migrationError?: string;
+  appSpec?: AppSpec;
   clarifyingQuestions?: ClarifyingQuestion[];
   pendingConfirmation?: PendingConfirmation;
   previewUrl?: string;
@@ -105,6 +119,10 @@ export default function WorkspacePage() {
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [clarifyEnvVars, setClarifyEnvVars] = useState<Record<string, string>>({});
   const [submittingClarify, setSubmittingClarify] = useState(false);
+  const [editedPlan, setEditedPlan] = useState<AppSpec | null>(null);
+  const [planFeedback, setPlanFeedback] = useState("");
+  const [submittingPlan, setSubmittingPlan] = useState(false);
+  const [replanning, setReplanning] = useState(false);
   const [followUpPrompt, setFollowUpPrompt] = useState("");
   const [iterating, setIterating] = useState(false);
   const [migrating, setMigrating] = useState(false);
@@ -116,6 +134,7 @@ export default function WorkspacePage() {
     setRunState(snap);
     setCurrentPhase(snap.phase);
     if (snap.previewUrl) setPreviewUrl(snap.previewUrl);
+    if (snap.appSpec) setEditedPlan(snap.appSpec);
 
     if (snap.clarifyingQuestions) {
       setAnswers((prev) => {
@@ -165,6 +184,7 @@ export default function WorkspacePage() {
           if (
             parsed.phase === "AWAITING_CONFIRMATION" ||
             parsed.phase === "AWAITING_CLARIFICATION" ||
+            parsed.phase === "AWAITING_PLAN_APPROVAL" ||
             parsed.phase === "READY" ||
             parsed.phase === "FAILED"
           ) {
@@ -177,6 +197,7 @@ export default function WorkspacePage() {
           "QUEUED",
           "AWAITING_CONFIRMATION",
           "AWAITING_CLARIFICATION",
+          "AWAITING_PLAN_APPROVAL",
           "FAILED",
         ]) {
           es.addEventListener(p, onEvt as EventListener);
@@ -266,6 +287,54 @@ export default function WorkspacePage() {
       await syncRunState(project.runId);
     } finally {
       setSubmittingClarify(false);
+    }
+  }
+
+  async function handleApprovePlan(approved: boolean) {
+    if (!project) return;
+    setActionError(null);
+    setSubmittingPlan(true);
+    try {
+      const res = await fetch(`${API_URL}/api/runs/${project.runId}/approve-plan`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          approved,
+          appSpec: approved ? editedPlan ?? undefined : undefined,
+        }),
+      });
+      const data = (await res.json()) as { error?: string };
+      if (!res.ok) {
+        setActionError(data.error ?? "Failed to approve plan");
+        return;
+      }
+      await syncRunState(project.runId);
+    } finally {
+      setSubmittingPlan(false);
+    }
+  }
+
+  async function handleReplan(e: React.FormEvent) {
+    e.preventDefault();
+    if (!project || !planFeedback.trim()) return;
+    setActionError(null);
+    setReplanning(true);
+    try {
+      const res = await fetch(`${API_URL}/api/runs/${project.runId}/replan`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ feedback: planFeedback.trim() }),
+      });
+      const data = (await res.json()) as { error?: string };
+      if (!res.ok) {
+        setActionError(data.error ?? "Failed to revise plan");
+        return;
+      }
+      setPlanFeedback("");
+    } finally {
+      setReplanning(false);
     }
   }
 
@@ -462,6 +531,11 @@ export default function WorkspacePage() {
                 <HelpCircle className="w-3 h-3" /> AWAITING_CLARIFICATION
               </span>
             )}
+            {currentPhase === "AWAITING_PLAN_APPROVAL" && (
+              <span className="text-[11px] px-2.5 py-1 rounded border border-[#FFC900]/60 bg-[#FFC900]/10 text-[#FFC900] flex items-center gap-1">
+                <CheckCircle2 className="w-3 h-3" /> AWAITING_PLAN_APPROVAL
+              </span>
+            )}
             {currentPhase === "FAILED" && (
               <span className="text-[11px] px-2.5 py-1 rounded border border-red-500/50 bg-red-500/10 text-red-400 flex items-center gap-1">
                 <XCircle className="w-3 h-3" /> FAILED
@@ -588,6 +662,165 @@ export default function WorkspacePage() {
                 {submittingClarify ? "Resuming Harness..." : "Submit Answers & Build"}
               </button>
             </form>
+          )}
+
+          {/* Plan Mode Approval Card */}
+          {currentPhase === "AWAITING_PLAN_APPROVAL" && editedPlan && (
+            <div className="rounded-lg border border-[#FFC900]/60 bg-[#0F1115] p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-[#FFC900]">
+                  Plan Review: {editedPlan.appName}
+                </span>
+                <span className="text-[10px] px-2 py-0.5 rounded bg-[#FFC900]/10 text-[#FFC900] border border-[#FFC900]/30">
+                  Plan Mode
+                </span>
+              </div>
+
+              <p className="text-xs text-neutral-300 leading-relaxed">{editedPlan.summary}</p>
+
+              {editedPlan.implementationPlan && editedPlan.implementationPlan.length > 0 && (
+                <div className="space-y-1">
+                  <span className="text-[10px] uppercase tracking-wider text-neutral-500">
+                    Implementation Steps
+                  </span>
+                  <ol className="list-decimal list-inside space-y-1 text-[11px] text-neutral-300">
+                    {editedPlan.implementationPlan.map((step, i) => (
+                      <li key={i}>{step}</li>
+                    ))}
+                  </ol>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <label className="space-y-1">
+                  <span className="text-[10px] uppercase tracking-wider text-neutral-500">
+                    Routes (comma-separated)
+                  </span>
+                  <input
+                    value={editedPlan.routes.join(", ")}
+                    onChange={(e) =>
+                      setEditedPlan({
+                        ...editedPlan,
+                        routes: e.target.value
+                          .split(",")
+                          .map((s) => s.trim())
+                          .filter(Boolean),
+                      })
+                    }
+                    className="w-full rounded bg-[#08090B] border border-[#1B1E24] px-2 py-1 text-[11px] font-mono text-[#F5F3EF]"
+                  />
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-[10px] uppercase tracking-wider text-neutral-500">
+                    API Routes
+                  </span>
+                  <input
+                    value={editedPlan.apiRoutes.join(", ")}
+                    onChange={(e) =>
+                      setEditedPlan({
+                        ...editedPlan,
+                        apiRoutes: e.target.value
+                          .split(",")
+                          .map((s) => s.trim())
+                          .filter(Boolean),
+                      })
+                    }
+                    className="w-full rounded bg-[#08090B] border border-[#1B1E24] px-2 py-1 text-[11px] font-mono text-[#F5F3EF]"
+                  />
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-[10px] uppercase tracking-wider text-neutral-500">
+                    Storage Buckets
+                  </span>
+                  <input
+                    value={editedPlan.storageBuckets.join(", ")}
+                    onChange={(e) =>
+                      setEditedPlan({
+                        ...editedPlan,
+                        storageBuckets: e.target.value
+                          .split(",")
+                          .map((s) => s.trim())
+                          .filter(Boolean),
+                      })
+                    }
+                    placeholder="none"
+                    className="w-full rounded bg-[#08090B] border border-[#1B1E24] px-2 py-1 text-[11px] font-mono text-[#F5F3EF]"
+                  />
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-[10px] uppercase tracking-wider text-neutral-500">
+                    Extra Packages
+                  </span>
+                  <input
+                    value={editedPlan.packages.join(", ")}
+                    onChange={(e) =>
+                      setEditedPlan({
+                        ...editedPlan,
+                        packages: e.target.value
+                          .split(",")
+                          .map((s) => s.trim())
+                          .filter(Boolean),
+                      })
+                    }
+                    placeholder="none"
+                    className="w-full rounded bg-[#08090B] border border-[#1B1E24] px-2 py-1 text-[11px] font-mono text-[#F5F3EF]"
+                  />
+                </label>
+              </div>
+
+              <label className="block space-y-1">
+                <span className="text-[10px] uppercase tracking-wider text-neutral-500">
+                  Prisma Schema (prisma/schema.prisma)
+                </span>
+                <textarea
+                  rows={5}
+                  value={editedPlan.prismaSchema}
+                  onChange={(e) =>
+                    setEditedPlan({ ...editedPlan, prismaSchema: e.target.value })
+                  }
+                  placeholder="No database models planned"
+                  className="w-full rounded bg-[#08090B] border border-[#1B1E24] px-2.5 py-1.5 text-[11px] font-mono text-[#F5F3EF]"
+                />
+              </label>
+
+              <form onSubmit={handleReplan} className="flex gap-2">
+                <input
+                  value={planFeedback}
+                  onChange={(e) => setPlanFeedback(e.target.value)}
+                  placeholder="Request plan changes (e.g. add /settings page or Tag model)..."
+                  className="flex-1 rounded bg-[#08090B] border border-[#1B1E24] px-2.5 py-1.5 text-xs text-[#F5F3EF]"
+                />
+                <button
+                  type="submit"
+                  disabled={replanning || !planFeedback.trim()}
+                  className="px-2.5 py-1.5 rounded border border-[#1B1E24] bg-[#08090B] text-xs text-neutral-300 hover:border-[#FFC900]/50 disabled:opacity-50"
+                >
+                  {replanning ? "Revising..." : "Revise Plan"}
+                </button>
+              </form>
+
+              <div className="flex gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={submittingPlan || replanning}
+                  onClick={() => handleApprovePlan(true)}
+                  className="flex-1 bg-[#FFC900] text-[#08090B] font-semibold text-xs py-2 rounded-lg hover:brightness-105 disabled:opacity-50"
+                >
+                  {submittingPlan ? "Starting Build..." : "Approve & Build"}
+                </button>
+                <button
+                  type="button"
+                  disabled={submittingPlan || replanning}
+                  onClick={() => handleApprovePlan(false)}
+                  className="px-3 py-2 rounded-lg border border-[#1B1E24] bg-[#08090B] text-xs text-neutral-400 hover:text-white"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
           )}
 
           {/* Event Stream Log */}
@@ -726,8 +959,10 @@ export default function WorkspacePage() {
                 <p className="text-xs text-neutral-500 px-6 text-center">
                   {project?.repoUrl
                     ? "Temporary sandbox torn down. Use Deploy on Vercel above."
-                    : currentPhase === "AWAITING_CONFIRMATION" || currentPhase === "AWAITING_CLARIFICATION"
-                      ? "Waiting for your confirmation or answers on the left panel."
+                    : currentPhase === "AWAITING_CONFIRMATION" ||
+                        currentPhase === "AWAITING_CLARIFICATION" ||
+                        currentPhase === "AWAITING_PLAN_APPROVAL"
+                      ? "Waiting for your review, confirmation, or answers on the left panel."
                       : "Live preview will appear once Gate 1 & Gate 2 pass."}
                 </p>
               )}

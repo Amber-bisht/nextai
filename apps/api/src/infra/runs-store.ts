@@ -34,6 +34,8 @@ async function performSaveRunState(state: RunState): Promise<void> {
     clarificationAnswers: toNullableJsonInput(state.clarificationAnswers),
     pendingConfirmation: toNullableJsonInput(state.pendingConfirmation),
     confirmDestructive: state.confirmDestructive ?? null,
+    requirePlanApproval: state.requirePlanApproval ?? null,
+    planApproved: state.planApproved ?? null,
     supabaseProjectId: state.supabaseProjectId ?? null,
     supabaseProjectName: state.supabaseProjectName ?? null,
     migrationApplied: state.migrationApplied ?? null,
@@ -99,6 +101,8 @@ export async function loadPersistedRunState(runId: string): Promise<RunState | u
       | PendingConfirmation
       | undefined,
     confirmDestructive: row.confirmDestructive ?? undefined,
+    requirePlanApproval: row.requirePlanApproval ?? undefined,
+    planApproved: row.planApproved ?? undefined,
     supabaseProjectId: row.supabaseProjectId ?? undefined,
     supabaseProjectName: row.supabaseProjectName ?? undefined,
     migrationApplied: row.migrationApplied ?? undefined,

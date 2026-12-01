@@ -112,6 +112,7 @@ export default function DashboardPage() {
   const [customDirectUrl, setCustomDirectUrl] = useState("");
   const [githubRepoName, setGithubRepoName] = useState("");
   const [githubVisibility, setGithubVisibility] = useState<"public" | "private">("public");
+  const [requirePlanApproval, setRequirePlanApproval] = useState(true);
   const [creating, setCreating] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
@@ -275,6 +276,7 @@ export default function DashboardPage() {
             !customDbUrlMode && supabaseDbPassword.trim()
               ? supabaseDbPassword.trim()
               : undefined,
+          requirePlanApproval,
           githubRepoName: githubRepoName.trim() || undefined,
           githubVisibility,
         }),
@@ -954,6 +956,23 @@ export default function DashboardPage() {
                 </select>
               </div>
             </div>
+
+            <label className="flex items-center justify-between gap-3 rounded-lg border border-[#1B1E24] bg-[#08090B] px-3 py-2.5 cursor-pointer">
+              <div>
+                <p className="text-xs font-medium text-[#F5F3EF]">
+                  Plan Mode First (Review before building)
+                </p>
+                <p className="text-[11px] text-neutral-500">
+                  Pause after planning routes, storage buckets &amp; Prisma schema so you can edit or approve first.
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                checked={requirePlanApproval}
+                onChange={(e) => setRequirePlanApproval(e.target.checked)}
+                className="accent-[#FFC900] w-4 h-4"
+              />
+            </label>
 
             <button
               type="submit"

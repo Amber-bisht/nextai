@@ -41,6 +41,7 @@ export const AppSpecSchema = z.object({
   storageBuckets: z.array(z.string()).default([]),
   sqlMigration: z.string().default(""),
   packages: z.array(z.string()).default([]),
+  implementationPlan: z.array(z.string()).default([]),
 });
 
 export type AppSpec = z.infer<typeof AppSpecSchema>;
@@ -51,6 +52,7 @@ export type RunPhase =
   | "AWAITING_CONFIRMATION"
   | "AWAITING_CLARIFICATION"
   | "PLAN"
+  | "AWAITING_PLAN_APPROVAL"
   | "PROVISION_DB"
   | "BOOT_SANDBOX"
   | "GENERATE_CODE"
@@ -84,6 +86,8 @@ export interface RunState {
   clarificationAnswers?: Record<string, string>;
   pendingConfirmation?: PendingConfirmation;
   confirmDestructive?: boolean;
+  requirePlanApproval?: boolean;
+  planApproved?: boolean;
   supabaseProjectId?: string;
   supabaseProjectName?: string;
   migrationApplied?: boolean;
@@ -211,6 +215,8 @@ export class HarnessRunner {
     supabaseToken?: string;
     clarificationAnswers?: Record<string, string>;
     confirmDestructive?: boolean;
+    requirePlanApproval?: boolean;
+    planApproved?: boolean;
     interactiveMode?: boolean;
     existingState?: RunState;
     onEvent?: RunListener;
@@ -251,6 +257,9 @@ export class HarnessRunner {
         assets: assetPaths.length > 0 ? assetPaths : params.existingState.assets,
         clarificationAnswers: params.clarificationAnswers ?? params.existingState.clarificationAnswers,
         confirmDestructive: params.confirmDestructive ?? params.existingState.confirmDestructive,
+        requirePlanApproval:
+          params.requirePlanApproval ?? params.existingState.requirePlanApproval,
+        planApproved: params.planApproved ?? params.existingState.planApproved,
         pendingConfirmation: undefined,
         clarifyingQuestions: undefined,
         error: undefined,
@@ -267,6 +276,8 @@ export class HarnessRunner {
         assets: assetPaths,
         clarificationAnswers: params.clarificationAnswers,
         confirmDestructive: params.confirmDestructive,
+        requirePlanApproval: params.requirePlanApproval,
+        planApproved: params.planApproved,
         supabaseProjectId: params.supabaseProjectId,
         supabaseProjectName: params.supabaseProjectName,
         checkpoints: [],
@@ -297,38 +308,6 @@ export class HarnessRunner {
     let server: RunningServer | undefined;
 
     try {
-      // 0. PREFLIGHT (Destructive safety gate + clarifying questions)
-      emit("PREFLIGHT", "Checking prompt safety, missing requirements, and integrations...");
-      const hasDbCredentials = Boolean(
-        dbPassword || cleanEnv.DATABASE_URL || cleanEnv.DIRECT_URL,
-      );
-      const preflight = await analyzePreflight({
-        prompt: cleanPrompt,
-        envKeys: state.envKeys,
-        hasSupabase: Boolean(params.supabaseProjectId),
-        hasDbConnectionCredentials: hasDbCredentials,
-        supabaseProjectName: params.supabaseProjectName,
-        clarificationAnswers: state.clarificationAnswers,
-        confirmDestructive: state.confirmDestructive,
-        interactiveMode: params.interactiveMode,
-        router: this.router,
-      });
-
-      if (preflight.status === "NEEDS_CONFIRMATION") {
-        state.pendingConfirmation = preflight.confirmation;
-        emit("AWAITING_CONFIRMATION", preflight.confirmation.reason);
-        return { state };
-      }
-
-      if (preflight.status === "NEEDS_CLARIFICATION") {
-        state.clarifyingQuestions = preflight.questions;
-        emit(
-          "AWAITING_CLARIFICATION",
-          `Waiting for user input on ${preflight.questions.length} clarifying question(s).`,
-        );
-        return { state };
-      }
-
       const templateCtx = loadTemplateContext();
       const envManifest = buildEnvManifestPrompt(state.envKeys);
       const designSummary = buildDesignPromptSummary(state.design);
@@ -340,21 +319,59 @@ export class HarnessRunner {
           ? `\nUploaded Static Assets already placed in sandbox:\n${state.assets.map((p) => `- ${p} (reference in UI as /${p.replace(/^public\//, "")})`).join("\n")}`
           : "";
 
-      // 1. PLAN (isolated JSON call with AGENTS.md + design + env keys)
-      emit("PLAN", "Planning architecture, routes, Prisma schema, and storage buckets...");
-      const planRes = await this.router.generateJSON({
-        role: "planner",
-        schema: AppSpecSchema,
-        messages: [
-          {
-            role: "system",
-            content: `You are a Next.js 16 App Router + Prisma 7 + Supabase (Auth & Storage) architect.
+      let appSpec: AppSpec;
+      if (state.planApproved && state.appSpec) {
+        appSpec = AppSpecSchema.parse(state.appSpec);
+        emit("PLAN", `Using approved plan "${appSpec.appName}".`);
+      } else {
+        // 0. PREFLIGHT (Destructive safety gate + clarifying questions)
+        emit("PREFLIGHT", "Checking prompt safety, missing requirements, and integrations...");
+        const hasDbCredentials = Boolean(
+          dbPassword || cleanEnv.DATABASE_URL || cleanEnv.DIRECT_URL,
+        );
+        const preflight = await analyzePreflight({
+          prompt: cleanPrompt,
+          envKeys: state.envKeys,
+          hasSupabase: Boolean(params.supabaseProjectId),
+          hasDbConnectionCredentials: hasDbCredentials,
+          supabaseProjectName: params.supabaseProjectName,
+          clarificationAnswers: state.clarificationAnswers,
+          confirmDestructive: state.confirmDestructive,
+          interactiveMode: params.interactiveMode,
+          router: this.router,
+        });
+
+        if (preflight.status === "NEEDS_CONFIRMATION") {
+          state.pendingConfirmation = preflight.confirmation;
+          emit("AWAITING_CONFIRMATION", preflight.confirmation.reason);
+          return { state };
+        }
+
+        if (preflight.status === "NEEDS_CLARIFICATION") {
+          state.clarifyingQuestions = preflight.questions;
+          emit(
+            "AWAITING_CLARIFICATION",
+            `Waiting for user input on ${preflight.questions.length} clarifying question(s).`,
+          );
+          return { state };
+        }
+
+        // 1. PLAN (isolated JSON call with AGENTS.md + design + env keys)
+        emit("PLAN", "Planning architecture, routes, Prisma schema, and storage buckets...");
+        const planRes = await this.router.generateJSON({
+          role: "planner",
+          schema: AppSpecSchema,
+          messages: [
+            {
+              role: "system",
+              content: `You are a Next.js 16 App Router + Prisma 7 + Supabase (Auth & Storage) architect.
 Architecture contract:
 - Frontend ('use client'): ONLY Supabase Auth, Storage uploads, and fetch('/api/*'). NEVER call supabase.from() or Prisma on the client.
 - Backend (/api/* Route Handlers, Server Components, Server Actions): Verify auth with supabase.auth.getUser(), then query Postgres via Prisma 7 (getPrisma()).
 - Output strict JSON with keys:
   - appName (kebab-case)
   - summary (1-2 sentences)
+  - implementationPlan (3-6 concise build steps describing pages, APIs, auth/storage, and schema)
   - routes (array starting with '/')
   - apiRoutes (array including '/api/health')
   - dbTables (array of model/table names)
@@ -367,17 +384,18 @@ Pre-installed template rules:
 ${templateCtx.agentsMd}
 
 Pre-installed dependencies: ${Object.keys(templateCtx.dependencies).join(", ")}`,
-          },
-          {
-            role: "user",
-            content: `User Prompt: ${cleanPrompt}${answersBlock}${assetsBlock}\n\n${designSummary}\n\n${envManifest}`,
-          },
-        ],
-      });
-      const appSpec: AppSpec = AppSpecSchema.parse(planRes.data);
-      state.appSpec = appSpec;
-      state.totalTokens += planRes.totalTokens;
-      emit("PLAN", `Planned "${appSpec.appName}" via ${planRes.provider}/${planRes.model}`);
+            },
+            {
+              role: "user",
+              content: `User Prompt: ${cleanPrompt}${answersBlock}${assetsBlock}\n\n${designSummary}\n\n${envManifest}`,
+            },
+          ],
+        });
+        appSpec = AppSpecSchema.parse(planRes.data);
+        state.appSpec = appSpec;
+        state.totalTokens += planRes.totalTokens;
+        emit("PLAN", `Planned "${appSpec.appName}" via ${planRes.provider}/${planRes.model}`);
+      }
 
       // Secondary destructive guard on planned SQL migration
       if (appSpec.sqlMigration.trim() && !state.confirmDestructive) {
@@ -398,6 +416,15 @@ Pre-installed dependencies: ${Object.keys(templateCtx.dependencies).join(", ")}`
           emit("AWAITING_CONFIRMATION", state.pendingConfirmation.reason);
           return { state };
         }
+      }
+
+      // 1b. PLAN APPROVAL GATE (when interactive Plan Mode is enabled)
+      if (state.requirePlanApproval && !state.planApproved) {
+        emit(
+          "AWAITING_PLAN_APPROVAL",
+          "Plan ready for review. Approve, edit, or request revisions before provisioning DB and generating code.",
+        );
+        return { state };
       }
 
       // 2. PROVISION_DB (if Supabase project attached)
@@ -655,6 +682,69 @@ CRITICAL: All database reads/writes MUST run on the server using \`getPrisma()\`
   }
 
   /**
+   * Revises the current AppSpec plan using user feedback before building.
+   */
+  async replan(params: {
+    state: RunState;
+    feedback: string;
+    onEvent?: RunListener;
+  }): Promise<RunState> {
+    const { state } = params;
+    const cleanFeedback = sanitizePromptInput(params.feedback);
+    const emit = (phase: RunPhase, message: string) => {
+      state.phase = phase;
+      const evt: RunEvent = {
+        timestamp: new Date().toISOString(),
+        phase,
+        message,
+      };
+      state.events.push(evt);
+      params.onEvent?.(evt, state);
+    };
+
+    try {
+      const templateCtx = loadTemplateContext();
+      const envManifest = buildEnvManifestPrompt(state.envKeys);
+      const designSummary = buildDesignPromptSummary(state.design);
+      emit("PLAN", `Revising plan with feedback: "${cleanFeedback.slice(0, 80)}"...`);
+
+      const planRes = await this.router.generateJSON({
+        role: "planner",
+        schema: AppSpecSchema,
+        messages: [
+          {
+            role: "system",
+            content: `You are a Next.js 16 App Router + Prisma 7 + Supabase (Auth & Storage) architect revising an existing plan based on user feedback.
+Output strict JSON matching the AppSpec schema (appName, summary, implementationPlan, routes, apiRoutes, dbTables, prismaSchema, storageBuckets, sqlMigration, packages).
+
+Pre-installed template rules:
+${templateCtx.agentsMd}
+
+Pre-installed dependencies: ${Object.keys(templateCtx.dependencies).join(", ")}`,
+          },
+          {
+            role: "user",
+            content: `Original Prompt: ${state.prompt}\n\nPrevious Plan:\n${JSON.stringify(state.appSpec, null, 2)}\n\nUser Revision Feedback:\n${cleanFeedback}\n\n${designSummary}\n\n${envManifest}`,
+          },
+        ],
+      });
+
+      state.appSpec = AppSpecSchema.parse(planRes.data);
+      state.planApproved = false;
+      state.totalTokens += planRes.totalTokens;
+      emit("PLAN", `Revised plan "${state.appSpec.appName}" via ${planRes.provider}/${planRes.model}`);
+      emit("AWAITING_PLAN_APPROVAL", "Revised plan ready for your review.");
+      return state;
+    } catch (err) {
+      state.error = redactConnectionSecrets(
+        err instanceof Error ? err.message : String(err),
+      );
+      emit("FAILED", state.error);
+      return state;
+    }
+  }
+
+  /**
    * Applies a follow-up edit prompt to an existing sandbox, with preflight safety
    * checks, git checkpointing, and Two-Gate verification.
    */
@@ -746,6 +836,7 @@ CRITICAL: All database reads/writes MUST run on the server using \`getPrisma()\`
           storageBuckets: [],
           sqlMigration: "",
           packages: [],
+          implementationPlan: [],
         },
         agentsMd,
         envManifest,

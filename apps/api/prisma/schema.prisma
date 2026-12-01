@@ -20,6 +20,8 @@ model HarnessRun {
   clarificationAnswers Json?
   pendingConfirmation  Json?
   confirmDestructive   Boolean?
+  requirePlanApproval  Boolean?
+  planApproved         Boolean?
   supabaseProjectId    String?
   supabaseProjectName  String?
   migrationApplied     Boolean?

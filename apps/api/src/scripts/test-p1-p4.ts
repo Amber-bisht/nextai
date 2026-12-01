@@ -190,6 +190,52 @@ async function main() {
   );
   console.log("   PASS: Prompted for Supabase DB password when credentials missing.");
 
+  // 2c. Plan Mode First (pause -> replan -> approve -> build)
+  console.log("2c. Testing Plan Mode First (AWAITING_PLAN_APPROVAL -> replan -> approve)...");
+  const planRouter = new CapturingMockRouter();
+  const planRunner = new HarnessRunner(planRouter, provider, { maxRepairRetries: 1 });
+  const pausedPlan = await planRunner.run({
+    runId: "test-plan-mode",
+    prompt: "Build a clean team wiki with searchable notes",
+    requirePlanApproval: true,
+    interactiveMode: false,
+    keepServerAlive: false,
+  });
+  assert(
+    pausedPlan.state.phase === "AWAITING_PLAN_APPROVAL",
+    `Expected AWAITING_PLAN_APPROVAL, got ${pausedPlan.state.phase}`,
+  );
+  assert(!pausedPlan.sandbox, "Sandbox must NOT boot before plan approval");
+  assert(pausedPlan.state.appSpec?.appName === "p1-p4-demo", "Expected planned appSpec");
+
+  const revisedState = await planRunner.replan({
+    state: pausedPlan.state,
+    feedback: "Ensure /api/items is preserved",
+  });
+  assert(
+    revisedState.phase === "AWAITING_PLAN_APPROVAL",
+    `Expected AWAITING_PLAN_APPROVAL after replan, got ${revisedState.phase}`,
+  );
+
+  const approvedBuild = await planRunner.run({
+    runId: revisedState.id,
+    prompt: revisedState.prompt,
+    existingState: revisedState,
+    requirePlanApproval: true,
+    planApproved: true,
+    keepServerAlive: false,
+  });
+  try {
+    assert(
+      approvedBuild.state.phase === "READY",
+      `Expected READY after plan approval, got ${approvedBuild.state.phase}: ${approvedBuild.state.error}`,
+    );
+    console.log("   PASS: Plan Mode paused before DB/sandbox, replanned, and built after approval.");
+  } finally {
+    await approvedBuild.server?.stop().catch(() => {});
+    await approvedBuild.sandbox?.destroy().catch(() => {});
+  }
+
   // 3. Guardrails: Destructive SQL, Client Env Leak, Client DB Call, Prisma v6 URL, Secret Patterns
   console.log("3. Testing expanded static guardrails...");
   const violations = scanAntiLegacyAndSecrets([
