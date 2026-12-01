@@ -1,0 +1,794 @@
+import { existsSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { z } from "zod";
+import type { MultiModelRouter, ChatMessage } from "./router";
+import type { RunningServer, SandboxInstance, SandboxProvider } from "../infra/sandbox";
+import {
+  getSupabaseProject,
+  getSupabaseProjectEnv,
+  runSupabaseSql,
+  waitForSupabaseProjectReady,
+} from "../infra/supabase";
+import { CODING_TOOLS, executeCodingTool } from "./tools";
+import { verifySandbox, type VerificationResult } from "./verifier";
+import { compactVerificationError, type CompactedAttempt } from "./compaction";
+import { assertSafePackage, detectDestructiveIntent, sanitizeEnvVars, sanitizePromptInput } from "./guardrails";
+import {
+  analyzePreflight,
+  DesignPreferencesSchema,
+  resolvePaletteTokens,
+  type ClarifyingQuestion,
+  type DesignPreferences,
+  type PendingConfirmation,
+} from "./preflight";
+
+export const AppSpecSchema = z.object({
+  appName: z.string(),
+  summary: z.string(),
+  routes: z.array(z.string()).min(1),
+  apiRoutes: z.array(z.string()).default(["/api/health"]),
+  dbTables: z.array(z.string()).default([]),
+  sqlMigration: z.string().default(""),
+  packages: z.array(z.string()).default([]),
+});
+
+export type AppSpec = z.infer<typeof AppSpecSchema>;
+
+export type RunPhase =
+  | "QUEUED"
+  | "PREFLIGHT"
+  | "AWAITING_CONFIRMATION"
+  | "AWAITING_CLARIFICATION"
+  | "PLAN"
+  | "PROVISION_DB"
+  | "BOOT_SANDBOX"
+  | "GENERATE_CODE"
+  | "GATE_CHECK"
+  | "REPAIR"
+  | "READY"
+  | "FAILED";
+
+export interface RunEvent {
+  timestamp: string;
+  phase: RunPhase;
+  message: string;
+}
+
+export interface UploadedAsset {
+  filename: string;
+  base64: string;
+  mimeType?: string;
+}
+
+export interface RunState {
+  id: string;
+  ownerEmail?: string;
+  prompt: string;
+  phase: RunPhase;
+  workDir?: string;
+  design?: DesignPreferences;
+  envKeys: string[];
+  assets: string[];
+  clarifyingQuestions?: ClarifyingQuestion[];
+  clarificationAnswers?: Record<string, string>;
+  pendingConfirmation?: PendingConfirmation;
+  confirmDestructive?: boolean;
+  supabaseProjectId?: string;
+  supabaseProjectName?: string;
+  migrationApplied?: boolean;
+  migrationError?: string;
+  appSpec?: AppSpec;
+  checkpoints: string[];
+  attempts: CompactedAttempt[];
+  previewUrl?: string;
+  error?: string;
+  totalTokens: number;
+  startedAt: number;
+  finishedAt?: number;
+  events: RunEvent[];
+}
+
+export interface HarnessConfig {
+  maxRepairRetries: number;
+  maxToolCallsPerPhase: number;
+  maxWallTimeMs: number;
+}
+
+const DEFAULT_CONFIG: HarnessConfig = {
+  maxRepairRetries: 4,
+  maxToolCallsPerPhase: 25,
+  maxWallTimeMs: 240_000,
+};
+
+export type RunListener = (event: RunEvent, state: RunState) => void;
+
+function loadTemplateContext(): { agentsMd: string; dependencies: Record<string, string> } {
+  const templateDir = resolve(import.meta.dir, "../../../../templates/nextjs-supabase-base");
+  let agentsMd = "";
+  let dependencies: Record<string, string> = {};
+  try {
+    const agentsPath = join(templateDir, "AGENTS.md");
+    if (existsSync(agentsPath)) {
+      agentsMd = readFileSync(agentsPath, "utf8");
+    }
+    const pkgPath = join(templateDir, "package.json");
+    if (existsSync(pkgPath)) {
+      const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as {
+        dependencies?: Record<string, string>;
+      };
+      dependencies = pkg.dependencies ?? {};
+    }
+  } catch {
+    // Fallback to sandbox reads later
+  }
+  return { agentsMd, dependencies };
+}
+
+function buildDesignCssBlock(design?: DesignPreferences): string {
+  const tokens = resolvePaletteTokens(design);
+  return `@import "tailwindcss";
+
+:root {
+  --app-bg: ${tokens.background};
+  --app-surface: ${tokens.surface};
+  --app-fg: ${tokens.foreground};
+  --app-muted: ${tokens.muted};
+  --app-primary: ${tokens.primary};
+  --app-accent: ${tokens.accent};
+  --app-border: ${tokens.border};
+}
+
+@theme inline {
+  --color-background: var(--app-bg);
+  --color-surface: var(--app-surface);
+  --color-foreground: var(--app-fg);
+  --color-muted: var(--app-muted);
+  --color-primary: var(--app-primary);
+  --color-accent: var(--app-accent);
+  --color-border: var(--app-border);
+}
+
+body {
+  background-color: var(--app-bg);
+  color: var(--app-fg);
+}
+`;
+}
+
+function buildDesignPromptSummary(design?: DesignPreferences): string {
+  const tokens = resolvePaletteTokens(design);
+  return [
+    `Theme Mode: ${tokens.themeMode}`,
+    `Palette Preset: ${tokens.preset} | Style Mood: ${tokens.styleMood} | Font Style: ${tokens.fontStyle}`,
+    `CSS Tokens already wired in src/app/globals.css: --app-bg=${tokens.background}, --app-surface=${tokens.surface}, --app-fg=${tokens.foreground}, --app-muted=${tokens.muted}, --app-primary=${tokens.primary}, --app-accent=${tokens.accent}, --app-border=${tokens.border}`,
+    `Use these CSS variables (or Tailwind classes bg-[var(--app-bg)], bg-[var(--app-surface)], text-[var(--app-fg)], text-[var(--app-muted)], bg-[var(--app-primary)], text-[var(--app-accent)], border-[var(--app-border)]) consistently across pages.`,
+  ].join("\n");
+}
+
+function buildEnvManifestPrompt(envKeys: string[]): string {
+  if (envKeys.length === 0) {
+    return "Configured environment variable keys: NONE (no external DB/S3/Stripe secrets provided; avoid crashing on missing env vars and handle unconfigured integrations gracefully).";
+  }
+  return [
+    `Configured environment variable keys (values are already stored securely in .env.local — NEVER read .env.local and NEVER hardcode secret values):`,
+    ...envKeys.map((k) => `- ${k}`),
+    `Use ONLY these exact env var names via process.env.<KEY>. Keep non-NEXT_PUBLIC_* keys strictly on the server (Route Handlers / Server Components / Server Actions).`,
+  ].join("\n");
+}
+
+export class HarnessRunner {
+  private readonly config: HarnessConfig;
+
+  constructor(
+    private readonly router: MultiModelRouter,
+    private readonly sandboxProvider: SandboxProvider,
+    config?: Partial<HarnessConfig>,
+  ) {
+    this.config = { ...DEFAULT_CONFIG, ...config };
+  }
+
+  async run(params: {
+    runId: string;
+    ownerEmail?: string;
+    prompt: string;
+    design?: DesignPreferences;
+    envVars?: Record<string, string>;
+    assets?: UploadedAsset[];
+    supabaseProjectId?: string;
+    supabaseProjectName?: string;
+    supabaseToken?: string;
+    clarificationAnswers?: Record<string, string>;
+    confirmDestructive?: boolean;
+    interactiveMode?: boolean;
+    existingState?: RunState;
+    onEvent?: RunListener;
+    keepServerAlive?: boolean;
+  }): Promise<{ state: RunState; sandbox?: SandboxInstance; server?: RunningServer }> {
+    const cleanPrompt = sanitizePromptInput(params.prompt);
+    const cleanEnv = sanitizeEnvVars(params.envVars);
+    const parsedDesign = params.design
+      ? DesignPreferencesSchema.parse(params.design)
+      : params.existingState?.design;
+
+    const initialEnvKeys = new Set<string>([
+      ...(params.existingState?.envKeys ?? []),
+      ...Object.keys(cleanEnv),
+    ]);
+    if (params.supabaseProjectId) {
+      initialEnvKeys.add("NEXT_PUBLIC_SUPABASE_URL");
+      initialEnvKeys.add("NEXT_PUBLIC_SUPABASE_ANON_KEY");
+      initialEnvKeys.add("SUPABASE_SERVICE_ROLE_KEY");
+    }
+
+    const assetPaths = (params.assets ?? []).map((a) => {
+      const safeName = a.filename.replace(/[^A-Za-z0-9._-]/g, "_");
+      return `public/assets/${safeName}`;
+    });
+
+    const state: RunState = params.existingState
+      ? {
+        ...params.existingState,
+        prompt: cleanPrompt,
+        design: parsedDesign,
+        envKeys: Array.from(initialEnvKeys),
+        assets: assetPaths.length > 0 ? assetPaths : params.existingState.assets,
+        clarificationAnswers: params.clarificationAnswers ?? params.existingState.clarificationAnswers,
+        confirmDestructive: params.confirmDestructive ?? params.existingState.confirmDestructive,
+        pendingConfirmation: undefined,
+        clarifyingQuestions: undefined,
+        error: undefined,
+        startedAt: Date.now(),
+        finishedAt: undefined,
+      }
+      : {
+        id: params.runId,
+        ownerEmail: params.ownerEmail,
+        prompt: cleanPrompt,
+        phase: "QUEUED",
+        design: parsedDesign,
+        envKeys: Array.from(initialEnvKeys),
+        assets: assetPaths,
+        clarificationAnswers: params.clarificationAnswers,
+        confirmDestructive: params.confirmDestructive,
+        supabaseProjectId: params.supabaseProjectId,
+        supabaseProjectName: params.supabaseProjectName,
+        checkpoints: [],
+        attempts: [],
+        totalTokens: 0,
+        startedAt: Date.now(),
+        events: [],
+      };
+
+    const emit = (phase: RunPhase, message: string) => {
+      state.phase = phase;
+      const evt: RunEvent = {
+        timestamp: new Date().toISOString(),
+        phase,
+        message,
+      };
+      state.events.push(evt);
+      params.onEvent?.(evt, state);
+    };
+
+    const checkBudget = () => {
+      if (Date.now() - state.startedAt > this.config.maxWallTimeMs) {
+        throw new Error(`Wall-time budget exceeded (${this.config.maxWallTimeMs}ms)`);
+      }
+    };
+
+    let sandbox: SandboxInstance | undefined;
+    let server: RunningServer | undefined;
+
+    try {
+      // 0. PREFLIGHT (Destructive safety gate + clarifying questions)
+      emit("PREFLIGHT", "Checking prompt safety, missing requirements, and integrations...");
+      const preflight = await analyzePreflight({
+        prompt: cleanPrompt,
+        envKeys: state.envKeys,
+        hasSupabase: Boolean(params.supabaseProjectId),
+        supabaseProjectName: params.supabaseProjectName,
+        clarificationAnswers: state.clarificationAnswers,
+        confirmDestructive: state.confirmDestructive,
+        interactiveMode: params.interactiveMode,
+        router: this.router,
+      });
+
+      if (preflight.status === "NEEDS_CONFIRMATION") {
+        state.pendingConfirmation = preflight.confirmation;
+        emit("AWAITING_CONFIRMATION", preflight.confirmation.reason);
+        return { state };
+      }
+
+      if (preflight.status === "NEEDS_CLARIFICATION") {
+        state.clarifyingQuestions = preflight.questions;
+        emit(
+          "AWAITING_CLARIFICATION",
+          `Waiting for user input on ${preflight.questions.length} clarifying question(s).`,
+        );
+        return { state };
+      }
+
+      const templateCtx = loadTemplateContext();
+      const envManifest = buildEnvManifestPrompt(state.envKeys);
+      const designSummary = buildDesignPromptSummary(state.design);
+      const answersBlock = state.clarificationAnswers
+        ? `\nUser Clarification Answers:\n${JSON.stringify(state.clarificationAnswers, null, 2)}`
+        : "";
+      const assetsBlock =
+        state.assets.length > 0
+          ? `\nUploaded Static Assets already placed in sandbox:\n${state.assets.map((p) => `- ${p} (reference in UI as /${p.replace(/^public\//, "")})`).join("\n")}`
+          : "";
+
+      // 1. PLAN (isolated JSON call with AGENTS.md + design + env keys)
+      emit("PLAN", "Planning architecture, routes, design tokens, and database schema...");
+      const planRes = await this.router.generateJSON({
+        role: "planner",
+        schema: AppSpecSchema,
+        messages: [
+          {
+            role: "system",
+            content: `You are a Next.js 16 App Router + Supabase architect.
+Output strict JSON with keys:
+- appName (kebab-case)
+- summary (1-2 sentences)
+- routes (array starting with '/')
+- apiRoutes (array including '/api/health')
+- dbTables (array of table names)
+- sqlMigration (idempotent PostgreSQL DDL with CREATE TABLE IF NOT EXISTS + RLS policies if dbTables > 0, else "")
+- packages (extra npm packages ONLY if needed; NEVER include next, react, react-dom, tailwindcss, @supabase/ssr, @supabase/supabase-js, lucide-react as they are already pre-installed).
+
+Pre-installed template rules:
+${templateCtx.agentsMd}
+
+Pre-installed dependencies: ${Object.keys(templateCtx.dependencies).join(", ")}`,
+          },
+          {
+            role: "user",
+            content: `User Prompt: ${cleanPrompt}${answersBlock}${assetsBlock}\n\n${designSummary}\n\n${envManifest}`,
+          },
+        ],
+      });
+      const appSpec: AppSpec = planRes.data;
+      state.appSpec = appSpec;
+      state.totalTokens += planRes.totalTokens;
+      emit("PLAN", `Planned "${appSpec.appName}" via ${planRes.provider}/${planRes.model}`);
+
+      // Secondary destructive guard on planned SQL migration
+      if (appSpec.sqlMigration.trim() && !state.confirmDestructive) {
+        const sqlGuard = detectDestructiveIntent(appSpec.sqlMigration);
+        if (
+          sqlGuard.isDestructive ||
+          /\b(DROP\s+(?:DATABASE|SCHEMA|TABLE)|TRUNCATE\s+TABLE)\b/i.test(appSpec.sqlMigration)
+        ) {
+          state.pendingConfirmation = {
+            id: `confirm-sql-${crypto.randomUUID().slice(0, 8)}`,
+            action: "DESTRUCTIVE_SQL_MIGRATION",
+            severity: "critical",
+            reason: "The planned SQL migration contains destructive DROP/TRUNCATE statements.",
+            impactSummary: appSpec.sqlMigration.slice(0, 500),
+            requiredPhrase: "CONFIRM DELETE",
+            matchedSignals: sqlGuard.matches.length > 0 ? sqlGuard.matches : ["destructive SQL"],
+          };
+          emit("AWAITING_CONFIRMATION", state.pendingConfirmation.reason);
+          return { state };
+        }
+      }
+
+      // 2. PROVISION_DB (if Supabase project attached)
+      let effectiveEnv: Record<string, string> = { ...cleanEnv };
+      if (params.supabaseProjectId && params.supabaseToken) {
+        checkBudget();
+        emit("PROVISION_DB", `Checking Supabase project ${params.supabaseProjectId}...`);
+        const proj = await getSupabaseProject(params.supabaseToken, params.supabaseProjectId);
+        if (proj.status !== "ACTIVE_HEALTHY") {
+          emit("PROVISION_DB", `Waiting for Supabase project (${proj.status}) to become ready...`);
+          await waitForSupabaseProjectReady(params.supabaseToken, params.supabaseProjectId);
+        }
+        const supaEnv = await getSupabaseProjectEnv(
+          params.supabaseToken,
+          params.supabaseProjectId,
+        );
+        effectiveEnv = { ...effectiveEnv, ...supaEnv };
+        for (const k of Object.keys(supaEnv)) {
+          if (!state.envKeys.includes(k)) state.envKeys.push(k);
+        }
+
+        if (appSpec.sqlMigration.trim()) {
+          emit("PROVISION_DB", "Applying SQL migration to Supabase...");
+          try {
+            await runSupabaseSql(
+              params.supabaseToken,
+              params.supabaseProjectId,
+              appSpec.sqlMigration,
+              { allowDestructive: state.confirmDestructive },
+            );
+            state.migrationApplied = true;
+            emit("PROVISION_DB", "Supabase SQL migration applied successfully.");
+          } catch (migErr) {
+            state.migrationApplied = false;
+            state.migrationError =
+              migErr instanceof Error ? migErr.message : String(migErr);
+            emit("PROVISION_DB", `Migration warning: ${state.migrationError}`);
+          }
+        }
+      }
+
+      // 3. BOOT_SANDBOX
+      checkBudget();
+      emit("BOOT_SANDBOX", `Booting ${this.sandboxProvider.name} sandbox...`);
+      sandbox = await this.sandboxProvider.boot(params.runId, effectiveEnv);
+      state.workDir = sandbox.workDir;
+
+      // Apply user design tokens deterministically to globals.css & layout.tsx
+      await sandbox.writeFile("src/app/globals.css", buildDesignCssBlock(state.design));
+      if (state.design?.themeMode === "dark") {
+        const layout = await sandbox.readFile("src/app/layout.tsx");
+        await sandbox.writeFile(
+          "src/app/layout.tsx",
+          layout.replace('<html lang="en">', '<html lang="en" className="dark">'),
+        );
+      }
+
+      // Write uploaded binary assets into public/assets/
+      for (const asset of params.assets ?? []) {
+        const safeName = asset.filename.replace(/[^A-Za-z0-9._-]/g, "_");
+        await sandbox.writeFileBuffer(
+          `public/assets/${safeName}`,
+          Buffer.from(asset.base64, "base64"),
+        );
+      }
+
+      // Persist SQL migration file into repo
+      if (appSpec.sqlMigration.trim()) {
+        await sandbox.writeFile("supabase/migrations/001_init.sql", `${appSpec.sqlMigration.trim()}\n`);
+      }
+
+      // Auto-install planned extra npm packages (skipping pre-installed ones)
+      for (const pkg of appSpec.packages) {
+        const baseName = pkg.startsWith("@")
+          ? `@${pkg.slice(1).split("@")[0]}`
+          : pkg.split("@")[0];
+        if (baseName && !templateCtx.dependencies[baseName]) {
+          try {
+            const safePkg = assertSafePackage(pkg);
+            emit("BOOT_SANDBOX", `Installing planned package: ${safePkg}...`);
+            await sandbox.exec(`npm install --ignore-scripts ${safePkg}`, { timeoutMs: 60_000 });
+          } catch (pkgErr) {
+            emit(
+              "BOOT_SANDBOX",
+              `Skipped package ${pkg}: ${pkgErr instanceof Error ? pkgErr.message : String(pkgErr)}`,
+            );
+          }
+        }
+      }
+
+      const bootHash = await sandbox.gitCheckpoint("chk-0: configured template");
+      state.checkpoints.push(bootHash);
+
+      // 4. GENERATE_CODE (fresh context)
+      checkBudget();
+      emit("GENERATE_CODE", "Generating Next.js App Router code...");
+      const agentsMd = await sandbox.readFile("AGENTS.md").catch(() => templateCtx.agentsMd);
+      const fileTree = (await sandbox.listFiles()).join("\n");
+      const updatedEnvManifest = buildEnvManifestPrompt(state.envKeys);
+
+      const genRes = await this.runToolLoop({
+        role: "coder",
+        sandbox,
+        deadlineMs: state.startedAt + this.config.maxWallTimeMs,
+        messages: [
+          {
+            role: "system",
+            content: `You are an expert Next.js 16 + TypeScript + React 19 + Tailwind v4 + Supabase developer.
+
+${agentsMd}
+
+${designSummary}
+
+${updatedEnvManifest}
+
+Offline Docs: Call \`listDocs\` or \`readFile\` on \`docs/SUPABASE_NEXT16_GUIDE.md\` and \`node_modules/next/dist/docs/*\` if you need exact API signatures.
+Reuse pre-wired \`src/lib/supabase/client.ts\`, \`src/lib/supabase/server.ts\`, and \`src/proxy.ts\`. Do not touch protected config files.`,
+          },
+          {
+            role: "user",
+            content: `User Prompt: ${cleanPrompt}${answersBlock}${assetsBlock}\n\nAppSpec:\n${JSON.stringify(state.appSpec, null, 2)}\n\nExisting Files:\n${fileTree}`,
+          },
+        ],
+        onTool: (name) => emit("GENERATE_CODE", `Tool: ${name}`),
+      });
+      state.totalTokens += genRes.tokens;
+      if (genRes.hitToolCap) {
+        emit("GENERATE_CODE", `Reached maxToolCallsPerPhase (${this.config.maxToolCallsPerPhase}); proceeding to Gate Check.`);
+      }
+
+      const genCheckpoint = await sandbox.gitCheckpoint("chk-generate");
+      state.checkpoints.push(genCheckpoint);
+
+      // 5. GATE_CHECK + Bounded REPAIR loop
+      await this.runVerifyAndRepairLoop({
+        sandbox,
+        state,
+        appSpec,
+        agentsMd,
+        envManifest: updatedEnvManifest,
+        designSummary,
+        emit,
+        checkBudget,
+      });
+
+      // 6. READY (start live preview server if requested)
+      if (params.keepServerAlive !== false) {
+        server = await sandbox.startServer();
+        state.previewUrl = server.previewUrl;
+      }
+      state.finishedAt = Date.now();
+      emit("READY", `App verified and ready${state.previewUrl ? ` at ${state.previewUrl}` : ""}.`);
+      return { state, sandbox, server };
+    } catch (err) {
+      state.error = err instanceof Error ? err.message : String(err);
+      state.finishedAt = Date.now();
+      emit("FAILED", state.error);
+      if (server) await server.stop().catch(() => { });
+      if (sandbox && state.phase !== "AWAITING_CONFIRMATION" && state.phase !== "AWAITING_CLARIFICATION") {
+        await sandbox.destroy().catch(() => { });
+      }
+      return { state };
+    }
+  }
+
+  /**
+   * Applies a follow-up edit prompt to an existing sandbox, with preflight safety
+   * checks, git checkpointing, and Two-Gate verification.
+   */
+  async iterate(params: {
+    state: RunState;
+    sandbox: SandboxInstance;
+    followUpPrompt: string;
+    confirmDestructive?: boolean;
+    onEvent?: RunListener;
+    keepServerAlive?: boolean;
+  }): Promise<{ state: RunState; server?: RunningServer }> {
+    const { state, sandbox } = params;
+    const cleanFollowUp = sanitizePromptInput(params.followUpPrompt);
+    state.startedAt = Date.now();
+    state.finishedAt = undefined;
+    state.error = undefined;
+    state.pendingConfirmation = undefined;
+
+    const emit = (phase: RunPhase, message: string) => {
+      state.phase = phase;
+      const evt: RunEvent = {
+        timestamp: new Date().toISOString(),
+        phase,
+        message,
+      };
+      state.events.push(evt);
+      params.onEvent?.(evt, state);
+    };
+
+    const checkBudget = () => {
+      if (Date.now() - state.startedAt > this.config.maxWallTimeMs) {
+        throw new Error(`Wall-time budget exceeded (${this.config.maxWallTimeMs}ms)`);
+      }
+    };
+
+    let server: RunningServer | undefined;
+    try {
+      emit("PREFLIGHT", "Checking follow-up request safety...");
+      const preflight = await analyzePreflight({
+        prompt: cleanFollowUp,
+        envKeys: state.envKeys,
+        hasSupabase: Boolean(state.supabaseProjectId),
+        supabaseProjectName: state.supabaseProjectName,
+        confirmDestructive: params.confirmDestructive,
+        interactiveMode: false,
+      });
+
+      if (preflight.status === "NEEDS_CONFIRMATION") {
+        state.pendingConfirmation = preflight.confirmation;
+        emit("AWAITING_CONFIRMATION", preflight.confirmation.reason);
+        return { state };
+      }
+
+      emit("GENERATE_CODE", `Applying follow-up edit: "${cleanFollowUp.slice(0, 80)}"...`);
+      const agentsMd = await sandbox.readFile("AGENTS.md").catch(() => "");
+      const fileTree = (await sandbox.listFiles()).join("\n");
+      const envManifest = buildEnvManifestPrompt(state.envKeys);
+      const designSummary = buildDesignPromptSummary(state.design);
+
+      const editRes = await this.runToolLoop({
+        role: "coder",
+        sandbox,
+        deadlineMs: state.startedAt + this.config.maxWallTimeMs,
+        messages: [
+          {
+            role: "system",
+            content: `You are an expert Next.js 16 + TypeScript + Supabase developer updating an existing verified project.\n\n${agentsMd}\n\n${designSummary}\n\n${envManifest}\n\nPrefer applyPatch for targeted edits.`,
+          },
+          {
+            role: "user",
+            content: `Follow-up Request: ${cleanFollowUp}\n\nOriginal AppSpec:\n${JSON.stringify(state.appSpec, null, 2)}\n\nExisting Files:\n${fileTree}`,
+          },
+        ],
+        onTool: (name) => emit("GENERATE_CODE", `Tool: ${name}`),
+      });
+      state.totalTokens += editRes.tokens;
+      state.checkpoints.push(await sandbox.gitCheckpoint("chk-iterate"));
+
+      await this.runVerifyAndRepairLoop({
+        sandbox,
+        state,
+        appSpec: state.appSpec ?? {
+          appName: "next-amber-app",
+          summary: cleanFollowUp,
+          routes: ["/"],
+          apiRoutes: ["/api/health"],
+          dbTables: [],
+          sqlMigration: "",
+          packages: [],
+        },
+        agentsMd,
+        envManifest,
+        designSummary,
+        emit,
+        checkBudget,
+        allowDestructiveSql: params.confirmDestructive,
+      });
+
+      if (params.keepServerAlive !== false) {
+        server = await sandbox.startServer();
+        state.previewUrl = server.previewUrl;
+      }
+      state.finishedAt = Date.now();
+      emit("READY", `Follow-up verified and ready${state.previewUrl ? ` at ${state.previewUrl}` : ""}.`);
+      return { state, server };
+    } catch (err) {
+      state.error = err instanceof Error ? err.message : String(err);
+      state.finishedAt = Date.now();
+      emit("FAILED", state.error);
+      if (server) await server.stop().catch(() => { });
+      return { state };
+    }
+  }
+
+  private async runVerifyAndRepairLoop(params: {
+    sandbox: SandboxInstance;
+    state: RunState;
+    appSpec: AppSpec;
+    agentsMd: string;
+    envManifest: string;
+    designSummary: string;
+    emit: (phase: RunPhase, msg: string) => void;
+    checkBudget: () => void;
+    allowDestructiveSql?: boolean;
+  }): Promise<void> {
+    const { sandbox, state, appSpec, emit, checkBudget } = params;
+    let lastVerification: VerificationResult | undefined;
+
+    for (let attempt = 0; attempt <= this.config.maxRepairRetries; attempt++) {
+      checkBudget();
+      emit("GATE_CHECK", `Running Gate 0.5 + Gate 1 + Gate 2 (attempt ${attempt + 1})...`);
+      lastVerification = await verifySandbox(sandbox, appSpec.routes, {
+        allowDestructiveSql: params.allowDestructiveSql ?? state.confirmDestructive,
+      });
+
+      if (lastVerification.passed) {
+        emit("GATE_CHECK", "All verification gates passed!");
+        return;
+      }
+
+      if (attempt === this.config.maxRepairRetries) {
+        throw new Error(
+          `Max repair retries (${this.config.maxRepairRetries}) exhausted:\n${lastVerification.logs.slice(0, 600)}`,
+        );
+      }
+
+      emit("REPAIR", `Compacting ${lastVerification.failedGate} failure via triage...`);
+      const compacted = await compactVerificationError(
+        this.router,
+        attempt + 1,
+        lastVerification,
+      );
+
+      const prevAttempt = state.attempts[state.attempts.length - 1];
+      state.attempts.push(compacted);
+
+      // Regression rollback only when same gate regresses in errorCount
+      if (
+        prevAttempt &&
+        prevAttempt.failedGate === compacted.failedGate &&
+        compacted.errorCount > prevAttempt.errorCount
+      ) {
+        const rollbackTo = state.checkpoints[state.checkpoints.length - 2] ?? state.checkpoints[0];
+        emit(
+          "REPAIR",
+          `Regression detected (${compacted.errorCount} > ${prevAttempt.errorCount} errors). Rolling back to ${rollbackTo.slice(0, 7)}...`,
+        );
+        await sandbox.gitRollback(rollbackTo);
+      }
+
+      let repeatedHashHint = "";
+      if (prevAttempt && compacted.errorHash === prevAttempt.errorHash) {
+        emit(
+          "REPAIR",
+          "Identical error hash repeated; injecting alternative strategy + doc lookup hint.",
+        );
+        repeatedHashHint =
+          "\nIMPORTANT: The previous repair attempt produced the EXACT SAME error. Read the full target file(s) and call listDocs before patching, and try a different fix strategy.";
+      }
+
+      const fixRes = await this.runToolLoop({
+        role: "fixer",
+        sandbox,
+        deadlineMs: state.startedAt + this.config.maxWallTimeMs,
+        messages: [
+          {
+            role: "system",
+            content: `You are a Next.js 16 repair specialist. Fix ONLY the reported failure using applyPatch or writeFile. Never use pages/ or next/router.\n\n${params.agentsMd}\n\n${params.envManifest}`,
+          },
+          {
+            role: "user",
+            content: `Compacted Failure:\n${JSON.stringify(compacted, null, 2)}\n\nAppSpec Routes: ${appSpec.routes.join(", ")}${repeatedHashHint}`,
+          },
+        ],
+        onTool: (name) => emit("REPAIR", `Repair tool: ${name}`),
+      });
+      state.totalTokens += fixRes.tokens;
+
+      const repairCheckpoint = await sandbox.gitCheckpoint(`chk-repair-${attempt + 1}`);
+      state.checkpoints.push(repairCheckpoint);
+    }
+  }
+
+  private async runToolLoop(params: {
+    role: "coder" | "fixer";
+    sandbox: SandboxInstance;
+    messages: ChatMessage[];
+    deadlineMs: number;
+    onTool?: (name: string) => void;
+  }): Promise<{ tokens: number; hitToolCap: boolean }> {
+    let tokens = 0;
+    const history = [...params.messages];
+    let hitToolCap = false;
+
+    for (let step = 0; step < this.config.maxToolCallsPerPhase; step++) {
+      if (Date.now() > params.deadlineMs) {
+        throw new Error(`Wall-time budget exceeded (${this.config.maxWallTimeMs}ms)`);
+      }
+
+      const res = await this.router.chatCompletion({
+        role: params.role,
+        messages: history,
+        tools: CODING_TOOLS,
+      });
+      tokens += res.usage?.totalTokens ?? 0;
+      history.push(res.message);
+
+      const calls = res.message.tool_calls;
+      if (!calls || calls.length === 0) {
+        return { tokens, hitToolCap: false };
+      }
+
+      for (const call of calls) {
+        params.onTool?.(call.function.name);
+        const output = await executeCodingTool(
+          params.sandbox,
+          call.function.name,
+          call.function.arguments,
+        );
+        history.push({
+          role: "tool",
+          tool_call_id: call.id,
+          content: output,
+        });
+      }
+
+      if (step === this.config.maxToolCallsPerPhase - 1) {
+        hitToolCap = true;
+      }
+    }
+
+    return { tokens, hitToolCap };
+  }
+}

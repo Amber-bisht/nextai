@@ -1,0 +1,77 @@
+[
+  {
+    "id": "landing-saas",
+    "category": "landing",
+    "prompt": "Build a clean developer-tool SaaS landing page with pricing tiers, FAQ accordion, and a newsletter signup API route."
+  },
+  {
+    "id": "landing-waitlist",
+    "category": "landing",
+    "prompt": "Build a product waitlist landing page with email validation, referral counter UI, and a /api/waitlist POST endpoint."
+  },
+  {
+    "id": "landing-portfolio",
+    "category": "landing",
+    "prompt": "Build a minimalist AI engineer portfolio with /projects and /writing routes and dynamic project detail pages."
+  },
+  {
+    "id": "crud-feedback",
+    "category": "crud-dashboard",
+    "prompt": "Build a public feature-request & upvoting board with category filters, status badges, and /api/ideas CRUD routes."
+  },
+  {
+    "id": "crud-bookmarks",
+    "category": "crud-dashboard",
+    "prompt": "Build a developer bookmark manager with tag filtering, search bar, and /api/bookmarks create/delete endpoints."
+  },
+  {
+    "id": "crud-expenses",
+    "category": "crud-dashboard",
+    "prompt": "Build a personal expense tracker dashboard with monthly summary cards, category breakdown, and /api/expenses CRUD."
+  },
+  {
+    "id": "crud-habits",
+    "category": "crud-dashboard",
+    "prompt": "Build a daily habit tracker with streak calculation, 7-day grid view, and /api/habits toggle endpoint."
+  },
+  {
+    "id": "crud-snippets",
+    "category": "crud-dashboard",
+    "prompt": "Build a code snippet vault with language tags, copy-to-clipboard button, and /api/snippets CRUD routes."
+  },
+  {
+    "id": "auth-notes",
+    "category": "auth-db",
+    "prompt": "Build a Supabase-backed private notes app with login/signup flow using @supabase/ssr and a /dashboard route."
+  },
+  {
+    "id": "auth-tasks",
+    "category": "auth-db",
+    "prompt": "Build a team kanban task board with Supabase SSR auth guard, status columns, and task creation form."
+  },
+  {
+    "id": "auth-crm",
+    "category": "auth-db",
+    "prompt": "Build a lightweight freelance client CRM with Supabase SSR auth, client status pipeline, and notes."
+  },
+  {
+    "id": "auth-changelog",
+    "category": "auth-db",
+    "prompt": "Build a SaaS changelog publisher with public /changelog feed and authenticated /admin composer."
+  },
+  {
+    "id": "api-webhook-inspector",
+    "category": "api-webhook",
+    "prompt": "Build a webhook receiver & payload inspector with /api/webhooks/ingest POST endpoint and live event list UI."
+  },
+  {
+    "id": "api-url-shortener",
+    "category": "api-webhook",
+    "prompt": "Build a URL shortener with custom slug support, click counter, /api/shorten POST, and /[slug] redirect route."
+  },
+  {
+    "id": "api-uptime-monitor",
+    "category": "api-webhook",
+    "prompt": "Build an endpoint uptime monitor dashboard with /api/check route that pings target URLs and reports latency."
+  }
+]

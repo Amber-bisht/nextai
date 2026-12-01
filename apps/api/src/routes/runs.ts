@@ -1,0 +1,688 @@
+import { Hono } from "hono";
+import { streamSSE } from "hono/streaming";
+import { z } from "zod";
+import { MultiModelRouter } from "../harness/router";
+import {
+  HarnessRunner,
+  type RunEvent,
+  type RunState,
+  type UploadedAsset,
+} from "../harness/state-machine";
+import { DesignPreferencesSchema, type DesignPreferences } from "../harness/preflight";
+import { sanitizeEnvVars, scanAntiLegacyAndSecrets } from "../harness/guardrails";
+import { createSandboxProvider, type RunningServer, type SandboxInstance } from "../infra/sandbox";
+import { getSession } from "../infra/session";
+import { runSupabaseSql } from "../infra/supabase";
+import { buildVercelCloneUrl, createRepoAndPush, type RepoFilePayload } from "../infra/github";
+import { updateProjectByRunId } from "../infra/projects";
+import {
+  deletePersistedRunState,
+  loadPersistedRunState,
+  savePersistedRunState,
+} from "../infra/runs-store";
+
+const UploadedAssetSchema = z.object({
+  filename: z.string().min(1).max(120),
+  base64: z.string().min(1).max(3_000_000),
+  mimeType: z.string().optional(),
+});
+
+const CreateRunSchema = z.object({
+  prompt: z.string().min(3).max(4000),
+  design: DesignPreferencesSchema.optional(),
+  supabaseProjectId: z.string().optional(),
+  supabaseProjectName: z.string().optional(),
+  envVars: z.record(z.string()).optional(),
+  assets: z.array(UploadedAssetSchema).max(5).optional(),
+  confirmDestructive: z.boolean().optional(),
+  interactiveMode: z.boolean().optional(),
+});
+
+const ConfirmSchema = z.object({
+  confirmed: z.boolean(),
+  confirmationPhrase: z.string().optional(),
+});
+
+const ResumeClarifySchema = z.object({
+  answers: z.record(z.string()),
+  envVars: z.record(z.string()).optional(),
+  design: DesignPreferencesSchema.optional(),
+});
+
+const IterateSchema = z.object({
+  prompt: z.string().min(3).max(4000),
+  confirmDestructive: z.boolean().optional(),
+});
+
+const BINARY_EXT_RE = /\.(png|jpe?g|webp|gif|ico|woff2?|ttf|eot|pdf|zip|mp4|mp3)$/i;
+
+interface StoredRun {
+  state: RunState;
+  sandbox?: SandboxInstance;
+  server?: RunningServer;
+  pendingEnvVars?: Record<string, string>;
+  pendingAssets?: UploadedAsset[];
+  pendingSupabaseToken?: string;
+  pendingFollowUpPrompt?: string;
+  listeners: Set<(event: RunEvent, state: RunState) => void>;
+}
+
+const runStore = new Map<string, StoredRun>();
+const sandboxProvider = createSandboxProvider();
+
+function getOrLoadRun(runId: string, ownerEmail: string): StoredRun | undefined {
+  let entry = runStore.get(runId);
+  if (!entry) {
+    const persisted = loadPersistedRunState(runId);
+    if (!persisted) return undefined;
+    const rehydratedSandbox =
+      persisted.workDir && sandboxProvider.rehydrate
+        ? sandboxProvider.rehydrate(runId, persisted.workDir) ?? undefined
+        : undefined;
+    entry = {
+      state: persisted,
+      sandbox: rehydratedSandbox,
+      listeners: new Set(),
+    };
+    runStore.set(runId, entry);
+  }
+  if (entry.state.ownerEmail && entry.state.ownerEmail !== ownerEmail) {
+    return undefined;
+  }
+  return entry;
+}
+
+function broadcastEvent(entry: StoredRun, evt: RunEvent, state: RunState) {
+  entry.state = state;
+  savePersistedRunState(state);
+  updateProjectByRunId(state.id, { status: state.phase });
+  for (const listener of entry.listeners) {
+    listener(evt, state);
+  }
+}
+
+function launchRunExecution(
+  entry: StoredRun,
+  params: {
+    prompt: string;
+    design?: DesignPreferences;
+    envVars?: Record<string, string>;
+    assets?: UploadedAsset[];
+    supabaseProjectId?: string;
+    supabaseProjectName?: string;
+    supabaseToken?: string;
+    clarificationAnswers?: Record<string, string>;
+    confirmDestructive?: boolean;
+    interactiveMode?: boolean;
+    existingState?: RunState;
+  },
+) {
+  const runner = new HarnessRunner(new MultiModelRouter(), sandboxProvider);
+
+  void runner
+    .run({
+      runId: entry.state.id,
+      ownerEmail: entry.state.ownerEmail,
+      prompt: params.prompt,
+      design: params.design,
+      envVars: params.envVars,
+      assets: params.assets,
+      supabaseProjectId: params.supabaseProjectId,
+      supabaseProjectName: params.supabaseProjectName,
+      supabaseToken: params.supabaseToken,
+      clarificationAnswers: params.clarificationAnswers,
+      confirmDestructive: params.confirmDestructive,
+      interactiveMode: params.interactiveMode,
+      existingState: params.existingState,
+      onEvent: (evt, state) => {
+        broadcastEvent(entry, evt, state);
+      },
+    })
+    .then(({ state, sandbox, server }) => {
+      entry.state = state;
+      if (sandbox) entry.sandbox = sandbox;
+      if (server) entry.server = server;
+      if (state.phase === "READY" || state.phase === "FAILED") {
+        entry.pendingEnvVars = undefined;
+        entry.pendingAssets = undefined;
+        entry.pendingSupabaseToken = undefined;
+      }
+      savePersistedRunState(state);
+      updateProjectByRunId(state.id, { status: state.phase });
+    });
+}
+
+export async function startHarnessRun(params: {
+  ownerEmail?: string;
+  prompt: string;
+  design?: DesignPreferences;
+  supabaseProjectId?: string;
+  supabaseProjectName?: string;
+  supabaseToken?: string;
+  envVars?: Record<string, string>;
+  assets?: UploadedAsset[];
+  confirmDestructive?: boolean;
+  interactiveMode?: boolean;
+}): Promise<string> {
+  const runId = `run-${crypto.randomUUID().slice(0, 8)}`;
+  const cleanEnv = sanitizeEnvVars(params.envVars);
+  const initialState: RunState = {
+    id: runId,
+    ownerEmail: params.ownerEmail,
+    prompt: params.prompt,
+    phase: "QUEUED",
+    design: params.design,
+    envKeys: Object.keys(cleanEnv),
+    assets: (params.assets ?? []).map((a) => `public/assets/${a.filename}`),
+    confirmDestructive: params.confirmDestructive,
+    supabaseProjectId: params.supabaseProjectId,
+    supabaseProjectName: params.supabaseProjectName,
+    checkpoints: [],
+    attempts: [],
+    totalTokens: 0,
+    startedAt: Date.now(),
+    events: [],
+  };
+
+  const entry: StoredRun = {
+    state: initialState,
+    pendingEnvVars: cleanEnv,
+    pendingAssets: params.assets,
+    pendingSupabaseToken: params.supabaseToken,
+    listeners: new Set(),
+  };
+  runStore.set(runId, entry);
+  savePersistedRunState(initialState);
+
+  launchRunExecution(entry, {
+    prompt: params.prompt,
+    design: params.design,
+    envVars: cleanEnv,
+    assets: params.assets,
+    supabaseProjectId: params.supabaseProjectId,
+    supabaseProjectName: params.supabaseProjectName,
+    supabaseToken: params.supabaseToken,
+    confirmDestructive: params.confirmDestructive,
+    interactiveMode: params.interactiveMode,
+  });
+
+  return runId;
+}
+
+export const runsRoute = new Hono();
+
+runsRoute.post("/", async (c) => {
+  const session = await getSession(c);
+  if (!session.googleUser) {
+    return c.json({ error: "Unauthorized" }, 401);
+  }
+
+  const body = await c.req.json().catch(() => null);
+  const parsed = CreateRunSchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: parsed.error.flatten() }, 400);
+  }
+
+  let cleanEnv: Record<string, string> = {};
+  try {
+    cleanEnv = sanitizeEnvVars(parsed.data.envVars);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : "Invalid envVars" }, 400);
+  }
+
+  const runId = await startHarnessRun({
+    ownerEmail: session.googleUser.email,
+    prompt: parsed.data.prompt,
+    design: parsed.data.design,
+    supabaseProjectId: parsed.data.supabaseProjectId,
+    supabaseProjectName: parsed.data.supabaseProjectName,
+    supabaseToken: session.supabaseToken,
+    envVars: cleanEnv,
+    assets: parsed.data.assets,
+    confirmDestructive: parsed.data.confirmDestructive,
+    interactiveMode: parsed.data.interactiveMode ?? true,
+  });
+
+  return c.json({ runId, status: "QUEUED" }, 202);
+});
+
+runsRoute.get("/:id", async (c) => {
+  const session = await getSession(c);
+  if (!session.googleUser) {
+    return c.json({ error: "Unauthorized" }, 401);
+  }
+  const entry = getOrLoadRun(c.req.param("id"), session.googleUser.email);
+  if (!entry) {
+    return c.json({ error: "Run not found" }, 404);
+  }
+
+  // If API restarted and sandbox still exists for a READY run, restore live preview server
+  if (entry.state.phase === "READY" && entry.sandbox && !entry.server) {
+    try {
+      const alive = entry.state.previewUrl
+        ? await fetch(`${entry.state.previewUrl}/api/health`).then((r) => r.ok).catch(() => false)
+        : false;
+      if (!alive) {
+        entry.server = await entry.sandbox.startServer();
+        entry.state.previewUrl = entry.server.previewUrl;
+        savePersistedRunState(entry.state);
+      }
+    } catch {
+      // Leave previewUrl absent if server cannot restart
+    }
+  }
+
+  return c.json(entry.state);
+});
+
+runsRoute.post("/:id/confirm", async (c) => {
+  const session = await getSession(c);
+  if (!session.googleUser) {
+    return c.json({ error: "Unauthorized" }, 401);
+  }
+  const entry = getOrLoadRun(c.req.param("id"), session.googleUser.email);
+  if (!entry) {
+    return c.json({ error: "Run not found" }, 404);
+  }
+  if (entry.state.phase !== "AWAITING_CONFIRMATION" || !entry.state.pendingConfirmation) {
+    return c.json({ error: "Run is not awaiting destructive confirmation" }, 400);
+  }
+
+  const body = await c.req.json().catch(() => null);
+  const parsed = ConfirmSchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: parsed.error.flatten() }, 400);
+  }
+
+  if (!parsed.data.confirmed) {
+    entry.state.pendingConfirmation = undefined;
+    entry.state.error = "Destructive operation cancelled by user.";
+    entry.state.finishedAt = Date.now();
+    broadcastEvent(
+      entry,
+      {
+        timestamp: new Date().toISOString(),
+        phase: "FAILED",
+        message: entry.state.error,
+      },
+      entry.state,
+    );
+    return c.json({ ok: true, state: entry.state });
+  }
+
+  const required = entry.state.pendingConfirmation.requiredPhrase;
+  if ((parsed.data.confirmationPhrase ?? "").trim() !== required) {
+    return c.json(
+      { error: `Confirmation phrase mismatch. Type "${required}" exactly to proceed.` },
+      400,
+    );
+  }
+
+  entry.state.confirmDestructive = true;
+  entry.state.pendingConfirmation = undefined;
+
+  if (entry.pendingFollowUpPrompt && entry.sandbox) {
+    const followUp = entry.pendingFollowUpPrompt;
+    entry.pendingFollowUpPrompt = undefined;
+    const runner = new HarnessRunner(new MultiModelRouter(), sandboxProvider);
+    void runner
+      .iterate({
+        state: entry.state,
+        sandbox: entry.sandbox,
+        followUpPrompt: followUp,
+        confirmDestructive: true,
+        onEvent: (evt, state) => broadcastEvent(entry, evt, state),
+      })
+      .then(({ state, server }) => {
+        entry.state = state;
+        if (server) entry.server = server;
+        savePersistedRunState(state);
+        updateProjectByRunId(state.id, { status: state.phase });
+      });
+    return c.json({ ok: true, status: "RESUMED_ITERATE" });
+  }
+
+  launchRunExecution(entry, {
+    prompt: entry.state.prompt,
+    design: entry.state.design,
+    envVars: entry.pendingEnvVars,
+    assets: entry.pendingAssets,
+    supabaseProjectId: entry.state.supabaseProjectId,
+    supabaseProjectName: entry.state.supabaseProjectName,
+    supabaseToken: session.supabaseToken ?? entry.pendingSupabaseToken,
+    clarificationAnswers: entry.state.clarificationAnswers,
+    confirmDestructive: true,
+    interactiveMode: true,
+    existingState: entry.state,
+  });
+
+  return c.json({ ok: true, status: "RESUMED" });
+});
+
+runsRoute.post("/:id/resume", async (c) => {
+  const session = await getSession(c);
+  if (!session.googleUser) {
+    return c.json({ error: "Unauthorized" }, 401);
+  }
+  const entry = getOrLoadRun(c.req.param("id"), session.googleUser.email);
+  if (!entry) {
+    return c.json({ error: "Run not found" }, 404);
+  }
+  if (entry.state.phase !== "AWAITING_CLARIFICATION") {
+    return c.json({ error: "Run is not awaiting clarification" }, 400);
+  }
+
+  const body = await c.req.json().catch(() => null);
+  const parsed = ResumeClarifySchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: parsed.error.flatten() }, 400);
+  }
+
+  let extraEnv: Record<string, string> = {};
+  try {
+    extraEnv = sanitizeEnvVars(parsed.data.envVars);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : "Invalid envVars" }, 400);
+  }
+
+  entry.pendingEnvVars = { ...(entry.pendingEnvVars ?? {}), ...extraEnv };
+  entry.state.clarificationAnswers = parsed.data.answers;
+  if (parsed.data.design) {
+    entry.state.design = parsed.data.design;
+  }
+
+  launchRunExecution(entry, {
+    prompt: entry.state.prompt,
+    design: entry.state.design,
+    envVars: entry.pendingEnvVars,
+    assets: entry.pendingAssets,
+    supabaseProjectId: entry.state.supabaseProjectId,
+    supabaseProjectName: entry.state.supabaseProjectName,
+    supabaseToken: session.supabaseToken ?? entry.pendingSupabaseToken,
+    clarificationAnswers: parsed.data.answers,
+    confirmDestructive: entry.state.confirmDestructive,
+    interactiveMode: false,
+    existingState: entry.state,
+  });
+
+  return c.json({ ok: true, status: "RESUMED" });
+});
+
+runsRoute.post("/:id/iterate", async (c) => {
+  const session = await getSession(c);
+  if (!session.googleUser) {
+    return c.json({ error: "Unauthorized" }, 401);
+  }
+  const entry = getOrLoadRun(c.req.param("id"), session.googleUser.email);
+  if (!entry?.sandbox) {
+    return c.json({ error: "Sandbox not available for iteration" }, 404);
+  }
+
+  const body = await c.req.json().catch(() => null);
+  const parsed = IterateSchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: parsed.error.flatten() }, 400);
+  }
+
+  await entry.server?.stop().catch(() => {});
+  entry.server = undefined;
+  entry.pendingFollowUpPrompt = parsed.data.prompt;
+
+  const runner = new HarnessRunner(new MultiModelRouter(), sandboxProvider);
+  void runner
+    .iterate({
+      state: entry.state,
+      sandbox: entry.sandbox,
+      followUpPrompt: parsed.data.prompt,
+      confirmDestructive: parsed.data.confirmDestructive,
+      onEvent: (evt, state) => broadcastEvent(entry, evt, state),
+    })
+    .then(({ state, server }) => {
+      entry.state = state;
+      if (server) entry.server = server;
+      if (state.phase !== "AWAITING_CONFIRMATION") {
+        entry.pendingFollowUpPrompt = undefined;
+      }
+      savePersistedRunState(state);
+      updateProjectByRunId(state.id, { status: state.phase });
+    });
+
+  return c.json({ ok: true, status: "ITERATING" }, 202);
+});
+
+runsRoute.post("/:id/migrate", async (c) => {
+  const session = await getSession(c);
+  if (!session.googleUser) {
+    return c.json({ error: "Unauthorized" }, 401);
+  }
+  if (!session.supabaseToken) {
+    return c.json({ error: "Supabase not connected" }, 401);
+  }
+  const entry = getOrLoadRun(c.req.param("id"), session.googleUser.email);
+  if (!entry?.sandbox || !entry.state.supabaseProjectId) {
+    return c.json({ error: "Sandbox or Supabase project not found" }, 404);
+  }
+
+  const sql = await entry.sandbox.readFile("supabase/migrations/001_init.sql").catch(() => "");
+  if (!sql.trim()) {
+    return c.json({ error: "No supabase/migrations/001_init.sql found in sandbox" }, 404);
+  }
+
+  const body = (await c.req.json().catch(() => ({}))) as { allowDestructive?: boolean };
+  try {
+    await runSupabaseSql(session.supabaseToken, entry.state.supabaseProjectId, sql, {
+      allowDestructive: Boolean(body.allowDestructive),
+    });
+    entry.state.migrationApplied = true;
+    entry.state.migrationError = undefined;
+    savePersistedRunState(entry.state);
+    return c.json({ ok: true });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    entry.state.migrationApplied = false;
+    entry.state.migrationError = message;
+    savePersistedRunState(entry.state);
+    return c.json({ error: message }, 400);
+  }
+});
+
+runsRoute.get("/:id/stream", async (c) => {
+  const session = await getSession(c);
+  if (!session.googleUser) {
+    return c.json({ error: "Unauthorized" }, 401);
+  }
+  const entry = getOrLoadRun(c.req.param("id"), session.googleUser.email);
+  if (!entry) {
+    return c.json({ error: "Run not found" }, 404);
+  }
+
+  return streamSSE(c, async (stream) => {
+    for (const evt of entry.state.events) {
+      await stream.writeSSE({
+        event: evt.phase,
+        data: JSON.stringify(evt),
+      });
+    }
+
+    if (entry.state.phase === "READY" || entry.state.phase === "FAILED") {
+      await stream.writeSSE({
+        event: "DONE",
+        data: JSON.stringify({
+          phase: entry.state.phase,
+          previewUrl: entry.state.previewUrl,
+        }),
+      });
+      return;
+    }
+
+    await new Promise<void>((resolve) => {
+      const listener = async (evt: RunEvent, state: RunState) => {
+        await stream.writeSSE({
+          event: evt.phase,
+          data: JSON.stringify(evt),
+        });
+        if (state.phase === "READY" || state.phase === "FAILED") {
+          await stream.writeSSE({
+            event: "DONE",
+            data: JSON.stringify({
+              phase: state.phase,
+              previewUrl: state.previewUrl,
+            }),
+          });
+          entry.listeners.delete(listener);
+          resolve();
+        }
+      };
+
+      entry.listeners.add(listener);
+      stream.onAbort(() => {
+        entry.listeners.delete(listener);
+        resolve();
+      });
+    });
+  });
+});
+
+runsRoute.get("/:id/files", async (c) => {
+  const session = await getSession(c);
+  if (!session.googleUser) {
+    return c.json({ error: "Unauthorized" }, 401);
+  }
+  const entry = getOrLoadRun(c.req.param("id"), session.googleUser.email);
+  if (!entry?.sandbox) {
+    return c.json({ error: "Sandbox not available" }, 404);
+  }
+  const files = await entry.sandbox.listFiles();
+  return c.json({ files });
+});
+
+runsRoute.get("/:id/file", async (c) => {
+  const session = await getSession(c);
+  if (!session.googleUser) {
+    return c.json({ error: "Unauthorized" }, 401);
+  }
+  const entry = getOrLoadRun(c.req.param("id"), session.googleUser.email);
+  const path = c.req.query("path");
+  if (!entry?.sandbox || !path) {
+    return c.json({ error: "Sandbox or path not available" }, 404);
+  }
+  try {
+    if (BINARY_EXT_RE.test(path)) {
+      const buf = await entry.sandbox.readFileBuffer(path);
+      return c.json({ path, content: `[Binary asset: ${buf.byteLength} bytes]`, binary: true });
+    }
+    const content = await entry.sandbox.readFile(path);
+    return c.json({ path, content });
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : "Read failed" }, 400);
+  }
+});
+
+runsRoute.post("/:id/publish", async (c) => {
+  const session = await getSession(c);
+  if (!session.googleUser) {
+    return c.json({ error: "Unauthorized" }, 401);
+  }
+
+  const id = c.req.param("id");
+  const entry = getOrLoadRun(id, session.googleUser.email);
+  if (!entry?.sandbox) {
+    return c.json({ error: "Run or sandbox not found" }, 404);
+  }
+
+  if (!session.githubToken) {
+    return c.json({ error: "GitHub not connected" }, 401);
+  }
+
+  const body = (await c.req.json().catch(() => ({}))) as { repoName?: string };
+  const repoName =
+    body.repoName?.trim() ||
+    `${entry.state.appSpec?.appName ?? "next-amber-app"}-${id.slice(-4)}`;
+
+  const paths = await entry.sandbox.listFiles();
+  const safePaths = paths.filter(
+    (p) => p === ".env.example" || (!p.startsWith(".env") && !p.startsWith(".git")),
+  );
+
+  const textFilesForScan: Array<{ path: string; content: string }> = [];
+  const files: RepoFilePayload[] = await Promise.all(
+    safePaths.map(async (path) => {
+      if (BINARY_EXT_RE.test(path)) {
+        const buf = await entry.sandbox!.readFileBuffer(path);
+        return {
+          path,
+          content: buf.toString("base64"),
+          encoding: "base64" as const,
+        };
+      }
+      const content = await entry.sandbox!.readFile(path);
+      textFilesForScan.push({ path, content });
+      return {
+        path,
+        content,
+        encoding: "utf-8" as const,
+      };
+    }),
+  );
+
+  // Final pre-push security scan on all text files
+  const violations = scanAntiLegacyAndSecrets(textFilesForScan, {
+    allowDestructiveSql: entry.state.confirmDestructive,
+  });
+  if (violations.length > 0) {
+    return c.json({ error: "Pre-push guardrail failed", violations }, 400);
+  }
+
+  const { repoUrl, fullName } = await createRepoAndPush({
+    token: session.githubToken,
+    repoName,
+    description: entry.state.appSpec?.summary,
+    files,
+  });
+
+  const vercelDeployUrl = buildVercelCloneUrl(
+    repoUrl,
+    repoName,
+    entry.state.envKeys,
+  );
+
+  updateProjectByRunId(id, {
+    repoUrl,
+    vercelDeployUrl,
+    status: "DEPLOYED",
+  });
+
+  // Tear down temporary sandbox immediately after pushing to user's GitHub
+  await entry.server?.stop().catch(() => {});
+  await entry.sandbox.destroy().catch(() => {});
+  entry.sandbox = undefined;
+  entry.server = undefined;
+  entry.state.workDir = undefined;
+  savePersistedRunState(entry.state);
+
+  return c.json({ repoUrl, fullName, vercelDeployUrl });
+});
+
+runsRoute.delete("/:id", async (c) => {
+  const session = await getSession(c);
+  if (!session.googleUser) {
+    return c.json({ error: "Unauthorized" }, 401);
+  }
+  const id = c.req.param("id");
+  const entry = getOrLoadRun(id, session.googleUser.email);
+  if (!entry) {
+    return c.json({ error: "Run not found" }, 404);
+  }
+  if (c.req.query("confirmed") !== "true") {
+    return c.json(
+      { error: "Destructive sandbox delete requires ?confirmed=true" },
+      400,
+    );
+  }
+
+  await entry.server?.stop().catch(() => {});
+  await entry.sandbox?.destroy().catch(() => {});
+  runStore.delete(id);
+  deletePersistedRunState(id);
+  return c.json({ ok: true });
+});
