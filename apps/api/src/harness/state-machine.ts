@@ -48,6 +48,7 @@ export type AppSpec = z.infer<typeof AppSpecSchema>;
 
 export type RunPhase =
   | "QUEUED"
+  | "AWAITING_DB_SETUP"
   | "PREFLIGHT"
   | "AWAITING_CONFIRMATION"
   | "AWAITING_CLARIFICATION"
@@ -88,6 +89,10 @@ export interface RunState {
   confirmDestructive?: boolean;
   requirePlanApproval?: boolean;
   planApproved?: boolean;
+  requireDbSetup?: boolean;
+  dbSetupCompleted?: boolean;
+  pendingFollowUpPrompt?: string;
+  pendingFollowUpMode?: boolean;
   supabaseProjectId?: string;
   supabaseProjectName?: string;
   migrationApplied?: boolean;
@@ -217,6 +222,9 @@ export class HarnessRunner {
     confirmDestructive?: boolean;
     requirePlanApproval?: boolean;
     planApproved?: boolean;
+    requireDbSetup?: boolean;
+    dbSetupCompleted?: boolean;
+    siteNameProvided?: boolean;
     interactiveMode?: boolean;
     existingState?: RunState;
     onEvent?: RunListener;
@@ -260,6 +268,10 @@ export class HarnessRunner {
         requirePlanApproval:
           params.requirePlanApproval ?? params.existingState.requirePlanApproval,
         planApproved: params.planApproved ?? params.existingState.planApproved,
+        requireDbSetup: params.requireDbSetup ?? params.existingState.requireDbSetup,
+        dbSetupCompleted: params.dbSetupCompleted ?? params.existingState.dbSetupCompleted,
+        supabaseProjectId: params.supabaseProjectId ?? params.existingState.supabaseProjectId,
+        supabaseProjectName: params.supabaseProjectName ?? params.existingState.supabaseProjectName,
         pendingConfirmation: undefined,
         clarifyingQuestions: undefined,
         error: undefined,
@@ -278,6 +290,8 @@ export class HarnessRunner {
         confirmDestructive: params.confirmDestructive,
         requirePlanApproval: params.requirePlanApproval,
         planApproved: params.planApproved,
+        requireDbSetup: params.requireDbSetup,
+        dbSetupCompleted: params.dbSetupCompleted ?? !params.requireDbSetup,
         supabaseProjectId: params.supabaseProjectId,
         supabaseProjectName: params.supabaseProjectName,
         checkpoints: [],
@@ -308,6 +322,14 @@ export class HarnessRunner {
     let server: RunningServer | undefined;
 
     try {
+      if (state.requireDbSetup && !state.dbSetupCompleted) {
+        emit(
+          "AWAITING_DB_SETUP",
+          "Configure Supabase database & password (or skip DB) in the popup to proceed.",
+        );
+        return { state };
+      }
+
       const templateCtx = loadTemplateContext();
       const envManifest = buildEnvManifestPrompt(state.envKeys);
       const designSummary = buildDesignPromptSummary(state.design);
@@ -317,7 +339,7 @@ export class HarnessRunner {
       const assetsBlock =
         state.assets.length > 0
           ? `\nUploaded Static Assets already placed in sandbox:\n${state.assets.map((p) => `- ${p} (reference in UI as /${p.replace(/^public\//, "")})`).join("\n")}`
-          : "";
+          : "\nLogo / Brand Asset: No custom logo uploaded — generate a clean custom SVG brand mark at public/assets/logo.svg matching the selected colour palette and reference it as /assets/logo.svg.";
 
       let appSpec: AppSpec;
       if (state.planApproved && state.appSpec) {
@@ -332,12 +354,16 @@ export class HarnessRunner {
         const preflight = await analyzePreflight({
           prompt: cleanPrompt,
           envKeys: state.envKeys,
-          hasSupabase: Boolean(params.supabaseProjectId),
+          hasSupabase: Boolean(params.supabaseProjectId || state.supabaseProjectId),
           hasDbConnectionCredentials: hasDbCredentials,
-          supabaseProjectName: params.supabaseProjectName,
+          supabaseProjectName: params.supabaseProjectName ?? state.supabaseProjectName,
           clarificationAnswers: state.clarificationAnswers,
           confirmDestructive: state.confirmDestructive,
           interactiveMode: params.interactiveMode,
+          hasUserProvidedSiteName:
+            params.siteNameProvided || Boolean(state.clarificationAnswers?.site_name),
+          hasUserProvidedDesign: Boolean(state.design),
+          hasAssets: state.assets.length > 0,
           router: this.router,
         });
 
@@ -724,7 +750,7 @@ Pre-installed dependencies: ${Object.keys(templateCtx.dependencies).join(", ")}`
           },
           {
             role: "user",
-            content: `Original Prompt: ${state.prompt}\n\nPrevious Plan:\n${JSON.stringify(state.appSpec, null, 2)}\n\nUser Revision Feedback:\n${cleanFeedback}\n\n${designSummary}\n\n${envManifest}`,
+            content: `${state.pendingFollowUpMode && state.pendingFollowUpPrompt ? `Original Prompt: ${state.prompt}\nActive Change Request: ${state.pendingFollowUpPrompt}` : `Original Prompt: ${state.prompt}`}\n\nPrevious Plan:\n${JSON.stringify(state.appSpec, null, 2)}\n\nUser Revision Feedback:\n${cleanFeedback}\n\n${designSummary}\n\n${envManifest}`,
           },
         ],
       });
@@ -745,14 +771,17 @@ Pre-installed dependencies: ${Object.keys(templateCtx.dependencies).join(", ")}`
   }
 
   /**
-   * Applies a follow-up edit prompt to an existing sandbox, with preflight safety
-   * checks, git checkpointing, and Two-Gate verification.
+   * Applies a follow-up edit/feature prompt to an existing sandbox with full
+   * Clarify -> Plan Mode -> Approval -> Code/DB Sync -> Two-Gate Verification.
    */
   async iterate(params: {
     state: RunState;
     sandbox: SandboxInstance;
     followUpPrompt: string;
+    clarificationAnswers?: Record<string, string>;
     confirmDestructive?: boolean;
+    planApproved?: boolean;
+    interactiveMode?: boolean;
     onEvent?: RunListener;
     keepServerAlive?: boolean;
   }): Promise<{ state: RunState; server?: RunningServer }> {
@@ -762,6 +791,15 @@ Pre-installed dependencies: ${Object.keys(templateCtx.dependencies).join(", ")}`
     state.finishedAt = undefined;
     state.error = undefined;
     state.pendingConfirmation = undefined;
+    state.clarifyingQuestions = undefined;
+    state.pendingFollowUpPrompt = cleanFollowUp;
+    state.pendingFollowUpMode = true;
+    if (params.clarificationAnswers) {
+      state.clarificationAnswers = {
+        ...(state.clarificationAnswers ?? {}),
+        ...params.clarificationAnswers,
+      };
+    }
 
     const emit = (phase: RunPhase, message: string) => {
       state.phase = phase;
@@ -782,27 +820,118 @@ Pre-installed dependencies: ${Object.keys(templateCtx.dependencies).join(", ")}`
 
     let server: RunningServer | undefined;
     try {
-      emit("PREFLIGHT", "Checking follow-up request safety...");
-      const preflight = await analyzePreflight({
-        prompt: cleanFollowUp,
-        envKeys: state.envKeys,
-        hasSupabase: Boolean(state.supabaseProjectId),
-        supabaseProjectName: state.supabaseProjectName,
-        confirmDestructive: params.confirmDestructive,
-        interactiveMode: false,
-      });
-
-      if (preflight.status === "NEEDS_CONFIRMATION") {
-        state.pendingConfirmation = preflight.confirmation;
-        emit("AWAITING_CONFIRMATION", preflight.confirmation.reason);
-        return { state };
-      }
-
-      emit("GENERATE_CODE", `Applying follow-up edit: "${cleanFollowUp.slice(0, 80)}"...`);
-      const agentsMd = await sandbox.readFile("AGENTS.md").catch(() => "");
+      const templateCtx = loadTemplateContext();
+      const agentsMd = await sandbox.readFile("AGENTS.md").catch(() => templateCtx.agentsMd);
       const fileTree = (await sandbox.listFiles()).join("\n");
       const envManifest = buildEnvManifestPrompt(state.envKeys);
       const designSummary = buildDesignPromptSummary(state.design);
+
+      if (!(params.planApproved && state.appSpec)) {
+        emit("PREFLIGHT", "Analyzing follow-up request safety & clarifying questions...");
+        const preflight = await analyzePreflight({
+          prompt: cleanFollowUp,
+          envKeys: state.envKeys,
+          hasSupabase: Boolean(state.supabaseProjectId),
+          hasDbConnectionCredentials: true,
+          supabaseProjectName: state.supabaseProjectName,
+          clarificationAnswers: params.clarificationAnswers,
+          confirmDestructive: params.confirmDestructive,
+          interactiveMode: params.interactiveMode,
+          isFollowUp: true,
+          hasUserProvidedSiteName: true,
+          hasUserProvidedDesign: false,
+          hasAssets: state.assets.length > 0,
+          existingAppSpec: state.appSpec
+            ? {
+                appName: state.appSpec.appName,
+                summary: state.appSpec.summary,
+                routes: state.appSpec.routes,
+                dbTables: state.appSpec.dbTables,
+              }
+            : undefined,
+          router: this.router,
+        });
+
+        if (preflight.status === "NEEDS_CONFIRMATION") {
+          state.pendingConfirmation = preflight.confirmation;
+          emit("AWAITING_CONFIRMATION", preflight.confirmation.reason);
+          return { state };
+        }
+
+        if (preflight.status === "NEEDS_CLARIFICATION") {
+          state.clarifyingQuestions = preflight.questions;
+          emit(
+            "AWAITING_CLARIFICATION",
+            `Waiting for your answers on ${preflight.questions.length} follow-up question(s).`,
+          );
+          return { state };
+        }
+
+        emit("PLAN", `Planning follow-up changes for "${cleanFollowUp.slice(0, 80)}"...`);
+        const followUpAnswersBlock = params.clarificationAnswers
+          ? `\nUser Clarification Answers:\n${JSON.stringify(params.clarificationAnswers, null, 2)}`
+          : "";
+        const planRes = await this.router.generateJSON({
+          role: "planner",
+          schema: AppSpecSchema,
+          messages: [
+            {
+              role: "system",
+              content: `You are a Next.js 16 App Router + Prisma 7 + Supabase (Auth & Storage) architect planning an incremental update to an existing app.
+Preserve existing working routes/models unless asked to remove them, and return the complete updated AppSpec JSON (appName, summary, implementationPlan, routes, apiRoutes, dbTables, prismaSchema, storageBuckets, sqlMigration, packages).
+
+Pre-installed template rules:
+${templateCtx.agentsMd}
+
+Pre-installed dependencies: ${Object.keys(templateCtx.dependencies).join(", ")}`,
+            },
+            {
+              role: "user",
+              content: `Follow-up Request: ${cleanFollowUp}${followUpAnswersBlock}\n\nCurrent AppSpec:\n${JSON.stringify(state.appSpec, null, 2)}\n\nExisting Files:\n${fileTree}\n\n${designSummary}\n\n${envManifest}`,
+            },
+          ],
+        });
+        state.appSpec = AppSpecSchema.parse(planRes.data);
+        state.planApproved = false;
+        state.totalTokens += planRes.totalTokens;
+        emit("PLAN", `Planned update "${state.appSpec.appName}" via ${planRes.provider}/${planRes.model}`);
+
+        if (state.requirePlanApproval && !params.planApproved) {
+          emit(
+            "AWAITING_PLAN_APPROVAL",
+            "Change plan ready for your review. Approve, edit, or revise before modifying code.",
+          );
+          return { state };
+        }
+      } else {
+        emit("PLAN", "Applying approved follow-up plan...");
+      }
+
+      // Sync theme CSS & Prisma schema if updated
+      await sandbox.writeFile("src/app/globals.css", buildDesignCssBlock(state.design));
+      if (state.appSpec?.prismaSchema?.trim()) {
+        await sandbox.writeFile("prisma/schema.prisma", `${state.appSpec.prismaSchema.trim()}\n`);
+        await sandbox.exec("npx prisma generate", { timeoutMs: 60_000 });
+        if (state.envKeys.includes("DATABASE_URL") || state.envKeys.includes("DIRECT_URL")) {
+          const pushCmd =
+            params.confirmDestructive || state.confirmDestructive
+              ? "npx prisma db push --accept-data-loss"
+              : "npx prisma db push";
+          const pushRes = await sandbox.exec(pushCmd, { timeoutMs: 60_000 });
+          if (pushRes.exitCode === 0) {
+            state.migrationApplied = true;
+            state.migrationError = undefined;
+          } else {
+            state.migrationApplied = false;
+            state.migrationError = redactConnectionSecrets(
+              `${pushRes.stdout}\n${pushRes.stderr}`.trim(),
+            ).slice(0, 500);
+          }
+        }
+      }
+
+      emit("GENERATE_CODE", `Applying follow-up edit: "${cleanFollowUp.slice(0, 80)}"...`);
+      const updatedFileTree = (await sandbox.listFiles()).join("\n");
 
       const editRes = await this.runToolLoop({
         role: "coder",
@@ -811,11 +940,11 @@ Pre-installed dependencies: ${Object.keys(templateCtx.dependencies).join(", ")}`
         messages: [
           {
             role: "system",
-            content: `You are an expert Next.js 16 + TypeScript + Supabase developer updating an existing verified project.\n\n${agentsMd}\n\n${designSummary}\n\n${envManifest}\n\nPrefer applyPatch for targeted edits.`,
+            content: `You are an expert Next.js 16 + TypeScript + Prisma 7 + Supabase Auth/Storage developer updating an existing verified project.\n\n${agentsMd}\n\n${designSummary}\n\n${envManifest}\n\nPrefer applyPatch for targeted edits. Keep all DB access strictly on the server via getPrisma().`,
           },
           {
             role: "user",
-            content: `Follow-up Request: ${cleanFollowUp}\n\nOriginal AppSpec:\n${JSON.stringify(state.appSpec, null, 2)}\n\nExisting Files:\n${fileTree}`,
+            content: `Follow-up Request: ${cleanFollowUp}${params.clarificationAnswers ? `\nClarification Answers:\n${JSON.stringify(params.clarificationAnswers, null, 2)}` : ""}\n\nApproved Updated AppSpec:\n${JSON.stringify(state.appSpec, null, 2)}\n\nExisting Files:\n${updatedFileTree}`,
           },
         ],
         onTool: (name) => emit("GENERATE_CODE", `Tool: ${name}`),
@@ -846,6 +975,9 @@ Pre-installed dependencies: ${Object.keys(templateCtx.dependencies).join(", ")}`
         allowDestructiveSql: params.confirmDestructive,
       });
 
+      state.pendingFollowUpPrompt = undefined;
+      state.pendingFollowUpMode = undefined;
+      state.planApproved = true;
       if (params.keepServerAlive !== false) {
         server = await sandbox.startServer();
         state.previewUrl = server.previewUrl;

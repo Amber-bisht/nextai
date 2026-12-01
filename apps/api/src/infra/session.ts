@@ -1,5 +1,6 @@
 import { getCookie, setCookie, deleteCookie } from "hono/cookie";
 import type { Context } from "hono";
+import { decryptJson, encryptJson } from "./crypto";
 
 export interface GoogleUser {
   id: string;
@@ -15,46 +16,24 @@ export interface SessionData {
   supabaseToken?: string;
 }
 
+interface OAuthStatePayload {
+  provider: string;
+  nonce: string;
+  returnTo?: string;
+}
+
 const COOKIE_NAME = "next_amber_session";
 const OAUTH_STATE_COOKIE = "next_amber_oauth_state";
-
-async function deriveKey(): Promise<CryptoKey> {
-  const secret = process.env.SESSION_SECRET;
-  if (process.env.NODE_ENV === "production" && (!secret || secret.length < 16)) {
-    throw new Error("SESSION_SECRET (>= 16 chars) is required in production.");
-  }
-  const effective = secret ?? "dev-only-insecure-secret-change-me";
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(effective));
-  return crypto.subtle.importKey("raw", digest, "AES-GCM", false, ["encrypt", "decrypt"]);
-}
 
 export async function getSession(c: Context): Promise<SessionData> {
   const token = getCookie(c, COOKIE_NAME);
   if (!token) return {};
-
-  try {
-    const [ivB64, dataB64] = token.split(".");
-    if (!ivB64 || !dataB64) return {};
-    const iv = Uint8Array.from(atob(ivB64), (ch) => ch.charCodeAt(0));
-    const ciphertext = Uint8Array.from(atob(dataB64), (ch) => ch.charCodeAt(0));
-    const key = await deriveKey();
-    const plainBuf = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, ciphertext);
-    return JSON.parse(new TextDecoder().decode(plainBuf)) as SessionData;
-  } catch {
-    return {};
-  }
+  return (await decryptJson<SessionData>(token)) ?? {};
 }
 
 export async function saveSession(c: Context, data: SessionData): Promise<void> {
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const key = await deriveKey();
-  const encoded = new TextEncoder().encode(JSON.stringify(data));
-  const cipherBuf = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, encoded);
-
-  const ivB64 = btoa(String.fromCharCode(...iv));
-  const dataB64 = btoa(String.fromCharCode(...new Uint8Array(cipherBuf)));
-
-  setCookie(c, COOKIE_NAME, `${ivB64}.${dataB64}`, {
+  const encrypted = await encryptJson(data);
+  setCookie(c, COOKIE_NAME, encrypted, {
     httpOnly: true,
     sameSite: "Lax",
     secure: process.env.NODE_ENV === "production",
@@ -67,21 +46,51 @@ export function clearSession(c: Context): void {
   deleteCookie(c, COOKIE_NAME, { path: "/" });
 }
 
-export function setOAuthState(c: Context, provider: string): string {
-  const state = `${provider}:${crypto.randomUUID()}`;
-  setCookie(c, OAUTH_STATE_COOKIE, state, {
+export function sanitizeReturnTo(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("/") || trimmed.startsWith("//") || trimmed.includes("\\")) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+export function setOAuthState(c: Context, provider: string, returnTo?: string): string {
+  const nonce = `${provider}:${crypto.randomUUID()}`;
+  const payload: OAuthStatePayload = {
+    provider,
+    nonce,
+    returnTo: sanitizeReturnTo(returnTo),
+  };
+  setCookie(c, OAUTH_STATE_COOKIE, JSON.stringify(payload), {
     httpOnly: true,
     sameSite: "Lax",
     secure: process.env.NODE_ENV === "production",
     path: "/",
     maxAge: 60 * 10,
   });
-  return state;
+  return nonce;
 }
 
-export function verifyOAuthState(c: Context, provider: string, state?: string): boolean {
+export function consumeOAuthState(
+  c: Context,
+  provider: string,
+  state?: string,
+): { valid: boolean; returnTo?: string } {
   const cookieVal = getCookie(c, OAUTH_STATE_COOKIE);
   deleteCookie(c, OAUTH_STATE_COOKIE, { path: "/" });
-  if (!cookieVal || !state) return false;
-  return cookieVal === state && state.startsWith(`${provider}:`);
+  if (!cookieVal || !state) return { valid: false };
+  try {
+    const parsed = JSON.parse(cookieVal) as OAuthStatePayload;
+    if (
+      parsed.provider === provider &&
+      parsed.nonce === state &&
+      state.startsWith(`${provider}:`)
+    ) {
+      return { valid: true, returnTo: sanitizeReturnTo(parsed.returnTo) };
+    }
+    return { valid: false };
+  } catch {
+    return { valid: false };
+  }
 }

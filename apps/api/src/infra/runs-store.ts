@@ -6,7 +6,13 @@ import type {
   PendingConfirmation,
 } from "../harness/preflight";
 import { Prisma } from "../generated/prisma/client";
+import { decryptJson, encryptJson } from "./crypto";
 import { getPrisma } from "./db";
+
+export interface EncryptedRunSecrets {
+  envVars?: Record<string, string>;
+  dbPassword?: string;
+}
 
 const writeQueues = new Map<string, Promise<void>>();
 
@@ -36,6 +42,10 @@ async function performSaveRunState(state: RunState): Promise<void> {
     confirmDestructive: state.confirmDestructive ?? null,
     requirePlanApproval: state.requirePlanApproval ?? null,
     planApproved: state.planApproved ?? null,
+    requireDbSetup: state.requireDbSetup ?? null,
+    dbSetupCompleted: state.dbSetupCompleted ?? false,
+    pendingFollowUpPrompt: state.pendingFollowUpPrompt ?? null,
+    pendingFollowUpMode: state.pendingFollowUpMode ?? null,
     supabaseProjectId: state.supabaseProjectId ?? null,
     supabaseProjectName: state.supabaseProjectName ?? null,
     migrationApplied: state.migrationApplied ?? null,
@@ -74,6 +84,39 @@ export function savePersistedRunState(state: RunState): Promise<void> {
   return next;
 }
 
+export function saveEncryptedRunSecrets(
+  runId: string,
+  secrets: EncryptedRunSecrets,
+): Promise<void> {
+  const prev = writeQueues.get(runId) ?? Promise.resolve();
+  const next = prev
+    .catch(() => {})
+    .then(async () => {
+      const cipher = await encryptJson(secrets);
+      await getPrisma().harnessRun.updateMany({
+        where: { id: runId },
+        data: { encryptedSecrets: cipher },
+      });
+    });
+  writeQueues.set(runId, next);
+  return next;
+}
+
+export async function loadEncryptedRunSecrets(
+  runId: string,
+): Promise<EncryptedRunSecrets | undefined> {
+  const pending = writeQueues.get(runId);
+  if (pending) {
+    await pending.catch(() => {});
+  }
+  const row = await getPrisma().harnessRun.findUnique({
+    where: { id: runId },
+    select: { encryptedSecrets: true },
+  });
+  if (!row?.encryptedSecrets) return undefined;
+  return (await decryptJson<EncryptedRunSecrets>(row.encryptedSecrets)) ?? undefined;
+}
+
 export async function loadPersistedRunState(runId: string): Promise<RunState | undefined> {
   const pending = writeQueues.get(runId);
   if (pending) {
@@ -103,6 +146,10 @@ export async function loadPersistedRunState(runId: string): Promise<RunState | u
     confirmDestructive: row.confirmDestructive ?? undefined,
     requirePlanApproval: row.requirePlanApproval ?? undefined,
     planApproved: row.planApproved ?? undefined,
+    requireDbSetup: row.requireDbSetup ?? undefined,
+    dbSetupCompleted: row.dbSetupCompleted,
+    pendingFollowUpPrompt: row.pendingFollowUpPrompt ?? undefined,
+    pendingFollowUpMode: row.pendingFollowUpMode ?? undefined,
     supabaseProjectId: row.supabaseProjectId ?? undefined,
     supabaseProjectName: row.supabaseProjectName ?? undefined,
     migrationApplied: row.migrationApplied ?? undefined,

@@ -119,6 +119,15 @@ export async function updateProjectByRunId(
         ? { vercelDeployUrl: patch.vercelDeployUrl }
         : {}),
       ...(patch.name !== undefined ? { name: patch.name } : {}),
+      ...(patch.design !== undefined ? { design: toJsonInput(patch.design) } : {}),
+      ...(patch.envKeys !== undefined ? { envKeys: patch.envKeys } : {}),
+      ...(patch.assets !== undefined ? { assets: patch.assets } : {}),
+      ...(patch.supabaseProjectId !== undefined
+        ? { supabaseProjectId: patch.supabaseProjectId }
+        : {}),
+      ...(patch.supabaseProjectName !== undefined
+        ? { supabaseProjectName: patch.supabaseProjectName }
+        : {}),
       ...(patch.githubRepoName !== undefined
         ? { githubRepoName: patch.githubRepoName }
         : {}),

@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { clearSession, getSession, saveSession, setOAuthState, verifyOAuthState } from "../infra/session";
+import { clearSession, consumeOAuthState, getSession, saveSession, setOAuthState } from "../infra/session";
 
 export const authRoute = new Hono();
 
@@ -30,7 +30,7 @@ authRoute.get("/google", (c) => {
     return c.json({ error: "GOOGLE_CLIENT_ID not configured" }, 500);
   }
   const redirectUri = `${apiOrigin()}/api/auth/google/callback`;
-  const state = setOAuthState(c, "google");
+  const state = setOAuthState(c, "google", c.req.query("returnTo"));
   const url = new URL("https://accounts.google.com/o/oauth2/v2/auth");
   url.searchParams.set("client_id", clientId);
   url.searchParams.set("redirect_uri", redirectUri);
@@ -44,7 +44,8 @@ authRoute.get("/google", (c) => {
 authRoute.get("/google/callback", async (c) => {
   const code = c.req.query("code");
   const state = c.req.query("state");
-  if (!verifyOAuthState(c, "google", state)) {
+  const stateCheck = consumeOAuthState(c, "google", state);
+  if (!stateCheck.valid) {
     return c.redirect(`${webOrigin()}/?auth_error=google_state`);
   }
   const clientId = process.env.GOOGLE_CLIENT_ID;
@@ -96,7 +97,7 @@ authRoute.get("/google/callback", async (c) => {
     },
   });
 
-  return c.redirect(`${webOrigin()}/dashboard`);
+  return c.redirect(`${webOrigin()}${stateCheck.returnTo ?? "/dashboard"}`);
 });
 
 // GitHub OAuth
@@ -106,7 +107,7 @@ authRoute.get("/github", (c) => {
     return c.json({ error: "GITHUB_CLIENT_ID not configured" }, 500);
   }
   const redirectUri = `${apiOrigin()}/api/auth/github/callback`;
-  const state = setOAuthState(c, "github");
+  const state = setOAuthState(c, "github", c.req.query("returnTo"));
   const url = new URL("https://github.com/login/oauth/authorize");
   url.searchParams.set("client_id", clientId);
   url.searchParams.set("redirect_uri", redirectUri);
@@ -118,7 +119,8 @@ authRoute.get("/github", (c) => {
 authRoute.get("/github/callback", async (c) => {
   const code = c.req.query("code");
   const state = c.req.query("state");
-  if (!verifyOAuthState(c, "github", state)) {
+  const stateCheck = consumeOAuthState(c, "github", state);
+  if (!stateCheck.valid) {
     return c.redirect(`${webOrigin()}/dashboard?auth_error=github_state`);
   }
   const clientId = process.env.GITHUB_CLIENT_ID;
@@ -152,7 +154,7 @@ authRoute.get("/github/callback", async (c) => {
     githubUser: userJson.login,
   });
 
-  return c.redirect(`${webOrigin()}/dashboard`);
+  return c.redirect(`${webOrigin()}${stateCheck.returnTo ?? "/dashboard"}`);
 });
 
 // Supabase OAuth (Management API)
@@ -162,7 +164,7 @@ authRoute.get("/supabase", (c) => {
     return c.json({ error: "SUPABASE_CLIENT_ID not configured" }, 500);
   }
   const redirectUri = `${apiOrigin()}/api/auth/supabase/callback`;
-  const state = setOAuthState(c, "supabase");
+  const state = setOAuthState(c, "supabase", c.req.query("returnTo"));
   const url = new URL("https://api.supabase.com/v1/oauth/authorize");
   url.searchParams.set("client_id", clientId);
   url.searchParams.set("redirect_uri", redirectUri);
@@ -174,7 +176,8 @@ authRoute.get("/supabase", (c) => {
 authRoute.get("/supabase/callback", async (c) => {
   const code = c.req.query("code");
   const state = c.req.query("state");
-  if (!verifyOAuthState(c, "supabase", state)) {
+  const stateCheck = consumeOAuthState(c, "supabase", state);
+  if (!stateCheck.valid) {
     return c.redirect(`${webOrigin()}/dashboard?auth_error=supabase_state`);
   }
   const clientId = process.env.SUPABASE_CLIENT_ID;
@@ -204,5 +207,5 @@ authRoute.get("/supabase/callback", async (c) => {
 
   const current = await getSession(c);
   await saveSession(c, { ...current, supabaseToken: tokenJson.access_token });
-  return c.redirect(`${webOrigin()}/dashboard`);
+  return c.redirect(`${webOrigin()}${stateCheck.returnTo ?? "/dashboard"}`);
 });

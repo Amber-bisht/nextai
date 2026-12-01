@@ -1,9 +1,13 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
   title: "next-amber — Self-Healing Next.js 16 + Supabase Harness",
   description: "Build, verify, and ship full-stack Next.js 16 apps to your own GitHub & Vercel.",
+};
+
+export const viewport: Viewport = {
+  colorScheme: "dark",
 };
 
 export default function RootLayout({

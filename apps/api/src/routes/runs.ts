@@ -17,12 +17,19 @@ import {
 } from "../harness/guardrails";
 import { createSandboxProvider, type RunningServer, type SandboxInstance } from "../infra/sandbox";
 import { getSession } from "../infra/session";
-import { runSupabaseSql } from "../infra/supabase";
+import {
+  buildSupabasePostgresUrls,
+  getSupabaseProject,
+  runSupabaseSql,
+  verifyPostgresConnection,
+} from "../infra/supabase";
 import { buildVercelCloneUrl, createRepoAndPush, type RepoFilePayload } from "../infra/github";
 import { updateProjectByRunId } from "../infra/projects";
 import {
   deletePersistedRunState,
+  loadEncryptedRunSecrets,
   loadPersistedRunState,
+  saveEncryptedRunSecrets,
   savePersistedRunState,
 } from "../infra/runs-store";
 
@@ -42,7 +49,18 @@ const CreateRunSchema = z.object({
   assets: z.array(UploadedAssetSchema).max(5).optional(),
   confirmDestructive: z.boolean().optional(),
   requirePlanApproval: z.boolean().optional(),
+  requireDbSetup: z.boolean().optional(),
   interactiveMode: z.boolean().optional(),
+});
+
+const DbConfigSchema = z.object({
+  mode: z.enum(["existing", "new", "custom", "none"]),
+  supabaseProjectId: z.string().optional(),
+  supabaseProjectName: z.string().optional(),
+  dbPassword: z.string().max(128).optional(),
+  customDatabaseUrl: z.string().max(2000).optional(),
+  customDirectUrl: z.string().max(2000).optional(),
+  envVars: z.record(z.string()).optional(),
 });
 
 const ConfirmSchema = z.object({
@@ -63,6 +81,8 @@ const ResumeClarifySchema = z.object({
   answers: z.record(z.string()),
   envVars: z.record(z.string()).optional(),
   design: DesignPreferencesSchema.optional(),
+  siteName: z.string().min(2).max(60).optional(),
+  assets: z.array(UploadedAssetSchema).max(5).optional(),
 });
 
 const IterateSchema = z.object({
@@ -81,6 +101,7 @@ interface StoredRun {
   pendingSupabaseToken?: string;
   pendingDbPassword?: string;
   pendingFollowUpPrompt?: string;
+  siteNameProvided?: boolean;
   listeners: Set<(event: RunEvent, state: RunState) => void>;
 }
 
@@ -92,6 +113,7 @@ async function getOrLoadRun(runId: string, ownerEmail: string): Promise<StoredRu
   if (!entry) {
     const persisted = await loadPersistedRunState(runId);
     if (!persisted) return undefined;
+    const encryptedSecrets = await loadEncryptedRunSecrets(runId);
     const rehydratedSandbox =
       persisted.workDir && sandboxProvider.rehydrate
         ? sandboxProvider.rehydrate(runId, persisted.workDir) ?? undefined
@@ -99,9 +121,18 @@ async function getOrLoadRun(runId: string, ownerEmail: string): Promise<StoredRu
     entry = {
       state: persisted,
       sandbox: rehydratedSandbox,
+      pendingEnvVars: encryptedSecrets?.envVars,
+      pendingDbPassword: encryptedSecrets?.dbPassword,
+      pendingFollowUpPrompt: persisted.pendingFollowUpPrompt,
       listeners: new Set(),
     };
     runStore.set(runId, entry);
+  } else if (!entry.pendingEnvVars && !entry.pendingDbPassword) {
+    const encryptedSecrets = await loadEncryptedRunSecrets(runId);
+    if (encryptedSecrets) {
+      entry.pendingEnvVars = encryptedSecrets.envVars;
+      entry.pendingDbPassword = encryptedSecrets.dbPassword;
+    }
   }
   if (entry.state.ownerEmail && entry.state.ownerEmail !== ownerEmail) {
     return undefined;
@@ -132,6 +163,9 @@ function launchRunExecution(
     clarificationAnswers?: Record<string, string>;
     confirmDestructive?: boolean;
     requirePlanApproval?: boolean;
+    requireDbSetup?: boolean;
+    dbSetupCompleted?: boolean;
+    siteNameProvided?: boolean;
     planApproved?: boolean;
     interactiveMode?: boolean;
     existingState?: RunState;
@@ -154,6 +188,9 @@ function launchRunExecution(
       clarificationAnswers: params.clarificationAnswers,
       confirmDestructive: params.confirmDestructive,
       requirePlanApproval: params.requirePlanApproval,
+      requireDbSetup: params.requireDbSetup,
+      dbSetupCompleted: params.dbSetupCompleted,
+      siteNameProvided: params.siteNameProvided,
       planApproved: params.planApproved,
       interactiveMode: params.interactiveMode,
       existingState: params.existingState,
@@ -176,6 +213,75 @@ function launchRunExecution(
     });
 }
 
+function launchIterateExecution(
+  entry: StoredRun,
+  params: {
+    followUpPrompt: string;
+    clarificationAnswers?: Record<string, string>;
+    confirmDestructive?: boolean;
+    planApproved?: boolean;
+    interactiveMode?: boolean;
+  },
+) {
+  if (!entry.sandbox) return;
+  const runner = new HarnessRunner(new MultiModelRouter(), sandboxProvider);
+  void runner
+    .iterate({
+      state: entry.state,
+      sandbox: entry.sandbox,
+      followUpPrompt: params.followUpPrompt,
+      clarificationAnswers: params.clarificationAnswers,
+      confirmDestructive: params.confirmDestructive,
+      planApproved: params.planApproved,
+      interactiveMode: params.interactiveMode ?? true,
+      onEvent: (evt, state) => broadcastEvent(entry, evt, state),
+    })
+    .then(async ({ state, server }) => {
+      entry.state = state;
+      if (server) entry.server = server;
+      if (state.phase === "READY" || state.phase === "FAILED") {
+        entry.pendingFollowUpPrompt = undefined;
+        entry.pendingEnvVars = undefined;
+        entry.pendingDbPassword = undefined;
+        entry.pendingAssets = undefined;
+        if (state.phase === "READY") {
+          state.pendingFollowUpMode = undefined;
+          state.pendingFollowUpPrompt = undefined;
+        }
+      }
+      await savePersistedRunState(state);
+      await updateProjectByRunId(state.id, { status: state.phase });
+    });
+}
+
+async function upsertSandboxEnvKeys(
+  sandbox: SandboxInstance,
+  extraEnv: Record<string, string>,
+): Promise<void> {
+  const entries = Object.entries(extraEnv);
+  if (entries.length === 0) return;
+
+  for (const filename of [".env", ".env.example"] as const) {
+    const existing = await sandbox.readFile(filename).catch(() => "");
+    const lines = existing ? existing.split(/\r?\n/) : [];
+    const seen = new Set<string>();
+    const nextLines = lines.map((line) => {
+      const idx = line.indexOf("=");
+      if (idx <= 0) return line;
+      const key = line.slice(0, idx).trim();
+      if (!(key in extraEnv)) return line;
+      seen.add(key);
+      return `${key}=${filename === ".env" ? JSON.stringify(extraEnv[key]) : ""}`;
+    });
+    for (const [key, val] of entries) {
+      if (!seen.has(key)) {
+        nextLines.push(`${key}=${filename === ".env" ? JSON.stringify(val) : ""}`);
+      }
+    }
+    await sandbox.writeFile(filename, `${nextLines.filter((l, i, arr) => i < arr.length - 1 || l !== "").join("\n")}\n`);
+  }
+}
+
 export async function startHarnessRun(params: {
   ownerEmail?: string;
   prompt: string;
@@ -188,6 +294,9 @@ export async function startHarnessRun(params: {
   assets?: UploadedAsset[];
   confirmDestructive?: boolean;
   requirePlanApproval?: boolean;
+  requireDbSetup?: boolean;
+  dbSetupCompleted?: boolean;
+  siteNameProvided?: boolean;
   interactiveMode?: boolean;
 }): Promise<string> {
   const runId = `run-${crypto.randomUUID().slice(0, 8)}`;
@@ -195,16 +304,22 @@ export async function startHarnessRun(params: {
   const dbPass = params.supabaseDbPassword?.trim() || cleanEnv.SUPABASE_DB_PASSWORD;
   delete cleanEnv.SUPABASE_DB_PASSWORD;
 
+  const dbSetupCompleted =
+    params.dbSetupCompleted ??
+    Boolean(!params.requireDbSetup || params.supabaseProjectId || cleanEnv.DATABASE_URL);
+
   const initialState: RunState = {
     id: runId,
     ownerEmail: params.ownerEmail,
     prompt: params.prompt,
-    phase: "QUEUED",
+    phase: params.requireDbSetup && !dbSetupCompleted ? "AWAITING_DB_SETUP" : "QUEUED",
     design: params.design,
     envKeys: Object.keys(cleanEnv),
     assets: (params.assets ?? []).map((a) => `public/assets/${a.filename}`),
     confirmDestructive: params.confirmDestructive,
     requirePlanApproval: params.requirePlanApproval,
+    requireDbSetup: params.requireDbSetup,
+    dbSetupCompleted,
     supabaseProjectId: params.supabaseProjectId,
     supabaseProjectName: params.supabaseProjectName,
     checkpoints: [],
@@ -220,10 +335,17 @@ export async function startHarnessRun(params: {
     pendingAssets: params.assets,
     pendingSupabaseToken: params.supabaseToken,
     pendingDbPassword: dbPass,
+    siteNameProvided: params.siteNameProvided,
     listeners: new Set(),
   };
   runStore.set(runId, entry);
   await savePersistedRunState(initialState);
+  if (Object.keys(cleanEnv).length > 0 || dbPass) {
+    await saveEncryptedRunSecrets(runId, {
+      envVars: cleanEnv,
+      dbPassword: dbPass,
+    });
+  }
 
   launchRunExecution(entry, {
     prompt: params.prompt,
@@ -236,6 +358,9 @@ export async function startHarnessRun(params: {
     supabaseToken: params.supabaseToken,
     confirmDestructive: params.confirmDestructive,
     requirePlanApproval: params.requirePlanApproval,
+    requireDbSetup: params.requireDbSetup,
+    dbSetupCompleted,
+    siteNameProvided: params.siteNameProvided,
     interactiveMode: params.interactiveMode,
   });
 
@@ -275,10 +400,162 @@ runsRoute.post("/", async (c) => {
     assets: parsed.data.assets,
     confirmDestructive: parsed.data.confirmDestructive,
     requirePlanApproval: parsed.data.requirePlanApproval ?? true,
+    requireDbSetup: parsed.data.requireDbSetup ?? false,
     interactiveMode: parsed.data.interactiveMode ?? true,
   });
 
   return c.json({ runId, status: "QUEUED" }, 202);
+});
+
+runsRoute.post("/:id/db-config", async (c) => {
+  const session = await getSession(c);
+  if (!session.googleUser) {
+    return c.json({ error: "Unauthorized" }, 401);
+  }
+  const id = c.req.param("id");
+  const entry = await getOrLoadRun(id, session.googleUser.email);
+  if (!entry) {
+    return c.json({ error: "Run not found" }, 404);
+  }
+  if (entry.state.phase !== "AWAITING_DB_SETUP") {
+    return c.json({ error: "Run is not awaiting database setup" }, 400);
+  }
+
+  const body = await c.req.json().catch(() => null);
+  const parsed = DbConfigSchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: parsed.error.flatten() }, 400);
+  }
+
+  let extraEnv: Record<string, string> = {};
+  try {
+    extraEnv = sanitizeEnvVars(parsed.data.envVars);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : "Invalid envVars" }, 400);
+  }
+
+  const submittedDbPass =
+    parsed.data.dbPassword?.trim() || extraEnv.SUPABASE_DB_PASSWORD?.trim();
+  delete extraEnv.SUPABASE_DB_PASSWORD;
+
+  const prevSecrets = await loadEncryptedRunSecrets(id);
+  const mergedEnv: Record<string, string> = {
+    ...(prevSecrets?.envVars ?? entry.pendingEnvVars ?? {}),
+    ...extraEnv,
+  };
+
+  let finalDbPass: string | undefined =
+    submittedDbPass || prevSecrets?.dbPassword || entry.pendingDbPassword;
+
+  if (parsed.data.mode === "none") {
+    finalDbPass = undefined;
+    delete mergedEnv.DATABASE_URL;
+    delete mergedEnv.DIRECT_URL;
+    entry.state.supabaseProjectId = undefined;
+    entry.state.supabaseProjectName = undefined;
+    entry.state.requireDbSetup = false;
+  } else if (parsed.data.mode === "custom" || parsed.data.customDatabaseUrl?.trim()) {
+    const dbUrl = parsed.data.customDatabaseUrl?.trim();
+    if (!dbUrl) {
+      return c.json({ error: "Enter a PostgreSQL DATABASE_URL connection string." }, 400);
+    }
+    try {
+      await verifyPostgresConnection(dbUrl);
+    } catch (err) {
+      return c.json(
+        {
+          error: `Database connection failed: ${redactConnectionSecrets(
+            err instanceof Error ? err.message : String(err),
+          )}`,
+        },
+        400,
+      );
+    }
+    mergedEnv.DATABASE_URL = dbUrl;
+    mergedEnv.DIRECT_URL = parsed.data.customDirectUrl?.trim() || dbUrl;
+    if (parsed.data.supabaseProjectId) {
+      entry.state.supabaseProjectId = parsed.data.supabaseProjectId;
+      entry.state.supabaseProjectName = parsed.data.supabaseProjectName;
+    }
+  } else {
+    const projectId = parsed.data.supabaseProjectId?.trim() || entry.state.supabaseProjectId;
+    if (!projectId) {
+      return c.json(
+        { error: "Select or create a Supabase project, paste a custom Postgres URL, or choose Skip DB." },
+        400,
+      );
+    }
+    if (!finalDbPass && !mergedEnv.DATABASE_URL) {
+      return c.json(
+        { error: "Enter your Supabase database password to verify direct Prisma Postgres access." },
+        400,
+      );
+    }
+    if (session.supabaseToken && finalDbPass) {
+      try {
+        const proj = await getSupabaseProject(session.supabaseToken, projectId).catch(() => null);
+        if (proj?.status === "ACTIVE_HEALTHY" || parsed.data.mode === "existing") {
+          const { DATABASE_URL } = await buildSupabasePostgresUrls({
+            token: session.supabaseToken,
+            projectRef: projectId,
+            dbPassword: finalDbPass,
+            region: proj?.region,
+          });
+          await verifyPostgresConnection(DATABASE_URL);
+        }
+      } catch (err) {
+        return c.json(
+          {
+            error: `Supabase Postgres authentication failed: ${redactConnectionSecrets(
+              err instanceof Error ? err.message : String(err),
+            )}`,
+          },
+          400,
+        );
+      }
+    }
+    entry.state.supabaseProjectId = projectId;
+    if (parsed.data.supabaseProjectName) {
+      entry.state.supabaseProjectName = parsed.data.supabaseProjectName;
+    }
+  }
+
+  await saveEncryptedRunSecrets(id, {
+    envVars: mergedEnv,
+    dbPassword: finalDbPass,
+  });
+
+  entry.pendingEnvVars = mergedEnv;
+  entry.pendingDbPassword = finalDbPass;
+  entry.state.envKeys = Object.keys(mergedEnv);
+  entry.state.dbSetupCompleted = true;
+  await savePersistedRunState(entry.state);
+  await updateProjectByRunId(id, {
+    envKeys: entry.state.envKeys,
+    supabaseProjectId: entry.state.supabaseProjectId,
+    supabaseProjectName: entry.state.supabaseProjectName,
+    status: "QUEUED",
+  });
+
+  launchRunExecution(entry, {
+    prompt: entry.state.prompt,
+    design: entry.state.design,
+    envVars: mergedEnv,
+    assets: entry.pendingAssets,
+    supabaseProjectId: entry.state.supabaseProjectId,
+    supabaseProjectName: entry.state.supabaseProjectName,
+    supabaseDbPassword: finalDbPass,
+    supabaseToken: session.supabaseToken ?? entry.pendingSupabaseToken,
+    confirmDestructive: entry.state.confirmDestructive,
+    requirePlanApproval: entry.state.requirePlanApproval,
+    requireDbSetup: false,
+    dbSetupCompleted: true,
+    siteNameProvided: entry.siteNameProvided,
+    interactiveMode: true,
+    existingState: entry.state,
+  });
+
+  return c.json({ ok: true, status: "DB_CONFIGURED" });
 });
 
 runsRoute.get("/:id", async (c) => {
@@ -356,39 +633,34 @@ runsRoute.post("/:id/confirm", async (c) => {
   entry.state.confirmDestructive = true;
   entry.state.pendingConfirmation = undefined;
 
-  if (entry.pendingFollowUpPrompt && entry.sandbox) {
-    const followUp = entry.pendingFollowUpPrompt;
-    entry.pendingFollowUpPrompt = undefined;
-    const runner = new HarnessRunner(new MultiModelRouter(), sandboxProvider);
-    void runner
-      .iterate({
-        state: entry.state,
-        sandbox: entry.sandbox,
-        followUpPrompt: followUp,
-        confirmDestructive: true,
-        onEvent: (evt, state) => broadcastEvent(entry, evt, state),
-      })
-      .then(async ({ state, server }) => {
-        entry.state = state;
-        if (server) entry.server = server;
-        await savePersistedRunState(state);
-        await updateProjectByRunId(state.id, { status: state.phase });
-      });
+  const followUp = entry.state.pendingFollowUpPrompt || entry.pendingFollowUpPrompt;
+  if (followUp && entry.sandbox) {
+    launchIterateExecution(entry, {
+      followUpPrompt: followUp,
+      clarificationAnswers: entry.state.clarificationAnswers,
+      confirmDestructive: true,
+      planApproved: entry.state.planApproved,
+      interactiveMode: true,
+    });
     return c.json({ ok: true, status: "RESUMED_ITERATE" });
   }
 
+  const secrets = await loadEncryptedRunSecrets(entry.state.id);
   launchRunExecution(entry, {
     prompt: entry.state.prompt,
     design: entry.state.design,
-    envVars: entry.pendingEnvVars,
+    envVars: secrets?.envVars ?? entry.pendingEnvVars,
     assets: entry.pendingAssets,
     supabaseProjectId: entry.state.supabaseProjectId,
     supabaseProjectName: entry.state.supabaseProjectName,
-    supabaseDbPassword: entry.pendingDbPassword,
+    supabaseDbPassword: secrets?.dbPassword ?? entry.pendingDbPassword,
     supabaseToken: session.supabaseToken ?? entry.pendingSupabaseToken,
     clarificationAnswers: entry.state.clarificationAnswers,
     confirmDestructive: true,
     requirePlanApproval: entry.state.requirePlanApproval,
+    requireDbSetup: false,
+    dbSetupCompleted: entry.state.dbSetupCompleted ?? true,
+    siteNameProvided: entry.siteNameProvided,
     planApproved: entry.state.planApproved,
     interactiveMode: true,
     existingState: entry.state,
@@ -402,7 +674,8 @@ runsRoute.post("/:id/resume", async (c) => {
   if (!session.googleUser) {
     return c.json({ error: "Unauthorized" }, 401);
   }
-  const entry = await getOrLoadRun(c.req.param("id"), session.googleUser.email);
+  const id = c.req.param("id");
+  const entry = await getOrLoadRun(id, session.googleUser.email);
   if (!entry) {
     return c.json({ error: "Run not found" }, 404);
   }
@@ -425,8 +698,20 @@ runsRoute.post("/:id/resume", async (c) => {
 
   const submittedDbPass = extraEnv.SUPABASE_DB_PASSWORD?.trim();
   delete extraEnv.SUPABASE_DB_PASSWORD;
-  if (submittedDbPass) {
-    entry.pendingDbPassword = submittedDbPass;
+
+  const existingSecrets = await loadEncryptedRunSecrets(id);
+  const mergedEnv: Record<string, string> = {
+    ...(existingSecrets?.envVars ?? entry.pendingEnvVars ?? {}),
+    ...extraEnv,
+  };
+  const mergedDbPass =
+    submittedDbPass || existingSecrets?.dbPassword || entry.pendingDbPassword;
+
+  if (Object.keys(mergedEnv).length > 0 || mergedDbPass) {
+    await saveEncryptedRunSecrets(id, {
+      envVars: mergedEnv,
+      dbPassword: mergedDbPass,
+    });
   }
 
   const sanitizedAnswers: Record<string, string> = {};
@@ -436,24 +721,83 @@ runsRoute.post("/:id/resume", async (c) => {
     }
   }
 
-  entry.pendingEnvVars = { ...(entry.pendingEnvVars ?? {}), ...extraEnv };
-  entry.state.clarificationAnswers = sanitizedAnswers;
+  const cleanSiteName = parsed.data.siteName?.trim() || sanitizedAnswers.site_name?.trim();
+  if (cleanSiteName) {
+    sanitizedAnswers.site_name = cleanSiteName;
+    entry.siteNameProvided = true;
+    if (entry.state.appSpec) {
+      entry.state.appSpec.appName = cleanSiteName;
+    }
+  }
+
+  entry.pendingEnvVars = mergedEnv;
+  entry.pendingDbPassword = mergedDbPass;
+  entry.state.envKeys = Object.keys(mergedEnv);
+  entry.state.clarificationAnswers = {
+    ...(entry.state.clarificationAnswers ?? {}),
+    ...sanitizedAnswers,
+  };
+  entry.state.clarifyingQuestions = undefined;
+
   if (parsed.data.design) {
-    entry.state.design = parsed.data.design;
+    entry.state.design = { ...(entry.state.design ?? {}), ...parsed.data.design };
+  }
+
+  if (parsed.data.assets && parsed.data.assets.length > 0) {
+    const byName = new Map<string, UploadedAsset>();
+    for (const a of entry.pendingAssets ?? []) byName.set(a.filename, a);
+    for (const a of parsed.data.assets) byName.set(a.filename, a);
+    entry.pendingAssets = Array.from(byName.values());
+
+    const assetPaths = new Set(entry.state.assets);
+    for (const a of parsed.data.assets) {
+      const targetPath = `public/assets/${a.filename}`;
+      assetPaths.add(targetPath);
+      if (entry.sandbox) {
+        await entry.sandbox.writeFileBuffer(targetPath, Buffer.from(a.base64, "base64"));
+      }
+    }
+    entry.state.assets = Array.from(assetPaths);
+  }
+
+  if (entry.sandbox && Object.keys(extraEnv).length > 0) {
+    await upsertSandboxEnvKeys(entry.sandbox, extraEnv);
+  }
+
+  await savePersistedRunState(entry.state);
+  await updateProjectByRunId(id, {
+    name: cleanSiteName || undefined,
+    design: entry.state.design,
+    envKeys: entry.state.envKeys,
+    assets: entry.state.assets,
+  });
+
+  if (entry.state.pendingFollowUpMode && entry.state.pendingFollowUpPrompt && entry.sandbox) {
+    launchIterateExecution(entry, {
+      followUpPrompt: entry.state.pendingFollowUpPrompt,
+      clarificationAnswers: sanitizedAnswers,
+      confirmDestructive: entry.state.confirmDestructive,
+      planApproved: entry.state.planApproved,
+      interactiveMode: true,
+    });
+    return c.json({ ok: true, status: "RESUMED_ITERATE" });
   }
 
   launchRunExecution(entry, {
     prompt: entry.state.prompt,
     design: entry.state.design,
-    envVars: entry.pendingEnvVars,
+    envVars: mergedEnv,
     assets: entry.pendingAssets,
     supabaseProjectId: entry.state.supabaseProjectId,
     supabaseProjectName: entry.state.supabaseProjectName,
-    supabaseDbPassword: entry.pendingDbPassword,
+    supabaseDbPassword: mergedDbPass,
     supabaseToken: session.supabaseToken ?? entry.pendingSupabaseToken,
     clarificationAnswers: sanitizedAnswers,
     confirmDestructive: entry.state.confirmDestructive,
     requirePlanApproval: entry.state.requirePlanApproval,
+    requireDbSetup: false,
+    dbSetupCompleted: entry.state.dbSetupCompleted ?? true,
+    siteNameProvided: entry.siteNameProvided || Boolean(cleanSiteName),
     planApproved: entry.state.planApproved,
     interactiveMode: true,
     existingState: entry.state,
@@ -467,7 +811,8 @@ runsRoute.post("/:id/approve-plan", async (c) => {
   if (!session.googleUser) {
     return c.json({ error: "Unauthorized" }, 401);
   }
-  const entry = await getOrLoadRun(c.req.param("id"), session.googleUser.email);
+  const id = c.req.param("id");
+  const entry = await getOrLoadRun(id, session.googleUser.email);
   if (!entry) {
     return c.json({ error: "Run not found" }, 404);
   }
@@ -484,6 +829,8 @@ runsRoute.post("/:id/approve-plan", async (c) => {
   if (!parsed.data.approved) {
     entry.state.error = "Build cancelled by user during plan review.";
     entry.state.finishedAt = Date.now();
+    entry.state.pendingFollowUpMode = undefined;
+    entry.state.pendingFollowUpPrompt = undefined;
     broadcastEvent(
       entry,
       {
@@ -502,18 +849,33 @@ runsRoute.post("/:id/approve-plan", async (c) => {
   entry.state.planApproved = true;
   await savePersistedRunState(entry.state);
 
+  if (entry.state.pendingFollowUpMode && entry.state.pendingFollowUpPrompt && entry.sandbox) {
+    launchIterateExecution(entry, {
+      followUpPrompt: entry.state.pendingFollowUpPrompt,
+      clarificationAnswers: entry.state.clarificationAnswers,
+      confirmDestructive: entry.state.confirmDestructive,
+      planApproved: true,
+      interactiveMode: true,
+    });
+    return c.json({ ok: true, status: "PLAN_APPROVED" });
+  }
+
+  const secrets = await loadEncryptedRunSecrets(entry.state.id);
   launchRunExecution(entry, {
     prompt: entry.state.prompt,
     design: entry.state.design,
-    envVars: entry.pendingEnvVars,
+    envVars: secrets?.envVars ?? entry.pendingEnvVars,
     assets: entry.pendingAssets,
     supabaseProjectId: entry.state.supabaseProjectId,
     supabaseProjectName: entry.state.supabaseProjectName,
-    supabaseDbPassword: entry.pendingDbPassword,
+    supabaseDbPassword: secrets?.dbPassword ?? entry.pendingDbPassword,
     supabaseToken: session.supabaseToken ?? entry.pendingSupabaseToken,
     clarificationAnswers: entry.state.clarificationAnswers,
     confirmDestructive: entry.state.confirmDestructive,
     requirePlanApproval: entry.state.requirePlanApproval,
+    requireDbSetup: false,
+    dbSetupCompleted: entry.state.dbSetupCompleted ?? true,
+    siteNameProvided: entry.siteNameProvided,
     planApproved: true,
     interactiveMode: true,
     existingState: entry.state,
@@ -566,6 +928,12 @@ runsRoute.post("/:id/iterate", async (c) => {
   if (!entry?.sandbox) {
     return c.json({ error: "Sandbox not available for iteration" }, 404);
   }
+  if (entry.state.phase !== "READY" && entry.state.phase !== "FAILED") {
+    return c.json(
+      { error: "Finish the current review or build step before submitting another change." },
+      400,
+    );
+  }
 
   const body = await c.req.json().catch(() => null);
   const parsed = IterateSchema.safeParse(body);
@@ -576,25 +944,17 @@ runsRoute.post("/:id/iterate", async (c) => {
   await entry.server?.stop().catch(() => {});
   entry.server = undefined;
   entry.pendingFollowUpPrompt = parsed.data.prompt;
+  entry.state.pendingFollowUpPrompt = parsed.data.prompt;
+  entry.state.pendingFollowUpMode = true;
+  entry.state.planApproved = false;
+  entry.state.clarificationAnswers = undefined;
+  entry.state.clarifyingQuestions = undefined;
 
-  const runner = new HarnessRunner(new MultiModelRouter(), sandboxProvider);
-  void runner
-    .iterate({
-      state: entry.state,
-      sandbox: entry.sandbox,
-      followUpPrompt: parsed.data.prompt,
-      confirmDestructive: parsed.data.confirmDestructive,
-      onEvent: (evt, state) => broadcastEvent(entry, evt, state),
-    })
-    .then(async ({ state, server }) => {
-      entry.state = state;
-      if (server) entry.server = server;
-      if (state.phase !== "AWAITING_CONFIRMATION") {
-        entry.pendingFollowUpPrompt = undefined;
-      }
-      await savePersistedRunState(state);
-      await updateProjectByRunId(state.id, { status: state.phase });
-    });
+  launchIterateExecution(entry, {
+    followUpPrompt: parsed.data.prompt,
+    confirmDestructive: parsed.data.confirmDestructive,
+    interactiveMode: true,
+  });
 
   return c.json({ ok: true, status: "ITERATING" }, 202);
 });

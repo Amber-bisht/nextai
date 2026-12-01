@@ -186,10 +186,21 @@ export interface ClarifyingQuestion {
   id: string;
   question: string;
   why: string;
-  type: "choice" | "text" | "secrets";
+  type: "choice" | "text" | "secrets" | "design" | "asset";
   options?: string[];
   envKeys?: string[];
   defaultValue?: string;
+}
+
+export function suggestSiteName(prompt: string): string {
+  const cleaned = prompt
+    .replace(/^(?:please\s+)?(?:build|create|make|design|generate)\s+(?:a|an|the)?\s*/i, "")
+    .replace(/\b(?:with|using|that\s+has|featuring|for|in\s+nextjs|next\.?js|supabase)\b[\s\S]*$/i, "")
+    .replace(/[^A-Za-z0-9\s-]/g, " ")
+    .trim();
+  const words = cleaned.split(/\s+/).filter(Boolean).slice(0, 4);
+  if (words.length === 0) return "Next Amber App";
+  return words.map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(" ");
 }
 
 export interface PendingConfirmation {
@@ -229,6 +240,16 @@ export async function analyzePreflight(params: {
   clarificationAnswers?: Record<string, string>;
   confirmDestructive?: boolean;
   interactiveMode?: boolean;
+  isFollowUp?: boolean;
+  hasUserProvidedSiteName?: boolean;
+  hasUserProvidedDesign?: boolean;
+  hasAssets?: boolean;
+  existingAppSpec?: {
+    appName: string;
+    summary: string;
+    routes: string[];
+    dbTables: string[];
+  };
   router?: MultiModelRouter;
 }): Promise<PreflightOutcome> {
   // 1. Always enforce destructive confirmation gate regardless of interactiveMode
@@ -255,7 +276,7 @@ export async function analyzePreflight(params: {
       ? {
           id: "supabase_db_password",
           question: `Enter the Postgres database password for Supabase project "${params.supabaseProjectName ?? "selected project"}"`,
-          why: "Used strictly to build DATABASE_URL / DIRECT_URL in sandbox .env.local for Prisma 7 server queries. Never saved in next-amber's DB.",
+          why: "Encrypted via AES-256-GCM on the server and used inside sandbox .env.local for Prisma 7 server queries.",
           type: "secrets",
           envKeys: ["SUPABASE_DB_PASSWORD"],
         }
@@ -277,6 +298,41 @@ export async function analyzePreflight(params: {
   const lower = params.prompt.toLowerCase();
   const envSet = new Set(params.envKeys);
 
+  // Brand & visual identity questions on initial builds (or if follow-up mentions rebranding)
+  const mentionsRebrand = /\b(rebrand|rename|color|colour|palette|theme|dark\s+mode|light\s+mode|logo|style)\b/i.test(
+    lower,
+  );
+  if (!params.isFollowUp || mentionsRebrand) {
+    if (!params.isFollowUp && !params.hasUserProvidedSiteName) {
+      questions.push({
+        id: "site_name",
+        question: "What is the name of your site or app?",
+        why: "Sets your project title, header branding, and metadata.",
+        type: "text",
+        defaultValue: suggestSiteName(params.prompt),
+      });
+    }
+
+    if (!params.hasUserProvidedDesign) {
+      questions.push({
+        id: "site_design",
+        question: "Choose your site colour palette, theme mode, and style",
+        why: "Wires exact CSS tokens (--app-bg, --app-primary, --app-accent) and design mood before planning.",
+        type: "design",
+      });
+    }
+
+    if (!params.hasAssets && (!params.isFollowUp || /\blogo\b/i.test(lower))) {
+      questions.push({
+        id: "site_logo",
+        question: "Upload your brand logo if you have one (optional)",
+        why: "Uploaded logos go into public/assets/; if skipped, the agent generates a clean matching SVG mark.",
+        type: "asset",
+        defaultValue: "Auto-generate matching SVG logo",
+      });
+    }
+  }
+
   // Storage / Asset upload ambiguity
   const mentionsUpload = /\b(upload|s3|bucket|avatar|file\s+upload|image\s+upload|pdf|attachment|media\s+library)\b/i.test(
     lower,
@@ -290,7 +346,7 @@ export async function analyzePreflight(params: {
     questions.push({
       id: "asset_storage",
       question: "Which asset storage backend should file/image uploads use?",
-      why: "Prevents the agent from guessing between Supabase Storage and AWS S3 or inventing mismatched env var names.",
+      why: "Prevents the agent from guessing between Supabase Storage and AWS S3.",
       type: "secrets",
       options: [
         "Supabase Storage (Recommended — uses connected Supabase)",
@@ -302,18 +358,36 @@ export async function analyzePreflight(params: {
     });
   }
 
-  // Auth / Access ambiguity
-  const mentionsAuth = /\b(auth|login|signup|sign\s+in|dashboard|admin|account|private|multi-?user)\b/i.test(
+  // RBAC vs Normal Auth ambiguity
+  const mentionsRbacDomain = /\b(rbac|role|roles|admin|team|workspace|staff|permission|moderator|multi-?user|organization|org)\b/i.test(
     lower,
   );
+  const specifiesRbac = /\b(rbac|role-based|no\s+rbac|single\s+role|admin\s+and\s+member)\b/i.test(
+    lower,
+  );
+  const mentionsAuth = /\b(auth|login|signup|sign\s+in|dashboard|account|private)\b/i.test(lower);
   const specifiesAuth = /\b(magic\s+link|otp|email\s+and\s+password|oauth|google\s+login|no\s+auth|public)\b/i.test(
     lower,
   );
-  if (mentionsAuth && !specifiesAuth) {
+
+  if (mentionsRbacDomain && !specifiesRbac) {
+    questions.push({
+      id: "auth_rbac",
+      question: "Does this app need RBAC (role-based access) or normal user auth?",
+      why: "Determines whether Prisma models add roles (Admin / Member / Viewer) and role-checked API routes.",
+      type: "choice",
+      options: [
+        "RBAC (Admin + Member roles with role guards)",
+        "Normal Auth (each user accesses their own records)",
+        "Public read + Authenticated admin writes",
+      ],
+      defaultValue: "Normal Auth (each user accesses their own records)",
+    });
+  } else if (mentionsAuth && !specifiesAuth) {
     questions.push({
       id: "auth_flow",
       question: "How should authentication and data access work?",
-      why: "Determines Supabase RLS policies, login routes, and src/proxy.ts protection rules.",
+      why: "Determines Supabase Auth login flow, src/proxy.ts route guards, and Prisma ownership checks.",
       type: "choice",
       options: [
         "Email + Password via Supabase Auth (Recommended)",
@@ -343,20 +417,10 @@ export async function analyzePreflight(params: {
     });
   }
 
-  // Very short / underspecified prompt
+  // Domain-specific LLM clarifier (covers RBAC/workflows/integrations dynamically for both initial and follow-up prompts)
   const wordCount = params.prompt.trim().split(/\s+/).filter(Boolean).length;
-  if (wordCount < 8 && questions.length < 2) {
-    questions.push({
-      id: "core_requirements",
-      question: "Your prompt is brief — what are the 2-3 must-have user flows or pages?",
-      why: "Reduces wasted code generation iterations on a vague spec.",
-      type: "text",
-      defaultValue: "Landing page, main interactive workspace, and API persistence.",
-    });
-  }
-
-  // Optional fast LLM check for extra domain ambiguity (only if deterministic found <= 1 question)
-  if (params.router && questions.length <= 1 && wordCount >= 8) {
+  const existingIds = new Set(questions.map((q) => q.id));
+  if (params.router && wordCount >= 3) {
     try {
       const llmRes = await params.router.generateJSON({
         role: "triage",
@@ -365,23 +429,28 @@ export async function analyzePreflight(params: {
         messages: [
           {
             role: "system",
-            content:
-              "You are a pre-flight requirements analyst for a Next.js 16 + Supabase builder. Output JSON `{ questions: [...] }` with 0 to 2 ONLY genuinely critical missing questions (such as missing third-party service choice or unclear user roles). If the prompt is already clear enough, return `{ \"questions\": [] }`.",
+            content: `You are a pre-flight requirements analyst for a Next.js 16 + Prisma 7 + Supabase builder.
+Output JSON \`{ "questions": [...] }\` with 0 to 2 ONLY genuinely important architectural/product questions tailored to the prompt (e.g., whether access is RBAC vs normal, key workflow rules, public vs private sharing, payment tiers).
+NEVER duplicate questions already asked (${Array.from(existingIds).join(", ") || "none"}).
+NEVER ask about site name, colors, logo, or DB password (handled separately).
+If the request is already completely clear, return \`{ "questions": [] }\`.`,
           },
           {
             role: "user",
-            content: `Prompt: ${params.prompt}\nSupabase connected: ${params.hasSupabase}\nConfigured env keys: ${params.envKeys.join(", ") || "none"}`,
+            content: `${params.isFollowUp ? "Follow-up Change Request" : "Initial Prompt"}: ${params.prompt}\n${params.existingAppSpec ? `Existing AppSpec: ${JSON.stringify(params.existingAppSpec)}\n` : ""}Supabase connected: ${params.hasSupabase}\nConfigured env keys: ${params.envKeys.join(", ") || "none"}`,
           },
         ],
       });
       for (const q of llmRes.data.questions) {
-        if (!questions.some((existing) => existing.id === q.id) && questions.length < 3) {
+        if (!existingIds.has(q.id) && questions.length < 7) {
+          existingIds.add(q.id);
           questions.push({
             id: q.id,
             question: q.question,
             why: q.why,
             type: q.options && q.options.length > 0 ? "choice" : "text",
             options: q.options,
+            defaultValue: q.options?.[0],
           });
         }
       }

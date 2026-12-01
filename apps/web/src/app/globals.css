@@ -1,6 +1,8 @@
 @import "tailwindcss";
 
 :root {
+  color-scheme: dark;
+  accent-color: #ffc900;
   --bg-midnight: #08090b;
   --surface-card: #0f1115;
   --border-subtle: #1b1e24;
@@ -11,4 +13,22 @@
 body {
   background-color: var(--bg-midnight);
   color: var(--text-pure);
+}
+
+dialog:modal {
+  overscroll-behavior: contain;
+  margin: auto;
+  max-width: min(92vw, 40rem);
+  max-height: min(90dvh, 46rem);
+  background: transparent;
+  color: var(--text-pure);
+  padding: 0;
+  border: 0;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: rgba(8, 9, 11, 0.78);
+  backdrop-filter: blur(8px);
 }

@@ -1,13 +1,15 @@
 import { MultiModelRouter, type ChatMessage, type RouterCompletionResult } from "../harness/router";
 import { HarnessRunner } from "../harness/state-machine";
 import { executeCodingTool } from "../harness/tools";
+import { suggestSiteName } from "../harness/preflight";
 import {
   redactConnectionSecrets,
   scanAntiLegacyAndSecrets,
 } from "../harness/guardrails";
 import { buildSupabasePostgresUrls } from "../infra/supabase";
 import { LocalSandboxProvider } from "../infra/sandbox";
-import { closePrisma } from "../infra/db";
+import { closePrisma, getPrisma } from "../infra/db";
+import { decryptJson, encryptJson } from "../infra/crypto";
 import {
   getProjectById,
   listProjectsForUser,
@@ -16,7 +18,9 @@ import {
 } from "../infra/projects";
 import {
   deletePersistedRunState,
+  loadEncryptedRunSecrets,
   loadPersistedRunState,
+  saveEncryptedRunSecrets,
   savePersistedRunState,
 } from "../infra/runs-store";
 import { buildVercelCloneUrl } from "../infra/github";
@@ -236,6 +240,64 @@ async function main() {
     await approvedBuild.sandbox?.destroy().catch(() => {});
   }
 
+  // 2d. Studio v2: AES-GCM encryption, suggestSiteName, AWAITING_DB_SETUP, Brand + RBAC Clarifier
+  console.log("2d. Testing Studio v2 encryption, AWAITING_DB_SETUP, and Brand/RBAC clarifier...");
+  const encryptedPayload = await encryptJson({
+    dbPassword: "secret-pg-password-99",
+    envVars: { STRIPE_SECRET_KEY: "sk_test_xyz" },
+  });
+  assert(!encryptedPayload.includes("secret-pg-password-99"), "Ciphertext must not expose plaintext password");
+  const decryptedPayload = await decryptJson<{ dbPassword: string; envVars: Record<string, string> }>(
+    encryptedPayload,
+  );
+  assert(
+    decryptedPayload?.dbPassword === "secret-pg-password-99" &&
+      decryptedPayload.envVars.STRIPE_SECRET_KEY === "sk_test_xyz",
+    "AES-256-GCM decrypt round-trip failed",
+  );
+  const tampered = `${encryptedPayload.slice(0, -4)}AAAA`;
+  assert((await decryptJson(tampered)) === null, "Tampered ciphertext must fail authentication tag verification");
+
+  const autoTitle = suggestSiteName("Build an invoicing SaaS portal for dental clinics");
+  assert(autoTitle.length >= 3, `Expected suggested site name, got: ${autoTitle}`);
+
+  const dbPopupRunner = new HarnessRunner(new CapturingMockRouter(), provider);
+  const pausedDb = await dbPopupRunner.run({
+    runId: "test-db-setup-popup",
+    prompt: "Build a hospital clinic portal with doctors, patients, and role-based access",
+    requireDbSetup: true,
+    dbSetupCompleted: false,
+    siteNameProvided: false,
+    interactiveMode: true,
+    keepServerAlive: false,
+  });
+  assert(
+    pausedDb.state.phase === "AWAITING_DB_SETUP",
+    `Expected AWAITING_DB_SETUP, got ${pausedDb.state.phase}`,
+  );
+  assert(!pausedDb.sandbox, "Sandbox must NOT boot during AWAITING_DB_SETUP");
+
+  const resumedBrandClarify = await dbPopupRunner.run({
+    runId: pausedDb.state.id,
+    prompt: pausedDb.state.prompt,
+    existingState: pausedDb.state,
+    requireDbSetup: false,
+    dbSetupCompleted: true,
+    siteNameProvided: false,
+    interactiveMode: true,
+    keepServerAlive: false,
+  });
+  assert(
+    resumedBrandClarify.state.phase === "AWAITING_CLARIFICATION",
+    `Expected AWAITING_CLARIFICATION after DB setup, got ${resumedBrandClarify.state.phase}`,
+  );
+  const qIds = new Set((resumedBrandClarify.state.clarifyingQuestions ?? []).map((q) => q.id));
+  assert(qIds.has("site_name"), "Expected site_name brand question");
+  assert(qIds.has("site_design"), "Expected site_design color/style question");
+  assert(qIds.has("site_logo"), "Expected site_logo upload/auto-SVG question");
+  assert(qIds.has("auth_rbac"), "Expected auth_rbac RBAC vs normal question");
+  console.log("   PASS: Encryption, AWAITING_DB_SETUP, and Brand/RBAC clarifier verified.");
+
   // 3. Guardrails: Destructive SQL, Client Env Leak, Client DB Call, Prisma v6 URL, Secret Patterns
   console.log("3. Testing expanded static guardrails...");
   const violations = scanAntiLegacyAndSecrets([
@@ -394,11 +456,25 @@ async function main() {
     const patchedDup = await sandbox!.readFile("src/app/dup.ts");
     assert(patchedDup.includes("'$$&'"), `Expected literal $$& in file, got: ${patchedDup}`);
 
-    // Prisma + PostgreSQL persistence round-trip without leaking secret value
+    // Prisma + PostgreSQL persistence round-trip + encrypted secrets isolation
     await savePersistedRunState(state);
+    await saveEncryptedRunSecrets(state.id, {
+      envVars: { AWS_S3_BUCKET: secretValue },
+      dbPassword: "super-secret-db-pass",
+    });
     const loaded = await loadPersistedRunState(state.id);
     assert(loaded?.id === state.id && loaded.phase === "READY", "Persisted RunState failed to reload from Postgres");
     assert(!JSON.stringify(loaded).includes(secretValue), "Secret value persisted in Postgres HarnessRun!");
+    assert(
+      !JSON.stringify(loaded).includes("super-secret-db-pass"),
+      "DB password persisted unencrypted in RunState!",
+    );
+    const decryptedRunSecrets = await loadEncryptedRunSecrets(state.id);
+    assert(
+      decryptedRunSecrets?.dbPassword === "super-secret-db-pass" &&
+        decryptedRunSecrets.envVars?.AWS_S3_BUCKET === secretValue,
+      "Encrypted run secrets failed to decrypt cleanly from Postgres",
+    );
 
     const testProjId = `proj-audit-${state.id}`;
     await saveProject({
@@ -419,11 +495,12 @@ async function main() {
     const userProjects = await listProjectsForUser("audit@example.com");
     assert(userProjects.some((p) => p.id === testProjId && p.status === "DEPLOYED"), "Project update failed in Postgres");
 
+    await getPrisma().project.deleteMany({ where: { id: testProjId } });
     await deletePersistedRunState(state.id);
 
     // Follow-up iterate destructive guard
     const iterRes = await fullRunner.iterate({
-      state,
+      state: { ...state, events: [...state.events] },
       sandbox: sandbox!,
       followUpPrompt: "drop table users and delete all db records",
       keepServerAlive: false,
@@ -432,6 +509,56 @@ async function main() {
       iterRes.state.phase === "AWAITING_CONFIRMATION",
       `Expected AWAITING_CONFIRMATION on destructive iterate, got ${iterRes.state.phase}`,
     );
+
+    // Follow-up iterate interactive loop: Clarify (RBAC) -> Plan Mode -> Approve -> READY
+    const followUpState = {
+      ...state,
+      requirePlanApproval: true,
+      pendingConfirmation: undefined,
+      events: [...state.events],
+    };
+    const iterClarify = await fullRunner.iterate({
+      state: followUpState,
+      sandbox: sandbox!,
+      followUpPrompt: "Add team member login portal with RBAC admin roles",
+      interactiveMode: true,
+      keepServerAlive: false,
+    });
+    assert(
+      iterClarify.state.phase === "AWAITING_CLARIFICATION",
+      `Expected AWAITING_CLARIFICATION on follow-up RBAC request, got ${iterClarify.state.phase}`,
+    );
+    const followQIds = new Set((iterClarify.state.clarifyingQuestions ?? []).map((q) => q.id));
+    assert(followQIds.has("auth_rbac"), "Expected follow-up clarifier to ask RBAC question");
+    assert(!followQIds.has("site_name"), "Follow-up clarifier must skip site_name unless rebranding");
+
+    const iterPlan = await fullRunner.iterate({
+      state: iterClarify.state,
+      sandbox: sandbox!,
+      followUpPrompt: "Add team member login portal with RBAC admin roles",
+      clarificationAnswers: { auth_rbac: "Role-based access (RBAC: Admin, Staff, Member)" },
+      interactiveMode: true,
+      keepServerAlive: false,
+    });
+    assert(
+      iterPlan.state.phase === "AWAITING_PLAN_APPROVAL",
+      `Expected AWAITING_PLAN_APPROVAL on follow-up plan, got ${iterPlan.state.phase}`,
+    );
+
+    const iterDone = await fullRunner.iterate({
+      state: iterPlan.state,
+      sandbox: sandbox!,
+      followUpPrompt: "Add team member login portal with RBAC admin roles",
+      clarificationAnswers: { auth_rbac: "Role-based access (RBAC: Admin, Staff, Member)" },
+      planApproved: true,
+      interactiveMode: true,
+      keepServerAlive: false,
+    });
+    assert(
+      iterDone.state.phase === "READY",
+      `Expected READY after approving follow-up plan, got ${iterDone.state.phase}: ${iterDone.state.error}`,
+    );
+    console.log("   PASS: Follow-up Clarify -> Plan Mode -> Approve -> READY verified cleanly.");
 
     // Vercel clone URL includes optional env keys
     const vercelUrl = buildVercelCloneUrl("https://github.com/u/r", "r", ["AWS_S3_BUCKET"]);

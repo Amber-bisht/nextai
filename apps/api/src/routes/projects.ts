@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { z } from "zod";
-import { DesignPreferencesSchema } from "../harness/preflight";
+import { DesignPreferencesSchema, suggestSiteName } from "../harness/preflight";
 import { sanitizeEnvVars } from "../harness/guardrails";
 import { getSession } from "../infra/session";
 import { getProjectById, listProjectsForUser, saveProject } from "../infra/projects";
@@ -15,13 +15,14 @@ const UploadedAssetSchema = z.object({
 });
 
 const CreateProjectSchema = z.object({
-  name: z.string().min(2).max(60),
+  name: z.string().min(2).max(60).optional(),
   prompt: z.string().min(3).max(4000),
   design: DesignPreferencesSchema.optional(),
   envVars: z.record(z.string()).optional(),
   assets: z.array(UploadedAssetSchema).max(5).optional(),
   confirmDestructive: z.boolean().optional(),
   requirePlanApproval: z.boolean().default(true),
+  requireDbSetup: z.boolean().default(true),
   supabaseProjectId: z.string().optional(),
   supabaseProjectName: z.string().optional(),
   supabaseDbPassword: z.string().max(128).optional(),
@@ -72,6 +73,13 @@ projectsRoute.post("/", async (c) => {
   const dbPass = parsed.data.supabaseDbPassword?.trim() || cleanEnv.SUPABASE_DB_PASSWORD;
   delete cleanEnv.SUPABASE_DB_PASSWORD;
 
+  const explicitName = parsed.data.name?.trim();
+  const siteNameProvided = Boolean(explicitName);
+  const projectName = explicitName || suggestSiteName(parsed.data.prompt);
+  const dbSetupCompleted = Boolean(
+    !parsed.data.requireDbSetup || parsed.data.supabaseProjectId || cleanEnv.DATABASE_URL,
+  );
+
   const runId = await startHarnessRun({
     ownerEmail: session.googleUser.email,
     prompt: parsed.data.prompt,
@@ -80,6 +88,9 @@ projectsRoute.post("/", async (c) => {
     assets: parsed.data.assets,
     confirmDestructive: parsed.data.confirmDestructive,
     requirePlanApproval: parsed.data.requirePlanApproval,
+    requireDbSetup: parsed.data.requireDbSetup,
+    dbSetupCompleted,
+    siteNameProvided,
     supabaseProjectId: parsed.data.supabaseProjectId,
     supabaseProjectName: parsed.data.supabaseProjectName,
     supabaseDbPassword: dbPass,
@@ -91,7 +102,7 @@ projectsRoute.post("/", async (c) => {
   const record = {
     id: projectId,
     ownerEmail: session.googleUser.email,
-    name: parsed.data.name,
+    name: projectName,
     prompt: parsed.data.prompt,
     runId,
     design: parsed.data.design,
@@ -101,7 +112,7 @@ projectsRoute.post("/", async (c) => {
     supabaseProjectName: parsed.data.supabaseProjectName,
     githubRepoName: parsed.data.githubRepoName,
     githubVisibility: parsed.data.githubVisibility,
-    status: "QUEUED",
+    status: parsed.data.requireDbSetup && !dbSetupCompleted ? "AWAITING_DB_SETUP" : "QUEUED",
     createdAt: new Date().toISOString(),
   };
 

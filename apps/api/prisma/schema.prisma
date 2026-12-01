@@ -18,11 +18,16 @@ model HarnessRun {
   assets               String[] @default([])
   clarifyingQuestions  Json?
   clarificationAnswers Json?
-  pendingConfirmation  Json?
-  confirmDestructive   Boolean?
-  requirePlanApproval  Boolean?
-  planApproved         Boolean?
-  supabaseProjectId    String?
+  pendingConfirmation   Json?
+  confirmDestructive    Boolean?
+  requirePlanApproval   Boolean?
+  planApproved          Boolean?
+  requireDbSetup        Boolean?
+  dbSetupCompleted      Boolean  @default(false)
+  pendingFollowUpPrompt String?
+  pendingFollowUpMode   Boolean?
+  encryptedSecrets      String?
+  supabaseProjectId     String?
   supabaseProjectName  String?
   migrationApplied     Boolean?
   migrationError       String?
