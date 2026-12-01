@@ -1,7 +1,11 @@
 import { MultiModelRouter, type ChatMessage, type RouterCompletionResult } from "../harness/router";
 import { HarnessRunner } from "../harness/state-machine";
 import { executeCodingTool } from "../harness/tools";
-import { scanAntiLegacyAndSecrets } from "../harness/guardrails";
+import {
+  redactConnectionSecrets,
+  scanAntiLegacyAndSecrets,
+} from "../harness/guardrails";
+import { buildSupabasePostgresUrls } from "../infra/supabase";
 import { LocalSandboxProvider } from "../infra/sandbox";
 import { closePrisma } from "../infra/db";
 import {
@@ -36,11 +40,27 @@ class CapturingMockRouter extends MultiModelRouter {
       return {
         data: {
           appName: "p1-p4-demo",
-          summary: "Demo app with dark amber palette and S3 upload route",
+          summary: "Demo app with dark amber palette, Prisma model, and S3 upload route",
           routes: ["/"],
-          apiRoutes: ["/api/health"],
-          dbTables: ["items"],
-          sqlMigration: "CREATE TABLE IF NOT EXISTS public.items (id uuid primary key);",
+          apiRoutes: ["/api/health", "/api/items"],
+          dbTables: ["Item"],
+          prismaSchema: `generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model Item {
+  id        String   @id @default(cuid())
+  userId    String
+  title     String
+  createdAt DateTime @default(now())
+}`,
+          storageBuckets: [],
+          sqlMigration: "",
           packages: [],
         } as T,
         provider: "nvidia",
@@ -77,6 +97,27 @@ class CapturingMockRouter extends MultiModelRouter {
               function: {
                 name: "listDocs",
                 arguments: JSON.stringify({ filter: "SUPABASE_NEXT16_GUIDE" }),
+              },
+            },
+            {
+              id: "c2",
+              type: "function",
+              function: {
+                name: "writeFile",
+                arguments: JSON.stringify({
+                  path: "src/app/api/items/route.ts",
+                  content: `import { NextResponse } from "next/server";
+import { getPrisma } from "@/lib/prisma";
+
+export async function GET() {
+  if (!process.env.DATABASE_URL) {
+    return NextResponse.json({ items: [] });
+  }
+  const items = await getPrisma().item.findMany();
+  return NextResponse.json({ items });
+}
+`,
+                }),
               },
             },
           ],
@@ -126,7 +167,30 @@ async function main() {
     `   PASS: Asked ${clarifyRes.state.clarifyingQuestions!.length} clarifying questions.`,
   );
 
-  // 3. Guardrails: Destructive SQL, Client Env Leak, Secret Patterns
+  // 2b. Supabase DB password prompt when Supabase project selected without credentials
+  const dbPassRunner = new HarnessRunner(new CapturingMockRouter(), provider);
+  const dbPassRes = await dbPassRunner.run({
+    runId: "test-db-pass-prompt",
+    prompt: "Build a clean notes tracker with login",
+    supabaseProjectId: "ref123",
+    supabaseProjectName: "my-supa-db",
+    clarificationAnswers: { auth_flow: "Email + Password" },
+    interactiveMode: true,
+    keepServerAlive: false,
+  });
+  assert(
+    dbPassRes.state.phase === "AWAITING_CLARIFICATION",
+    `Expected AWAITING_CLARIFICATION for missing DB password, got ${dbPassRes.state.phase}`,
+  );
+  assert(
+    dbPassRes.state.clarifyingQuestions?.some((q) =>
+      q.envKeys?.includes("SUPABASE_DB_PASSWORD"),
+    ),
+    "Expected SUPABASE_DB_PASSWORD question",
+  );
+  console.log("   PASS: Prompted for Supabase DB password when credentials missing.");
+
+  // 3. Guardrails: Destructive SQL, Client Env Leak, Client DB Call, Prisma v6 URL, Secret Patterns
   console.log("3. Testing expanded static guardrails...");
   const violations = scanAntiLegacyAndSecrets([
     { path: "supabase/migrations/bad.sql", content: "DROP TABLE users;" },
@@ -134,12 +198,45 @@ async function main() {
       path: "src/app/client.tsx",
       content: "// comment above client\n'use client';\nconst x = process.env.AWS_SECRET_ACCESS_KEY;\n",
     },
+    {
+      path: "src/app/client-db.tsx",
+      content: "'use client';\nimport { getPrisma } from '@/lib/prisma';\nconst r = supabase.from('todos').select('*');\n",
+    },
+    {
+      path: "prisma/schema.prisma",
+      content: 'datasource db {\n  provider = "postgresql"\n  url = env("DATABASE_URL")\n}\n',
+    },
     { path: "src/app/key.ts", content: 'export const k = "AKIAIOSFODNN7EXAMPLE";' },
   ]);
   assert(violations.some((v) => v.rule === "no-destructive-sql"), "Should flag DROP TABLE");
   assert(violations.some((v) => v.rule === "no-server-secret-in-client"), "Should flag AWS secret in client");
+  assert(violations.some((v) => v.rule === "no-client-db-call"), "Should flag client DB call / Prisma import");
+  assert(violations.some((v) => v.rule === "no-prisma-v6-datasource-url"), "Should flag Prisma 6 datasource url");
   assert(violations.some((v) => v.rule === "no-hardcoded-secret"), "Should flag AKIA key");
-  console.log("   PASS: Guardrails flagged destructive SQL, client env leak, and AWS key.");
+
+  const redacted = redactConnectionSecrets(
+    "connect failed: postgresql://postgres.abc:My@Secret!1@aws-1.pooler.supabase.com:5432/postgres",
+  );
+  assert(!redacted.includes("My@Secret!1"), `Secret leaked in redacted string: ${redacted}`);
+  assert(redacted.includes(":***@"), `Expected :***@ redaction, got: ${redacted}`);
+
+  const builtUrls = await buildSupabasePostgresUrls({
+    token: "invalid-mock-token",
+    projectRef: "testref",
+    dbPassword: "p@ss:word/1",
+    region: "ap-southeast-2",
+  });
+  assert(
+    builtUrls.DATABASE_URL ===
+      "postgresql://postgres.testref:p%40ss%3Aword%2F1@aws-0-ap-southeast-2.pooler.supabase.com:6543/postgres?pgbouncer=true",
+    `Unexpected DATABASE_URL: ${builtUrls.DATABASE_URL}`,
+  );
+  assert(
+    builtUrls.DIRECT_URL ===
+      "postgresql://postgres.testref:p%40ss%3Aword%2F1@aws-0-ap-southeast-2.pooler.supabase.com:5432/postgres",
+    `Unexpected DIRECT_URL: ${builtUrls.DIRECT_URL}`,
+  );
+  console.log("   PASS: Guardrails, client-DB block, Prisma 7 checks, redaction, and pooler URL builder verified.");
 
   // 4. Full Harness Run with Design, Optional Env Secret, Binary Asset, Isolation & Persistence
   console.log("4. Testing design tokens, env isolation, binary assets, docs, and persistence...");

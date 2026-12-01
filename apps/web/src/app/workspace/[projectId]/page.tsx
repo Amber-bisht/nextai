@@ -560,12 +560,19 @@ export default function WorkspacePage() {
                         <input
                           key={envKey}
                           type="password"
+                          required={envKey === "SUPABASE_DB_PASSWORD"}
                           value={clarifyEnvVars[envKey] ?? ""}
                           onChange={(e) =>
                             setClarifyEnvVars((prev) => ({ ...prev, [envKey]: e.target.value }))
                           }
-                          placeholder={`${envKey} (optional)`}
-                          className="rounded bg-[#08090B] border border-[#1B1E24] px-2 py-1 text-[11px] font-mono text-[#F5F3EF]"
+                          placeholder={
+                            envKey === "SUPABASE_DB_PASSWORD"
+                              ? "Enter Supabase DB password (required)"
+                              : `${envKey} (optional)`
+                          }
+                          className={`rounded bg-[#08090B] border border-[#1B1E24] px-2 py-1 text-[11px] font-mono text-[#F5F3EF] ${
+                            q.envKeys!.length === 1 ? "sm:col-span-2" : ""
+                          }`}
                         />
                       ))}
                     </div>
@@ -652,10 +659,10 @@ export default function WorkspacePage() {
                 >
                   <Database className="w-3 h-3 text-[#FFC900]" />
                   {migrating
-                    ? "Migrating..."
+                    ? "Pushing Schema..."
                     : runState?.migrationApplied
-                      ? "Re-run Migration"
-                      : "Apply SQL Migration"}
+                      ? "Re-push DB Schema"
+                      : "Push Prisma Schema"}
                 </button>
               )}
 

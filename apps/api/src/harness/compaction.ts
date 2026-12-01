@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { redactConnectionSecrets } from "./guardrails";
 import type { MultiModelRouter } from "./router";
 import type { VerificationResult } from "./verifier";
 
@@ -47,10 +48,11 @@ export async function compactVerificationError(
   attempt: number,
   result: VerificationResult,
 ): Promise<CompactedAttempt> {
+  const safeLogs = redactConnectionSecrets(result.logs);
   const failedGate = result.failedGate ?? "GATE_1_STATIC";
-  const errorCount = countErrors(result.logs);
-  const errorHash = hashLogs(result.logs);
-  const fallbackFiles = extractTargetFiles(result.logs);
+  const errorCount = countErrors(safeLogs);
+  const errorHash = hashLogs(safeLogs);
+  const fallbackFiles = extractTargetFiles(safeLogs);
 
   try {
     const triaged = await router.generateJSON({
@@ -64,7 +66,7 @@ export async function compactVerificationError(
         },
         {
           role: "user",
-          content: `Failed Gate: ${failedGate}\n\nLogs:\n${result.logs.slice(0, 6000)}`,
+          content: `Failed Gate: ${failedGate}\n\nLogs:\n${safeLogs.slice(0, 6000)}`,
         },
       ],
     });
@@ -74,10 +76,10 @@ export async function compactVerificationError(
       failedGate,
       errorCount,
       errorHash,
-      rootCauseSummary: triaged.data.rootCauseSummary,
+      rootCauseSummary: redactConnectionSecrets(triaged.data.rootCauseSummary),
       targetFiles:
         triaged.data.targetFiles.length > 0 ? triaged.data.targetFiles : fallbackFiles,
-      minimalFixHint: triaged.data.minimalFixHint,
+      minimalFixHint: redactConnectionSecrets(triaged.data.minimalFixHint),
     };
   } catch {
     return {
@@ -85,7 +87,7 @@ export async function compactVerificationError(
       failedGate,
       errorCount,
       errorHash,
-      rootCauseSummary: result.logs.split("\n").slice(0, 12).join("\n"),
+      rootCauseSummary: safeLogs.split("\n").slice(0, 12).join("\n"),
       targetFiles: fallbackFiles,
       minimalFixHint: "Inspect the target files above and fix the reported type/build/runtime error.",
     };

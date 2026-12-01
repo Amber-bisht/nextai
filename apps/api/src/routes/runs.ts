@@ -9,7 +9,11 @@ import {
   type UploadedAsset,
 } from "../harness/state-machine";
 import { DesignPreferencesSchema, type DesignPreferences } from "../harness/preflight";
-import { sanitizeEnvVars, scanAntiLegacyAndSecrets } from "../harness/guardrails";
+import {
+  redactConnectionSecrets,
+  sanitizeEnvVars,
+  scanAntiLegacyAndSecrets,
+} from "../harness/guardrails";
 import { createSandboxProvider, type RunningServer, type SandboxInstance } from "../infra/sandbox";
 import { getSession } from "../infra/session";
 import { runSupabaseSql } from "../infra/supabase";
@@ -32,6 +36,7 @@ const CreateRunSchema = z.object({
   design: DesignPreferencesSchema.optional(),
   supabaseProjectId: z.string().optional(),
   supabaseProjectName: z.string().optional(),
+  supabaseDbPassword: z.string().max(128).optional(),
   envVars: z.record(z.string()).optional(),
   assets: z.array(UploadedAssetSchema).max(5).optional(),
   confirmDestructive: z.boolean().optional(),
@@ -63,6 +68,7 @@ interface StoredRun {
   pendingEnvVars?: Record<string, string>;
   pendingAssets?: UploadedAsset[];
   pendingSupabaseToken?: string;
+  pendingDbPassword?: string;
   pendingFollowUpPrompt?: string;
   listeners: Set<(event: RunEvent, state: RunState) => void>;
 }
@@ -110,6 +116,7 @@ function launchRunExecution(
     assets?: UploadedAsset[];
     supabaseProjectId?: string;
     supabaseProjectName?: string;
+    supabaseDbPassword?: string;
     supabaseToken?: string;
     clarificationAnswers?: Record<string, string>;
     confirmDestructive?: boolean;
@@ -129,6 +136,7 @@ function launchRunExecution(
       assets: params.assets,
       supabaseProjectId: params.supabaseProjectId,
       supabaseProjectName: params.supabaseProjectName,
+      supabaseDbPassword: params.supabaseDbPassword,
       supabaseToken: params.supabaseToken,
       clarificationAnswers: params.clarificationAnswers,
       confirmDestructive: params.confirmDestructive,
@@ -146,6 +154,7 @@ function launchRunExecution(
         entry.pendingEnvVars = undefined;
         entry.pendingAssets = undefined;
         entry.pendingSupabaseToken = undefined;
+        entry.pendingDbPassword = undefined;
       }
       await savePersistedRunState(state);
       await updateProjectByRunId(state.id, { status: state.phase });
@@ -158,6 +167,7 @@ export async function startHarnessRun(params: {
   design?: DesignPreferences;
   supabaseProjectId?: string;
   supabaseProjectName?: string;
+  supabaseDbPassword?: string;
   supabaseToken?: string;
   envVars?: Record<string, string>;
   assets?: UploadedAsset[];
@@ -166,6 +176,9 @@ export async function startHarnessRun(params: {
 }): Promise<string> {
   const runId = `run-${crypto.randomUUID().slice(0, 8)}`;
   const cleanEnv = sanitizeEnvVars(params.envVars);
+  const dbPass = params.supabaseDbPassword?.trim() || cleanEnv.SUPABASE_DB_PASSWORD;
+  delete cleanEnv.SUPABASE_DB_PASSWORD;
+
   const initialState: RunState = {
     id: runId,
     ownerEmail: params.ownerEmail,
@@ -189,6 +202,7 @@ export async function startHarnessRun(params: {
     pendingEnvVars: cleanEnv,
     pendingAssets: params.assets,
     pendingSupabaseToken: params.supabaseToken,
+    pendingDbPassword: dbPass,
     listeners: new Set(),
   };
   runStore.set(runId, entry);
@@ -201,6 +215,7 @@ export async function startHarnessRun(params: {
     assets: params.assets,
     supabaseProjectId: params.supabaseProjectId,
     supabaseProjectName: params.supabaseProjectName,
+    supabaseDbPassword: dbPass,
     supabaseToken: params.supabaseToken,
     confirmDestructive: params.confirmDestructive,
     interactiveMode: params.interactiveMode,
@@ -236,6 +251,7 @@ runsRoute.post("/", async (c) => {
     design: parsed.data.design,
     supabaseProjectId: parsed.data.supabaseProjectId,
     supabaseProjectName: parsed.data.supabaseProjectName,
+    supabaseDbPassword: parsed.data.supabaseDbPassword,
     supabaseToken: session.supabaseToken,
     envVars: cleanEnv,
     assets: parsed.data.assets,
@@ -349,6 +365,7 @@ runsRoute.post("/:id/confirm", async (c) => {
     assets: entry.pendingAssets,
     supabaseProjectId: entry.state.supabaseProjectId,
     supabaseProjectName: entry.state.supabaseProjectName,
+    supabaseDbPassword: entry.pendingDbPassword,
     supabaseToken: session.supabaseToken ?? entry.pendingSupabaseToken,
     clarificationAnswers: entry.state.clarificationAnswers,
     confirmDestructive: true,
@@ -385,8 +402,21 @@ runsRoute.post("/:id/resume", async (c) => {
     return c.json({ error: err instanceof Error ? err.message : "Invalid envVars" }, 400);
   }
 
+  const submittedDbPass = extraEnv.SUPABASE_DB_PASSWORD?.trim();
+  delete extraEnv.SUPABASE_DB_PASSWORD;
+  if (submittedDbPass) {
+    entry.pendingDbPassword = submittedDbPass;
+  }
+
+  const sanitizedAnswers: Record<string, string> = {};
+  for (const [k, v] of Object.entries(parsed.data.answers)) {
+    if (k !== "supabase_db_password") {
+      sanitizedAnswers[k] = v;
+    }
+  }
+
   entry.pendingEnvVars = { ...(entry.pendingEnvVars ?? {}), ...extraEnv };
-  entry.state.clarificationAnswers = parsed.data.answers;
+  entry.state.clarificationAnswers = sanitizedAnswers;
   if (parsed.data.design) {
     entry.state.design = parsed.data.design;
   }
@@ -398,10 +428,11 @@ runsRoute.post("/:id/resume", async (c) => {
     assets: entry.pendingAssets,
     supabaseProjectId: entry.state.supabaseProjectId,
     supabaseProjectName: entry.state.supabaseProjectName,
+    supabaseDbPassword: entry.pendingDbPassword,
     supabaseToken: session.supabaseToken ?? entry.pendingSupabaseToken,
-    clarificationAnswers: parsed.data.answers,
+    clarificationAnswers: sanitizedAnswers,
     confirmDestructive: entry.state.confirmDestructive,
-    interactiveMode: false,
+    interactiveMode: true,
     existingState: entry.state,
   });
 
@@ -455,30 +486,49 @@ runsRoute.post("/:id/migrate", async (c) => {
   if (!session.googleUser) {
     return c.json({ error: "Unauthorized" }, 401);
   }
-  if (!session.supabaseToken) {
-    return c.json({ error: "Supabase not connected" }, 401);
-  }
   const entry = await getOrLoadRun(c.req.param("id"), session.googleUser.email);
-  if (!entry?.sandbox || !entry.state.supabaseProjectId) {
-    return c.json({ error: "Sandbox or Supabase project not found" }, 404);
-  }
-
-  const sql = await entry.sandbox.readFile("supabase/migrations/001_init.sql").catch(() => "");
-  if (!sql.trim()) {
-    return c.json({ error: "No supabase/migrations/001_init.sql found in sandbox" }, 404);
+  if (!entry?.sandbox) {
+    return c.json({ error: "Sandbox not available" }, 404);
   }
 
   const body = (await c.req.json().catch(() => ({}))) as { allowDestructive?: boolean };
+  const allowDestructive = Boolean(body.allowDestructive);
+
+  const files = await entry.sandbox.listFiles();
+  const hasPrismaSchema = files.includes("prisma/schema.prisma");
+  const sql = await entry.sandbox.readFile("supabase/migrations/001_init.sql").catch(() => "");
+
+  if (!hasPrismaSchema && !sql.trim()) {
+    return c.json({ error: "No prisma/schema.prisma or SQL migration found in sandbox" }, 404);
+  }
+
   try {
-    await runSupabaseSql(session.supabaseToken, entry.state.supabaseProjectId, sql, {
-      allowDestructive: Boolean(body.allowDestructive),
-    });
+    if (hasPrismaSchema) {
+      const pushCmd = allowDestructive
+        ? "npx prisma db push --accept-data-loss"
+        : "npx prisma db push";
+      const pushRes = await entry.sandbox.exec(pushCmd, { timeoutMs: 60_000 });
+      if (pushRes.exitCode !== 0) {
+        throw new Error(
+          redactConnectionSecrets(`${pushRes.stdout}\n${pushRes.stderr}`.trim()),
+        );
+      }
+    }
+
+    if (sql.trim() && session.supabaseToken && entry.state.supabaseProjectId) {
+      await runSupabaseSql(session.supabaseToken, entry.state.supabaseProjectId, sql, {
+        allowDestructive,
+      });
+    }
+
     entry.state.migrationApplied = true;
     entry.state.migrationError = undefined;
     await savePersistedRunState(entry.state);
     return c.json({ ok: true });
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
+    const message = redactConnectionSecrets(
+      err instanceof Error ? err.message : String(err),
+    );
     entry.state.migrationApplied = false;
     entry.state.migrationError = message;
     await savePersistedRunState(entry.state);

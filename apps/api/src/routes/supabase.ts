@@ -31,6 +31,7 @@ const CreateProjectSchema = z.object({
   name: z.string().min(3).max(40),
   organization_id: z.string().min(1),
   region: z.string().optional(),
+  db_pass: z.string().min(8).max(72).optional(),
 });
 
 supabaseRoute.post("/projects", async (c) => {
@@ -44,9 +45,11 @@ supabaseRoute.post("/projects", async (c) => {
     return c.json({ error: parsed.error.flatten() }, 400);
   }
 
-  const dbPass = crypto.randomUUID().replace(/-/g, "") + "A1!";
+  const dbPass = parsed.data.db_pass?.trim() || crypto.randomUUID().replace(/-/g, "") + "A1!";
   const project = await createSupabaseProject(session.supabaseToken, {
-    ...parsed.data,
+    name: parsed.data.name,
+    organization_id: parsed.data.organization_id,
+    region: parsed.data.region,
     db_pass: dbPass,
   });
   return c.json({ project }, 201);

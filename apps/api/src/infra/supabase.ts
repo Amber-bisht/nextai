@@ -1,3 +1,6 @@
+import { Pool } from "pg";
+import { redactConnectionSecrets } from "../harness/guardrails";
+
 const SUPABASE_API = "https://api.supabase.com/v1";
 
 const DESTRUCTIVE_SQL_CHECK_RE =
@@ -14,6 +17,15 @@ export interface SupabaseProject {
 export interface SupabaseOrg {
   id: string;
   name: string;
+}
+
+export interface SupabasePoolerConfig {
+  db_host?: string;
+  db_port?: number;
+  db_user?: string;
+  db_name?: string;
+  pool_mode?: string;
+  connectionString?: string;
 }
 
 async function supaFetch<T>(token: string, path: string, init?: RequestInit): Promise<T> {
@@ -131,4 +143,97 @@ export async function runSupabaseSql(
     method: "POST",
     body: JSON.stringify({ query: trimmed }),
   });
+}
+
+export async function getSupabasePoolerConfig(
+  token: string,
+  projectRef: string,
+): Promise<SupabasePoolerConfig[]> {
+  return supaFetch<SupabasePoolerConfig[]>(
+    token,
+    `/projects/${projectRef}/config/database/pooler`,
+  );
+}
+
+export async function buildSupabasePostgresUrls(params: {
+  token: string;
+  projectRef: string;
+  dbPassword: string;
+  region?: string;
+}): Promise<{ DATABASE_URL: string; DIRECT_URL: string }> {
+  let poolerHost = "";
+  let dbName = "postgres";
+
+  try {
+    const configs = await getSupabasePoolerConfig(params.token, params.projectRef);
+    const primary = configs.find((c) => c.db_host) ?? configs[0];
+    if (primary?.db_host) {
+      poolerHost = primary.db_host;
+      if (primary.db_name) dbName = primary.db_name;
+    } else if (primary?.connectionString) {
+      const m = primary.connectionString.match(/@([^:/]+):/);
+      if (m?.[1]) poolerHost = m[1];
+    }
+  } catch {
+    // Fallback below using project region
+  }
+
+  if (!poolerHost) {
+    const proj = await getSupabaseProject(params.token, params.projectRef).catch(() => null);
+    const region = params.region ?? proj?.region ?? "us-east-1";
+    poolerHost = `aws-0-${region}.pooler.supabase.com`;
+  }
+
+  const encodedPass = encodeURIComponent(params.dbPassword);
+  return {
+    DATABASE_URL: `postgresql://postgres.${params.projectRef}:${encodedPass}@${poolerHost}:6543/${dbName}?pgbouncer=true`,
+    DIRECT_URL: `postgresql://postgres.${params.projectRef}:${encodedPass}@${poolerHost}:5432/${dbName}`,
+  };
+}
+
+export async function verifyPostgresConnection(connectionString: string): Promise<void> {
+  const pool = new Pool({
+    connectionString,
+    max: 1,
+    connectionTimeoutMillis: 8_000,
+  });
+  try {
+    await pool.query("SELECT 1");
+  } catch (err) {
+    const raw = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `PostgreSQL connection check failed (${redactConnectionSecrets(raw)}). Verify your Supabase database password.`,
+    );
+  } finally {
+    await pool.end().catch(() => {});
+  }
+}
+
+export async function ensureSupabaseStorageBucket(
+  supabaseUrl: string,
+  serviceRoleKey: string,
+  bucketName: string,
+  isPublic = true,
+): Promise<void> {
+  if (!supabaseUrl || !serviceRoleKey || !bucketName.trim()) return;
+  const safeBucket = bucketName.trim().toLowerCase().replace(/[^a-z0-9._-]/g, "-");
+  const res = await fetch(`${supabaseUrl}/storage/v1/bucket`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${serviceRoleKey}`,
+      apikey: serviceRoleKey,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      id: safeBucket,
+      name: safeBucket,
+      public: isPublic,
+    }),
+    signal: AbortSignal.timeout(15_000),
+  });
+
+  if (res.ok || res.status === 409) return;
+  const body = await res.text().catch(() => "");
+  if (body.toLowerCase().includes("already exists")) return;
+  throw new Error(`Supabase Storage bucket "${safeBucket}" failed (${res.status}): ${body.slice(0, 200)}`);
 }

@@ -224,6 +224,7 @@ export async function analyzePreflight(params: {
   prompt: string;
   envKeys: string[];
   hasSupabase: boolean;
+  hasDbConnectionCredentials?: boolean;
   supabaseProjectName?: string;
   clarificationAnswers?: Record<string, string>;
   confirmDestructive?: boolean;
@@ -249,12 +250,30 @@ export async function analyzePreflight(params: {
     };
   }
 
-  // 2. Skip clarifying questions for non-interactive evals or already-answered runs
-  if (!params.interactiveMode || params.clarificationAnswers) {
+  const dbPasswordQuestion: ClarifyingQuestion | null =
+    params.interactiveMode && params.hasSupabase && !params.hasDbConnectionCredentials
+      ? {
+          id: "supabase_db_password",
+          question: `Enter the Postgres database password for Supabase project "${params.supabaseProjectName ?? "selected project"}"`,
+          why: "Used strictly to build DATABASE_URL / DIRECT_URL in sandbox .env.local for Prisma 7 server queries. Never saved in next-amber's DB.",
+          type: "secrets",
+          envKeys: ["SUPABASE_DB_PASSWORD"],
+        }
+      : null;
+
+  // 2. Skip general clarifying questions if non-interactive or already answered,
+  //    but still require Supabase DB password when a Supabase project is attached without credentials.
+  if (!params.interactiveMode) {
+    return { status: "PROCEED" };
+  }
+  if (params.clarificationAnswers) {
+    if (dbPasswordQuestion) {
+      return { status: "NEEDS_CLARIFICATION", questions: [dbPasswordQuestion] };
+    }
     return { status: "PROCEED" };
   }
 
-  const questions: ClarifyingQuestion[] = [];
+  const questions: ClarifyingQuestion[] = dbPasswordQuestion ? [dbPasswordQuestion] : [];
   const lower = params.prompt.toLowerCase();
   const envSet = new Set(params.envKeys);
 

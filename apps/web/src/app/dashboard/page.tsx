@@ -106,6 +106,10 @@ export default function DashboardPage() {
   const [selectedSupaId, setSelectedSupaId] = useState("");
   const [newSupaName, setNewSupaName] = useState("");
   const [selectedOrgId, setSelectedOrgId] = useState("");
+  const [supabaseDbPassword, setSupabaseDbPassword] = useState("");
+  const [customDbUrlMode, setCustomDbUrlMode] = useState(false);
+  const [customDatabaseUrl, setCustomDatabaseUrl] = useState("");
+  const [customDirectUrl, setCustomDirectUrl] = useState("");
   const [githubRepoName, setGithubRepoName] = useState("");
   const [githubVisibility, setGithubVisibility] = useState<"public" | "private">("public");
   const [creating, setCreating] = useState(false);
@@ -210,6 +214,12 @@ export default function DashboardPage() {
         finalSupaId = selectedSupaId;
         finalSupaName = supaProjects.find((p) => p.id === selectedSupaId)?.name;
       } else if (auth?.supabaseConnected && supaMode === "new" && newSupaName.trim() && selectedOrgId) {
+        const effectiveNewPass =
+          supabaseDbPassword.trim() ||
+          `Nb${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}A1!`;
+        if (!supabaseDbPassword.trim()) {
+          setSupabaseDbPassword(effectiveNewPass);
+        }
         const supaRes = await fetch(`${API_URL}/api/supabase/projects`, {
           method: "POST",
           credentials: "include",
@@ -217,6 +227,7 @@ export default function DashboardPage() {
           body: JSON.stringify({
             name: newSupaName.trim(),
             organization_id: selectedOrgId,
+            db_pass: effectiveNewPass,
           }),
         });
         const supaJson = (await supaRes.json()) as { project?: SupabaseProject; error?: string };
@@ -233,6 +244,10 @@ export default function DashboardPage() {
         const k = item.key.trim().toUpperCase();
         const v = item.value.trim();
         if (k && v) envVars[k] = v;
+      }
+      if (customDbUrlMode && customDatabaseUrl.trim()) {
+        envVars.DATABASE_URL = customDatabaseUrl.trim();
+        envVars.DIRECT_URL = customDirectUrl.trim() || customDatabaseUrl.trim();
       }
 
       const designPayload = {
@@ -256,6 +271,10 @@ export default function DashboardPage() {
           assets: assets.length > 0 ? assets : undefined,
           supabaseProjectId: finalSupaId,
           supabaseProjectName: finalSupaName,
+          supabaseDbPassword:
+            !customDbUrlMode && supabaseDbPassword.trim()
+              ? supabaseDbPassword.trim()
+              : undefined,
           githubRepoName: githubRepoName.trim() || undefined,
           githubVisibility,
         }),
@@ -798,36 +817,116 @@ export default function DashboardPage() {
                   Supabase not connected — app will boot without DB env vars.
                 </p>
               ) : supaMode === "existing" ? (
-                <select
-                  value={selectedSupaId}
-                  onChange={(e) => setSelectedSupaId(e.target.value)}
-                  className="w-full rounded bg-[#0F1115] border border-[#1B1E24] px-2.5 py-1.5 text-xs text-[#F5F3EF]"
-                >
-                  {supaProjects.map((sp) => (
-                    <option key={sp.id} value={sp.id}>
-                      {sp.name} ({sp.region})
-                    </option>
-                  ))}
-                </select>
-              ) : (
-                <div className="grid grid-cols-2 gap-2">
-                  <input
-                    value={newSupaName}
-                    onChange={(e) => setNewSupaName(e.target.value)}
-                    placeholder="new-db-name"
-                    className="rounded bg-[#0F1115] border border-[#1B1E24] px-2.5 py-1.5 text-xs text-[#F5F3EF]"
-                  />
+                <div className="space-y-2">
                   <select
-                    value={selectedOrgId}
-                    onChange={(e) => setSelectedOrgId(e.target.value)}
-                    className="rounded bg-[#0F1115] border border-[#1B1E24] px-2.5 py-1.5 text-xs text-[#F5F3EF]"
+                    value={selectedSupaId}
+                    onChange={(e) => setSelectedSupaId(e.target.value)}
+                    className="w-full rounded bg-[#0F1115] border border-[#1B1E24] px-2.5 py-1.5 text-xs text-[#F5F3EF]"
                   >
-                    {supaOrgs.map((org) => (
-                      <option key={org.id} value={org.id}>
-                        Org: {org.name}
+                    {supaProjects.map((sp) => (
+                      <option key={sp.id} value={sp.id}>
+                        {sp.name} ({sp.region})
                       </option>
                     ))}
                   </select>
+
+                  {!customDbUrlMode ? (
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between">
+                        <label className="text-[11px] text-neutral-400">
+                          Database Password (for Prisma Postgres connection)
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => setCustomDbUrlMode(true)}
+                          className="text-[10px] text-[#FFC900] hover:underline"
+                        >
+                          Use custom URL instead
+                        </button>
+                      </div>
+                      <input
+                        type="password"
+                        value={supabaseDbPassword}
+                        onChange={(e) => setSupabaseDbPassword(e.target.value)}
+                        placeholder="Enter Supabase project DB password..."
+                        className="w-full rounded bg-[#0F1115] border border-[#1B1E24] px-2.5 py-1.5 text-xs font-mono text-[#F5F3EF]"
+                      />
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <label className="text-[11px] text-neutral-400">
+                          Custom PostgreSQL URLs
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => setCustomDbUrlMode(false)}
+                          className="text-[10px] text-[#FFC900] hover:underline"
+                        >
+                          Use DB password instead
+                        </button>
+                      </div>
+                      <input
+                        type="password"
+                        value={customDatabaseUrl}
+                        onChange={(e) => setCustomDatabaseUrl(e.target.value)}
+                        placeholder="DATABASE_URL (postgresql://...?pgbouncer=true)"
+                        className="w-full rounded bg-[#0F1115] border border-[#1B1E24] px-2.5 py-1.5 text-[11px] font-mono text-[#F5F3EF]"
+                      />
+                      <input
+                        type="password"
+                        value={customDirectUrl}
+                        onChange={(e) => setCustomDirectUrl(e.target.value)}
+                        placeholder="DIRECT_URL (optional, defaults to DATABASE_URL)"
+                        className="w-full rounded bg-[#0F1115] border border-[#1B1E24] px-2.5 py-1.5 text-[11px] font-mono text-[#F5F3EF]"
+                      />
+                    </div>
+                  )}
+                  <p className="text-[10px] text-neutral-500">
+                    Used strictly inside sandbox <code className="text-neutral-300">.env.local</code> for Prisma server queries; never stored in platform DB.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  <div className="grid grid-cols-2 gap-2">
+                    <input
+                      value={newSupaName}
+                      onChange={(e) => setNewSupaName(e.target.value)}
+                      placeholder="new-db-name"
+                      className="rounded bg-[#0F1115] border border-[#1B1E24] px-2.5 py-1.5 text-xs text-[#F5F3EF]"
+                    />
+                    <select
+                      value={selectedOrgId}
+                      onChange={(e) => setSelectedOrgId(e.target.value)}
+                      className="rounded bg-[#0F1115] border border-[#1B1E24] px-2.5 py-1.5 text-xs text-[#F5F3EF]"
+                    >
+                      {supaOrgs.map((org) => (
+                        <option key={org.id} value={org.id}>
+                          Org: {org.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="flex gap-2">
+                    <input
+                      type="password"
+                      value={supabaseDbPassword}
+                      onChange={(e) => setSupabaseDbPassword(e.target.value)}
+                      placeholder="DB password (min 8 chars, or auto-generate)"
+                      className="flex-1 rounded bg-[#0F1115] border border-[#1B1E24] px-2.5 py-1.5 text-xs font-mono text-[#F5F3EF]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSupabaseDbPassword(
+                          `Nb${crypto.randomUUID().replace(/-/g, "").slice(0, 14)}A1!`,
+                        )
+                      }
+                      className="text-[11px] px-2.5 py-1 rounded border border-[#1B1E24] bg-[#0F1115] text-[#FFC900] hover:border-[#FFC900]/50"
+                    >
+                      Generate
+                    </button>
+                  </div>
                 </div>
               )}
             </div>

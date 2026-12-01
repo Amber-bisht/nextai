@@ -15,6 +15,11 @@ const PROTECTED_PATHS = new Set([
   "next.config.js",
   "postcss.config.mjs",
   "tsconfig.json",
+  "prisma.config.ts",
+  "src/lib/prisma.ts",
+  "src/lib/supabase/client.ts",
+  "src/lib/supabase/server.ts",
+  "src/lib/supabase/proxy.ts",
   "src/app/api/health/route.ts",
 ]);
 
@@ -29,6 +34,11 @@ const PROTECTED_PACKAGES = new Set([
   "typescript",
   "@supabase/ssr",
   "@supabase/supabase-js",
+  "prisma",
+  "@prisma/client",
+  "@prisma/adapter-pg",
+  "pg",
+  "@types/pg",
   "@types/node",
   "@types/react",
   "@types/react-dom",
@@ -116,6 +126,13 @@ export function sanitizeEnvVars(raw?: Record<string, string>): Record<string, st
 
 export function sanitizePromptInput(prompt: string): string {
   return prompt.replace(/\0/g, "").trim();
+}
+
+export function redactConnectionSecrets(text: string): string {
+  return text.replace(
+    /\b(postgres(?:ql)?:\/\/[^:\s/]+):([^\s/]+)@([^\s:/]+(?::\d+)?)/gi,
+    "$1:***@$3",
+  );
 }
 
 const DESTRUCTIVE_INTENT_PATTERNS: Array<{ label: string; re: RegExp }> = [
@@ -244,6 +261,15 @@ export function scanAntiLegacyAndSecrets(
       });
     }
 
+    if (norm === "prisma/schema.prisma" && /\burl\s*=\s*env\s*\(/.test(content)) {
+      violations.push({
+        file: norm,
+        rule: "no-prisma-v6-datasource-url",
+        message:
+          "Prisma 7 does not allow `url = env(...)` inside prisma/schema.prisma; datasource URL is configured in prisma.config.ts.",
+      });
+    }
+
     if (!opts.allowDestructiveSql && DESTRUCTIVE_SQL_RE.test(content)) {
       violations.push({
         file: norm,
@@ -254,6 +280,17 @@ export function scanAntiLegacyAndSecrets(
 
     const isClientFile = /^["']use client["']\s*;?/.test(stripLeadingComments(content));
     if (isClientFile) {
+      if (
+        /\bsupabase\s*\.\s*from\s*\(/.test(content) ||
+        /from\s+["'](?:@\/lib\/prisma|@prisma\/client)["']/.test(content)
+      ) {
+        violations.push({
+          file: norm,
+          rule: "no-client-db-call",
+          message:
+            "Database queries must stay on the server (/api/* or Server Components via getPrisma()). Never call supabase.from() or import Prisma in a 'use client' file.",
+        });
+      }
       if (content.includes("SUPABASE_SERVICE_ROLE_KEY")) {
         violations.push({
           file: norm,

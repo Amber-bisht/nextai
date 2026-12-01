@@ -1,5 +1,9 @@
 import type { SandboxInstance } from "../infra/sandbox";
-import { scanAntiLegacyAndSecrets, type GuardViolation } from "./guardrails";
+import {
+  redactConnectionSecrets,
+  scanAntiLegacyAndSecrets,
+  type GuardViolation,
+} from "./guardrails";
 
 export interface VerificationResult {
   passed: boolean;
@@ -28,7 +32,8 @@ export async function verifySandbox(
     (p) =>
       ((p.startsWith("src/") || p.startsWith("pages/")) &&
         /\.(ts|tsx|js|jsx|css)$/.test(p)) ||
-      (p.startsWith("supabase/") && p.endsWith(".sql")),
+      (p.startsWith("supabase/") && p.endsWith(".sql")) ||
+      (p.startsWith("prisma/") && p.endsWith(".prisma")),
   );
 
   const loaded = await Promise.all(
@@ -54,13 +59,31 @@ export async function verifySandbox(
     };
   }
 
-  // Gate 1: TypeScript + Next.js production build
+  // Gate 1: Prisma validate/generate + TypeScript + Next.js production build
+  if (allFiles.includes("prisma/schema.prisma")) {
+    const prismaRes = await sandbox.exec("npx prisma validate && npx prisma generate", {
+      timeoutMs: 60_000,
+    });
+    if (prismaRes.exitCode !== 0) {
+      return {
+        passed: false,
+        failedGate: "GATE_1_STATIC",
+        logs: redactConnectionSecrets(
+          `prisma validate/generate failed:\n${prismaRes.stdout}\n${prismaRes.stderr}`,
+        ),
+        durationMs: Date.now() - start,
+      };
+    }
+  }
+
   const tscRes = await sandbox.exec("npx tsc --noEmit", { timeoutMs: 60_000 });
   if (tscRes.exitCode !== 0) {
     return {
       passed: false,
       failedGate: "GATE_1_STATIC",
-      logs: `tsc --noEmit failed:\n${tscRes.stdout}\n${tscRes.stderr}`,
+      logs: redactConnectionSecrets(
+        `tsc --noEmit failed:\n${tscRes.stdout}\n${tscRes.stderr}`,
+      ),
       durationMs: Date.now() - start,
     };
   }
@@ -70,7 +93,9 @@ export async function verifySandbox(
     return {
       passed: false,
       failedGate: "GATE_1_STATIC",
-      logs: `npm run build failed:\n${buildRes.stdout}\n${buildRes.stderr}`,
+      logs: redactConnectionSecrets(
+        `npm run build failed:\n${buildRes.stdout}\n${buildRes.stderr}`,
+      ),
       durationMs: Date.now() - start,
     };
   }

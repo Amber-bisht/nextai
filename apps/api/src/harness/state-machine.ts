@@ -4,15 +4,24 @@ import { z } from "zod";
 import type { MultiModelRouter, ChatMessage } from "./router";
 import type { RunningServer, SandboxInstance, SandboxProvider } from "../infra/sandbox";
 import {
+  buildSupabasePostgresUrls,
+  ensureSupabaseStorageBucket,
   getSupabaseProject,
   getSupabaseProjectEnv,
   runSupabaseSql,
+  verifyPostgresConnection,
   waitForSupabaseProjectReady,
 } from "../infra/supabase";
 import { CODING_TOOLS, executeCodingTool } from "./tools";
 import { verifySandbox, type VerificationResult } from "./verifier";
 import { compactVerificationError, type CompactedAttempt } from "./compaction";
-import { assertSafePackage, detectDestructiveIntent, sanitizeEnvVars, sanitizePromptInput } from "./guardrails";
+import {
+  assertSafePackage,
+  detectDestructiveIntent,
+  redactConnectionSecrets,
+  sanitizeEnvVars,
+  sanitizePromptInput,
+} from "./guardrails";
 import {
   analyzePreflight,
   DesignPreferencesSchema,
@@ -28,6 +37,8 @@ export const AppSpecSchema = z.object({
   routes: z.array(z.string()).min(1),
   apiRoutes: z.array(z.string()).default(["/api/health"]),
   dbTables: z.array(z.string()).default([]),
+  prismaSchema: z.string().default(""),
+  storageBuckets: z.array(z.string()).default([]),
   sqlMigration: z.string().default(""),
   packages: z.array(z.string()).default([]),
 });
@@ -196,6 +207,7 @@ export class HarnessRunner {
     assets?: UploadedAsset[];
     supabaseProjectId?: string;
     supabaseProjectName?: string;
+    supabaseDbPassword?: string;
     supabaseToken?: string;
     clarificationAnswers?: Record<string, string>;
     confirmDestructive?: boolean;
@@ -206,6 +218,9 @@ export class HarnessRunner {
   }): Promise<{ state: RunState; sandbox?: SandboxInstance; server?: RunningServer }> {
     const cleanPrompt = sanitizePromptInput(params.prompt);
     const cleanEnv = sanitizeEnvVars(params.envVars);
+    const dbPassword = params.supabaseDbPassword?.trim() || cleanEnv.SUPABASE_DB_PASSWORD;
+    delete cleanEnv.SUPABASE_DB_PASSWORD;
+
     const parsedDesign = params.design
       ? DesignPreferencesSchema.parse(params.design)
       : params.existingState?.design;
@@ -218,6 +233,8 @@ export class HarnessRunner {
       initialEnvKeys.add("NEXT_PUBLIC_SUPABASE_URL");
       initialEnvKeys.add("NEXT_PUBLIC_SUPABASE_ANON_KEY");
       initialEnvKeys.add("SUPABASE_SERVICE_ROLE_KEY");
+      initialEnvKeys.add("DATABASE_URL");
+      initialEnvKeys.add("DIRECT_URL");
     }
 
     const assetPaths = (params.assets ?? []).map((a) => {
@@ -282,10 +299,14 @@ export class HarnessRunner {
     try {
       // 0. PREFLIGHT (Destructive safety gate + clarifying questions)
       emit("PREFLIGHT", "Checking prompt safety, missing requirements, and integrations...");
+      const hasDbCredentials = Boolean(
+        dbPassword || cleanEnv.DATABASE_URL || cleanEnv.DIRECT_URL,
+      );
       const preflight = await analyzePreflight({
         prompt: cleanPrompt,
         envKeys: state.envKeys,
         hasSupabase: Boolean(params.supabaseProjectId),
+        hasDbConnectionCredentials: hasDbCredentials,
         supabaseProjectName: params.supabaseProjectName,
         clarificationAnswers: state.clarificationAnswers,
         confirmDestructive: state.confirmDestructive,
@@ -320,22 +341,27 @@ export class HarnessRunner {
           : "";
 
       // 1. PLAN (isolated JSON call with AGENTS.md + design + env keys)
-      emit("PLAN", "Planning architecture, routes, design tokens, and database schema...");
+      emit("PLAN", "Planning architecture, routes, Prisma schema, and storage buckets...");
       const planRes = await this.router.generateJSON({
         role: "planner",
         schema: AppSpecSchema,
         messages: [
           {
             role: "system",
-            content: `You are a Next.js 16 App Router + Supabase architect.
-Output strict JSON with keys:
-- appName (kebab-case)
-- summary (1-2 sentences)
-- routes (array starting with '/')
-- apiRoutes (array including '/api/health')
-- dbTables (array of table names)
-- sqlMigration (idempotent PostgreSQL DDL with CREATE TABLE IF NOT EXISTS + RLS policies if dbTables > 0, else "")
-- packages (extra npm packages ONLY if needed; NEVER include next, react, react-dom, tailwindcss, @supabase/ssr, @supabase/supabase-js, lucide-react as they are already pre-installed).
+            content: `You are a Next.js 16 App Router + Prisma 7 + Supabase (Auth & Storage) architect.
+Architecture contract:
+- Frontend ('use client'): ONLY Supabase Auth, Storage uploads, and fetch('/api/*'). NEVER call supabase.from() or Prisma on the client.
+- Backend (/api/* Route Handlers, Server Components, Server Actions): Verify auth with supabase.auth.getUser(), then query Postgres via Prisma 7 (getPrisma()).
+- Output strict JSON with keys:
+  - appName (kebab-case)
+  - summary (1-2 sentences)
+  - routes (array starting with '/')
+  - apiRoutes (array including '/api/health')
+  - dbTables (array of model/table names)
+  - prismaSchema (complete valid Prisma 7 schema starting with generator client { provider = "prisma-client" output = "../src/generated/prisma" } and datasource db { provider = "postgresql" } WITHOUT url = env(...) when dbTables > 0, else "")
+  - storageBuckets (array of Supabase Storage bucket names if app needs file/image uploads, else [])
+  - sqlMigration (optional extra Postgres DDL/extensions if needed, else "")
+  - packages (extra npm packages ONLY if needed; NEVER include next, react, react-dom, tailwindcss, @supabase/ssr, @supabase/supabase-js, prisma, @prisma/client, @prisma/adapter-pg, pg, lucide-react as they are already pre-installed).
 
 Pre-installed template rules:
 ${templateCtx.agentsMd}
@@ -393,8 +419,63 @@ Pre-installed dependencies: ${Object.keys(templateCtx.dependencies).join(", ")}`
           if (!state.envKeys.includes(k)) state.envKeys.push(k);
         }
 
+        if (dbPassword && (!effectiveEnv.DATABASE_URL || !effectiveEnv.DIRECT_URL)) {
+          emit("PROVISION_DB", "Resolving Supabase Postgres pooler URLs...");
+          const pgUrls = await buildSupabasePostgresUrls({
+            token: params.supabaseToken,
+            projectRef: params.supabaseProjectId,
+            dbPassword,
+            region: proj.region,
+          });
+          effectiveEnv.DATABASE_URL = effectiveEnv.DATABASE_URL ?? pgUrls.DATABASE_URL;
+          effectiveEnv.DIRECT_URL = effectiveEnv.DIRECT_URL ?? pgUrls.DIRECT_URL;
+        }
+
+        if (effectiveEnv.DIRECT_URL || effectiveEnv.DATABASE_URL) {
+          emit("PROVISION_DB", "Verifying direct PostgreSQL connection...");
+          try {
+            await verifyPostgresConnection(effectiveEnv.DIRECT_URL ?? effectiveEnv.DATABASE_URL);
+            emit("PROVISION_DB", "PostgreSQL connection verified.");
+          } catch (connErr) {
+            const safeErr = redactConnectionSecrets(
+              connErr instanceof Error ? connErr.message : String(connErr),
+            );
+            if (params.interactiveMode) {
+              state.clarifyingQuestions = [
+                {
+                  id: "supabase_db_password",
+                  question: `PostgreSQL connection failed for "${params.supabaseProjectName ?? params.supabaseProjectId}". Re-enter your Supabase database password:`,
+                  why: safeErr,
+                  type: "secrets",
+                  envKeys: ["SUPABASE_DB_PASSWORD"],
+                },
+              ];
+              emit("AWAITING_CLARIFICATION", safeErr);
+              return { state };
+            }
+            throw new Error(safeErr);
+          }
+        }
+
+        for (const bucket of appSpec.storageBuckets) {
+          try {
+            await ensureSupabaseStorageBucket(
+              supaEnv.NEXT_PUBLIC_SUPABASE_URL,
+              supaEnv.SUPABASE_SERVICE_ROLE_KEY,
+              bucket,
+              true,
+            );
+            emit("PROVISION_DB", `Ensured Supabase Storage bucket "${bucket}".`);
+          } catch (bucketErr) {
+            emit(
+              "PROVISION_DB",
+              `Storage bucket "${bucket}" warning: ${bucketErr instanceof Error ? bucketErr.message : String(bucketErr)}`,
+            );
+          }
+        }
+
         if (appSpec.sqlMigration.trim()) {
-          emit("PROVISION_DB", "Applying SQL migration to Supabase...");
+          emit("PROVISION_DB", "Applying extra SQL setup to Supabase...");
           try {
             await runSupabaseSql(
               params.supabaseToken,
@@ -403,11 +484,12 @@ Pre-installed dependencies: ${Object.keys(templateCtx.dependencies).join(", ")}`
               { allowDestructive: state.confirmDestructive },
             );
             state.migrationApplied = true;
-            emit("PROVISION_DB", "Supabase SQL migration applied successfully.");
+            emit("PROVISION_DB", "Supabase SQL setup applied.");
           } catch (migErr) {
             state.migrationApplied = false;
-            state.migrationError =
-              migErr instanceof Error ? migErr.message : String(migErr);
+            state.migrationError = redactConnectionSecrets(
+              migErr instanceof Error ? migErr.message : String(migErr),
+            );
             emit("PROVISION_DB", `Migration warning: ${state.migrationError}`);
           }
         }
@@ -438,7 +520,39 @@ Pre-installed dependencies: ${Object.keys(templateCtx.dependencies).join(", ")}`
         );
       }
 
-      // Persist SQL migration file into repo
+      // Write & generate/push Prisma 7 schema
+      if (appSpec.prismaSchema.trim()) {
+        await sandbox.writeFile("prisma/schema.prisma", `${appSpec.prismaSchema.trim()}\n`);
+        emit("BOOT_SANDBOX", "Running Prisma generate...");
+        const genPrisma = await sandbox.exec("npx prisma generate", { timeoutMs: 60_000 });
+        if (genPrisma.exitCode !== 0) {
+          emit(
+            "BOOT_SANDBOX",
+            `Prisma generate warning: ${redactConnectionSecrets(genPrisma.stderr).slice(0, 300)}`,
+          );
+        }
+
+        if (effectiveEnv.DIRECT_URL || effectiveEnv.DATABASE_URL) {
+          emit("BOOT_SANDBOX", "Pushing Prisma schema to PostgreSQL...");
+          const pushCmd = state.confirmDestructive
+            ? "npx prisma db push --accept-data-loss"
+            : "npx prisma db push";
+          const pushRes = await sandbox.exec(pushCmd, { timeoutMs: 60_000 });
+          if (pushRes.exitCode === 0) {
+            state.migrationApplied = true;
+            emit("BOOT_SANDBOX", "Prisma schema synced with PostgreSQL.");
+          } else {
+            const safeErr = redactConnectionSecrets(
+              `${pushRes.stdout}\n${pushRes.stderr}`.trim(),
+            );
+            state.migrationApplied = false;
+            state.migrationError = safeErr.slice(0, 500);
+            emit("BOOT_SANDBOX", `Prisma db push warning: ${state.migrationError}`);
+          }
+        }
+      }
+
+      // Persist optional SQL migration file into repo
       if (appSpec.sqlMigration.trim()) {
         await sandbox.writeFile("supabase/migrations/001_init.sql", `${appSpec.sqlMigration.trim()}\n`);
       }
@@ -479,7 +593,7 @@ Pre-installed dependencies: ${Object.keys(templateCtx.dependencies).join(", ")}`
         messages: [
           {
             role: "system",
-            content: `You are an expert Next.js 16 + TypeScript + React 19 + Tailwind v4 + Supabase developer.
+            content: `You are an expert Next.js 16 + TypeScript + React 19 + Tailwind v4 + Prisma 7 + Supabase Auth/Storage developer.
 
 ${agentsMd}
 
@@ -488,7 +602,8 @@ ${designSummary}
 ${updatedEnvManifest}
 
 Offline Docs: Call \`listDocs\` or \`readFile\` on \`docs/SUPABASE_NEXT16_GUIDE.md\` and \`node_modules/next/dist/docs/*\` if you need exact API signatures.
-Reuse pre-wired \`src/lib/supabase/client.ts\`, \`src/lib/supabase/server.ts\`, and \`src/proxy.ts\`. Do not touch protected config files.`,
+Reuse pre-wired \`src/lib/prisma.ts\`, \`src/lib/supabase/client.ts\`, \`src/lib/supabase/server.ts\`, and \`src/proxy.ts\`.
+CRITICAL: All database reads/writes MUST run on the server using \`getPrisma()\` inside \`/api/*\` or Server Components/Actions. NEVER call \`supabase.from()\` in \`'use client'\` files. Do not touch protected config files.`,
           },
           {
             role: "user",
@@ -526,7 +641,9 @@ Reuse pre-wired \`src/lib/supabase/client.ts\`, \`src/lib/supabase/server.ts\`, 
       emit("READY", `App verified and ready${state.previewUrl ? ` at ${state.previewUrl}` : ""}.`);
       return { state, sandbox, server };
     } catch (err) {
-      state.error = err instanceof Error ? err.message : String(err);
+      state.error = redactConnectionSecrets(
+        err instanceof Error ? err.message : String(err),
+      );
       state.finishedAt = Date.now();
       emit("FAILED", state.error);
       if (server) await server.stop().catch(() => { });
@@ -625,6 +742,8 @@ Reuse pre-wired \`src/lib/supabase/client.ts\`, \`src/lib/supabase/server.ts\`, 
           routes: ["/"],
           apiRoutes: ["/api/health"],
           dbTables: [],
+          prismaSchema: "",
+          storageBuckets: [],
           sqlMigration: "",
           packages: [],
         },
@@ -644,7 +763,9 @@ Reuse pre-wired \`src/lib/supabase/client.ts\`, \`src/lib/supabase/server.ts\`, 
       emit("READY", `Follow-up verified and ready${state.previewUrl ? ` at ${state.previewUrl}` : ""}.`);
       return { state, server };
     } catch (err) {
-      state.error = err instanceof Error ? err.message : String(err);
+      state.error = redactConnectionSecrets(
+        err instanceof Error ? err.message : String(err),
+      );
       state.finishedAt = Date.now();
       emit("FAILED", state.error);
       if (server) await server.stop().catch(() => { });

@@ -23,6 +23,7 @@ const CreateProjectSchema = z.object({
   confirmDestructive: z.boolean().optional(),
   supabaseProjectId: z.string().optional(),
   supabaseProjectName: z.string().optional(),
+  supabaseDbPassword: z.string().max(128).optional(),
   githubRepoName: z.string().optional(),
   githubVisibility: z.enum(["public", "private"]).default("public"),
 });
@@ -67,6 +68,9 @@ projectsRoute.post("/", async (c) => {
     return c.json({ error: err instanceof Error ? err.message : "Invalid envVars" }, 400);
   }
 
+  const dbPass = parsed.data.supabaseDbPassword?.trim() || cleanEnv.SUPABASE_DB_PASSWORD;
+  delete cleanEnv.SUPABASE_DB_PASSWORD;
+
   const runId = await startHarnessRun({
     ownerEmail: session.googleUser.email,
     prompt: parsed.data.prompt,
@@ -76,6 +80,7 @@ projectsRoute.post("/", async (c) => {
     confirmDestructive: parsed.data.confirmDestructive,
     supabaseProjectId: parsed.data.supabaseProjectId,
     supabaseProjectName: parsed.data.supabaseProjectName,
+    supabaseDbPassword: dbPass,
     supabaseToken: session.supabaseToken,
     interactiveMode: true,
   });
