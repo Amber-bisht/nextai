@@ -1,10 +1,15 @@
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { MultiModelRouter, type ChatMessage, type RouterCompletionResult } from "../harness/router";
 import { HarnessRunner } from "../harness/state-machine";
 import { executeCodingTool } from "../harness/tools";
 import { scanAntiLegacyAndSecrets } from "../harness/guardrails";
 import { LocalSandboxProvider } from "../infra/sandbox";
+import { closePrisma } from "../infra/db";
+import {
+  getProjectById,
+  listProjectsForUser,
+  saveProject,
+  updateProjectByRunId,
+} from "../infra/projects";
 import {
   deletePersistedRunState,
   loadPersistedRunState,
@@ -246,14 +251,32 @@ async function main() {
     const patchedDup = await sandbox!.readFile("src/app/dup.ts");
     assert(patchedDup.includes("'$$&'"), `Expected literal $$& in file, got: ${patchedDup}`);
 
-    // Persistence round-trip without leaking secret value
-    savePersistedRunState(state);
-    const loaded = loadPersistedRunState(state.id);
-    assert(loaded?.id === state.id && loaded.phase === "READY", "Persisted RunState failed to reload");
-    const runsFile = resolve(import.meta.dir, "../../../../.data/runs", `${state.id}.json`);
-    const rawDisk = readFileSync(runsFile, "utf8");
-    assert(!rawDisk.includes(secretValue), "Secret value persisted in runs-store JSON!");
-    deletePersistedRunState(state.id);
+    // Prisma + PostgreSQL persistence round-trip without leaking secret value
+    await savePersistedRunState(state);
+    const loaded = await loadPersistedRunState(state.id);
+    assert(loaded?.id === state.id && loaded.phase === "READY", "Persisted RunState failed to reload from Postgres");
+    assert(!JSON.stringify(loaded).includes(secretValue), "Secret value persisted in Postgres HarnessRun!");
+
+    const testProjId = `proj-audit-${state.id}`;
+    await saveProject({
+      id: testProjId,
+      ownerEmail: "audit@example.com",
+      name: "audit-demo",
+      prompt: state.prompt,
+      runId: state.id,
+      design: state.design,
+      envKeys: state.envKeys,
+      assets: state.assets,
+      status: "READY",
+      createdAt: new Date().toISOString(),
+    });
+    const fetchedProj = await getProjectById(testProjId);
+    assert(fetchedProj?.runId === state.id, "Project failed to reload from Postgres");
+    await updateProjectByRunId(state.id, { status: "DEPLOYED" });
+    const userProjects = await listProjectsForUser("audit@example.com");
+    assert(userProjects.some((p) => p.id === testProjId && p.status === "DEPLOYED"), "Project update failed in Postgres");
+
+    await deletePersistedRunState(state.id);
 
     // Follow-up iterate destructive guard
     const iterRes = await fullRunner.iterate({
@@ -271,12 +294,13 @@ async function main() {
     const vercelUrl = buildVercelCloneUrl("https://github.com/u/r", "r", ["AWS_S3_BUCKET"]);
     assert(vercelUrl.includes("AWS_S3_BUCKET"), "Expected AWS_S3_BUCKET in Vercel clone URL");
 
-    console.log("   PASS: All P1-P4 checks verified cleanly.");
+    console.log("   PASS: All P1-P4 + Prisma Postgres checks verified cleanly.");
   } finally {
     if (prevOpenRouter === undefined) delete process.env.OPENROUTER_API_KEY;
     else process.env.OPENROUTER_API_KEY = prevOpenRouter;
     await server?.stop().catch(() => {});
     await sandbox?.destroy().catch(() => {});
+    await closePrisma();
   }
 }
 

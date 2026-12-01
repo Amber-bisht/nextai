@@ -1,6 +1,6 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
 import type { DesignPreferences } from "../harness/preflight";
+import { Prisma } from "../generated/prisma/client";
+import { getPrisma } from "./db";
 
 export interface ProjectRecord {
   id: string;
@@ -21,52 +21,107 @@ export interface ProjectRecord {
   createdAt: string;
 }
 
-const dataDir = resolve(import.meta.dir, "../../../../.data");
-const storeFile = join(dataDir, "projects.json");
-
-function loadAll(): ProjectRecord[] {
-  if (!existsSync(storeFile)) return [];
-  try {
-    return JSON.parse(readFileSync(storeFile, "utf8")) as ProjectRecord[];
-  } catch {
-    return [];
-  }
+function toJsonInput(val: unknown): Prisma.InputJsonValue | undefined {
+  if (val === undefined || val === null) return undefined;
+  return JSON.parse(JSON.stringify(val)) as Prisma.InputJsonValue;
 }
 
-function saveAll(items: ProjectRecord[]): void {
-  mkdirSync(dataDir, { recursive: true });
-  writeFileSync(storeFile, JSON.stringify(items, null, 2), "utf8");
+function mapRow(row: {
+  id: string;
+  ownerEmail: string;
+  name: string;
+  prompt: string;
+  runId: string;
+  design: Prisma.JsonValue | null;
+  envKeys: string[];
+  assets: string[];
+  supabaseProjectId: string | null;
+  supabaseProjectName: string | null;
+  githubRepoName: string | null;
+  githubVisibility: string;
+  repoUrl: string | null;
+  vercelDeployUrl: string | null;
+  status: string;
+  createdAt: Date;
+}): ProjectRecord {
+  return {
+    id: row.id,
+    ownerEmail: row.ownerEmail,
+    name: row.name,
+    prompt: row.prompt,
+    runId: row.runId,
+    design: (row.design ?? undefined) as DesignPreferences | undefined,
+    envKeys: row.envKeys,
+    assets: row.assets,
+    supabaseProjectId: row.supabaseProjectId ?? undefined,
+    supabaseProjectName: row.supabaseProjectName ?? undefined,
+    githubRepoName: row.githubRepoName ?? undefined,
+    githubVisibility: (row.githubVisibility === "private" ? "private" : "public"),
+    repoUrl: row.repoUrl ?? undefined,
+    vercelDeployUrl: row.vercelDeployUrl ?? undefined,
+    status: row.status,
+    createdAt: row.createdAt.toISOString(),
+  };
 }
 
-export function listProjectsForUser(ownerEmail: string): ProjectRecord[] {
-  return loadAll()
-    .filter((p) => p.ownerEmail === ownerEmail)
-    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+export async function listProjectsForUser(ownerEmail: string): Promise<ProjectRecord[]> {
+  const rows = await getPrisma().project.findMany({
+    where: { ownerEmail },
+    orderBy: { createdAt: "desc" },
+  });
+  return rows.map(mapRow);
 }
 
-export function getProjectById(id: string): ProjectRecord | undefined {
-  return loadAll().find((p) => p.id === id);
+export async function getProjectById(id: string): Promise<ProjectRecord | undefined> {
+  const row = await getPrisma().project.findUnique({ where: { id } });
+  return row ? mapRow(row) : undefined;
 }
 
-export function saveProject(record: ProjectRecord): void {
-  const all = loadAll();
-  const idx = all.findIndex((p) => p.id === record.id);
-  if (idx >= 0) {
-    all[idx] = record;
-  } else {
-    all.push(record);
-  }
-  saveAll(all);
+export async function saveProject(record: ProjectRecord): Promise<void> {
+  const data = {
+    ownerEmail: record.ownerEmail,
+    name: record.name,
+    prompt: record.prompt,
+    runId: record.runId,
+    design: toJsonInput(record.design),
+    envKeys: record.envKeys ?? [],
+    assets: record.assets ?? [],
+    supabaseProjectId: record.supabaseProjectId ?? null,
+    supabaseProjectName: record.supabaseProjectName ?? null,
+    githubRepoName: record.githubRepoName ?? null,
+    githubVisibility: record.githubVisibility ?? "public",
+    repoUrl: record.repoUrl ?? null,
+    vercelDeployUrl: record.vercelDeployUrl ?? null,
+    status: record.status,
+  };
+
+  await getPrisma().project.upsert({
+    where: { id: record.id },
+    create: {
+      id: record.id,
+      ...data,
+      createdAt: record.createdAt ? new Date(record.createdAt) : undefined,
+    },
+    update: data,
+  });
 }
 
-export function updateProjectByRunId(
+export async function updateProjectByRunId(
   runId: string,
   patch: Partial<ProjectRecord>,
-): void {
-  const all = loadAll();
-  const idx = all.findIndex((p) => p.runId === runId);
-  if (idx >= 0) {
-    all[idx] = { ...all[idx], ...patch };
-    saveAll(all);
-  }
+): Promise<void> {
+  await getPrisma().project.updateMany({
+    where: { runId },
+    data: {
+      ...(patch.status !== undefined ? { status: patch.status } : {}),
+      ...(patch.repoUrl !== undefined ? { repoUrl: patch.repoUrl } : {}),
+      ...(patch.vercelDeployUrl !== undefined
+        ? { vercelDeployUrl: patch.vercelDeployUrl }
+        : {}),
+      ...(patch.name !== undefined ? { name: patch.name } : {}),
+      ...(patch.githubRepoName !== undefined
+        ? { githubRepoName: patch.githubRepoName }
+        : {}),
+    },
+  });
 }

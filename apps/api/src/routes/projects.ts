@@ -32,7 +32,7 @@ projectsRoute.get("/", async (c) => {
   if (!session.googleUser) {
     return c.json({ error: "Unauthorized" }, 401);
   }
-  const projects = listProjectsForUser(session.googleUser.email);
+  const projects = await listProjectsForUser(session.googleUser.email);
   return c.json({ projects });
 });
 
@@ -41,7 +41,7 @@ projectsRoute.get("/:id", async (c) => {
   if (!session.googleUser) {
     return c.json({ error: "Unauthorized" }, 401);
   }
-  const project = getProjectById(c.req.param("id"));
+  const project = await getProjectById(c.req.param("id"));
   if (!project || project.ownerEmail !== session.googleUser.email) {
     return c.json({ error: "Project not found" }, 404);
   }
@@ -98,6 +98,6 @@ projectsRoute.post("/", async (c) => {
     createdAt: new Date().toISOString(),
   };
 
-  saveProject(record);
+  await saveProject(record);
   return c.json({ project: record, runId }, 201);
 });

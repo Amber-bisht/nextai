@@ -1,0 +1,66 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model HarnessRun {
+  id                   String   @id
+  ownerEmail           String?
+  prompt               String
+  phase                String
+  workDir              String?
+  design               Json?
+  envKeys              String[] @default([])
+  assets               String[] @default([])
+  clarifyingQuestions  Json?
+  clarificationAnswers Json?
+  pendingConfirmation  Json?
+  confirmDestructive   Boolean?
+  supabaseProjectId    String?
+  supabaseProjectName  String?
+  migrationApplied     Boolean?
+  migrationError       String?
+  appSpec              Json?
+  checkpoints          String[] @default([])
+  attempts             Json     @default("[]")
+  events               Json     @default("[]")
+  previewUrl           String?
+  error                String?
+  totalTokens          Int      @default(0)
+  startedAt            Float
+  finishedAt           Float?
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+
+  project Project?
+
+  @@index([ownerEmail, createdAt(sort: Desc)])
+}
+
+model Project {
+  id                  String   @id
+  ownerEmail          String
+  name                String
+  prompt              String
+  runId               String   @unique
+  design              Json?
+  envKeys             String[] @default([])
+  assets              String[] @default([])
+  supabaseProjectId   String?
+  supabaseProjectName String?
+  githubRepoName      String?
+  githubVisibility    String   @default("public")
+  repoUrl             String?
+  vercelDeployUrl     String?
+  status              String   @default("QUEUED")
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  run HarnessRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  @@index([ownerEmail, createdAt(sort: Desc)])
+}

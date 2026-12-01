@@ -4,6 +4,7 @@ import { runsRoute } from "./routes/runs";
 import { authRoute } from "./routes/auth";
 import { supabaseRoute } from "./routes/supabase";
 import { projectsRoute } from "./routes/projects";
+import { getPrisma, isDatabaseConfigured } from "./infra/db";
 
 const app = new Hono();
 
@@ -17,10 +18,20 @@ app.use(
   }),
 );
 
-app.get("/health", (c) => {
+app.get("/health", async (c) => {
+  let dbOk = false;
+  if (isDatabaseConfigured()) {
+    try {
+      await getPrisma().$queryRaw`SELECT 1`;
+      dbOk = true;
+    } catch {
+      dbOk = false;
+    }
+  }
   return c.json({
     ok: true,
     service: "next-amber-api",
+    database: dbOk ? "postgresql" : "unconfigured_or_error",
     sandboxProvider: process.env.SANDBOX_PROVIDER ?? "local",
     timestamp: new Date().toISOString(),
   });

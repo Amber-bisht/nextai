@@ -5,4 +5,5 @@ dist/
 .env.local
 .sandboxes/
 .data/
+apps/api/src/generated/
 *.log

@@ -70,10 +70,10 @@ interface StoredRun {
 const runStore = new Map<string, StoredRun>();
 const sandboxProvider = createSandboxProvider();
 
-function getOrLoadRun(runId: string, ownerEmail: string): StoredRun | undefined {
+async function getOrLoadRun(runId: string, ownerEmail: string): Promise<StoredRun | undefined> {
   let entry = runStore.get(runId);
   if (!entry) {
-    const persisted = loadPersistedRunState(runId);
+    const persisted = await loadPersistedRunState(runId);
     if (!persisted) return undefined;
     const rehydratedSandbox =
       persisted.workDir && sandboxProvider.rehydrate
@@ -94,8 +94,8 @@ function getOrLoadRun(runId: string, ownerEmail: string): StoredRun | undefined 
 
 function broadcastEvent(entry: StoredRun, evt: RunEvent, state: RunState) {
   entry.state = state;
-  savePersistedRunState(state);
-  updateProjectByRunId(state.id, { status: state.phase });
+  void savePersistedRunState(state).catch(() => {});
+  void updateProjectByRunId(state.id, { status: state.phase }).catch(() => {});
   for (const listener of entry.listeners) {
     listener(evt, state);
   }
@@ -138,7 +138,7 @@ function launchRunExecution(
         broadcastEvent(entry, evt, state);
       },
     })
-    .then(({ state, sandbox, server }) => {
+    .then(async ({ state, sandbox, server }) => {
       entry.state = state;
       if (sandbox) entry.sandbox = sandbox;
       if (server) entry.server = server;
@@ -147,8 +147,8 @@ function launchRunExecution(
         entry.pendingAssets = undefined;
         entry.pendingSupabaseToken = undefined;
       }
-      savePersistedRunState(state);
-      updateProjectByRunId(state.id, { status: state.phase });
+      await savePersistedRunState(state);
+      await updateProjectByRunId(state.id, { status: state.phase });
     });
 }
 
@@ -192,7 +192,7 @@ export async function startHarnessRun(params: {
     listeners: new Set(),
   };
   runStore.set(runId, entry);
-  savePersistedRunState(initialState);
+  await savePersistedRunState(initialState);
 
   launchRunExecution(entry, {
     prompt: params.prompt,
@@ -251,7 +251,7 @@ runsRoute.get("/:id", async (c) => {
   if (!session.googleUser) {
     return c.json({ error: "Unauthorized" }, 401);
   }
-  const entry = getOrLoadRun(c.req.param("id"), session.googleUser.email);
+  const entry = await getOrLoadRun(c.req.param("id"), session.googleUser.email);
   if (!entry) {
     return c.json({ error: "Run not found" }, 404);
   }
@@ -265,7 +265,7 @@ runsRoute.get("/:id", async (c) => {
       if (!alive) {
         entry.server = await entry.sandbox.startServer();
         entry.state.previewUrl = entry.server.previewUrl;
-        savePersistedRunState(entry.state);
+        await savePersistedRunState(entry.state);
       }
     } catch {
       // Leave previewUrl absent if server cannot restart
@@ -280,7 +280,7 @@ runsRoute.post("/:id/confirm", async (c) => {
   if (!session.googleUser) {
     return c.json({ error: "Unauthorized" }, 401);
   }
-  const entry = getOrLoadRun(c.req.param("id"), session.googleUser.email);
+  const entry = await getOrLoadRun(c.req.param("id"), session.googleUser.email);
   if (!entry) {
     return c.json({ error: "Run not found" }, 404);
   }
@@ -333,11 +333,11 @@ runsRoute.post("/:id/confirm", async (c) => {
         confirmDestructive: true,
         onEvent: (evt, state) => broadcastEvent(entry, evt, state),
       })
-      .then(({ state, server }) => {
+      .then(async ({ state, server }) => {
         entry.state = state;
         if (server) entry.server = server;
-        savePersistedRunState(state);
-        updateProjectByRunId(state.id, { status: state.phase });
+        await savePersistedRunState(state);
+        await updateProjectByRunId(state.id, { status: state.phase });
       });
     return c.json({ ok: true, status: "RESUMED_ITERATE" });
   }
@@ -364,7 +364,7 @@ runsRoute.post("/:id/resume", async (c) => {
   if (!session.googleUser) {
     return c.json({ error: "Unauthorized" }, 401);
   }
-  const entry = getOrLoadRun(c.req.param("id"), session.googleUser.email);
+  const entry = await getOrLoadRun(c.req.param("id"), session.googleUser.email);
   if (!entry) {
     return c.json({ error: "Run not found" }, 404);
   }
@@ -413,7 +413,7 @@ runsRoute.post("/:id/iterate", async (c) => {
   if (!session.googleUser) {
     return c.json({ error: "Unauthorized" }, 401);
   }
-  const entry = getOrLoadRun(c.req.param("id"), session.googleUser.email);
+  const entry = await getOrLoadRun(c.req.param("id"), session.googleUser.email);
   if (!entry?.sandbox) {
     return c.json({ error: "Sandbox not available for iteration" }, 404);
   }
@@ -437,14 +437,14 @@ runsRoute.post("/:id/iterate", async (c) => {
       confirmDestructive: parsed.data.confirmDestructive,
       onEvent: (evt, state) => broadcastEvent(entry, evt, state),
     })
-    .then(({ state, server }) => {
+    .then(async ({ state, server }) => {
       entry.state = state;
       if (server) entry.server = server;
       if (state.phase !== "AWAITING_CONFIRMATION") {
         entry.pendingFollowUpPrompt = undefined;
       }
-      savePersistedRunState(state);
-      updateProjectByRunId(state.id, { status: state.phase });
+      await savePersistedRunState(state);
+      await updateProjectByRunId(state.id, { status: state.phase });
     });
 
   return c.json({ ok: true, status: "ITERATING" }, 202);
@@ -458,7 +458,7 @@ runsRoute.post("/:id/migrate", async (c) => {
   if (!session.supabaseToken) {
     return c.json({ error: "Supabase not connected" }, 401);
   }
-  const entry = getOrLoadRun(c.req.param("id"), session.googleUser.email);
+  const entry = await getOrLoadRun(c.req.param("id"), session.googleUser.email);
   if (!entry?.sandbox || !entry.state.supabaseProjectId) {
     return c.json({ error: "Sandbox or Supabase project not found" }, 404);
   }
@@ -475,13 +475,13 @@ runsRoute.post("/:id/migrate", async (c) => {
     });
     entry.state.migrationApplied = true;
     entry.state.migrationError = undefined;
-    savePersistedRunState(entry.state);
+    await savePersistedRunState(entry.state);
     return c.json({ ok: true });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     entry.state.migrationApplied = false;
     entry.state.migrationError = message;
-    savePersistedRunState(entry.state);
+    await savePersistedRunState(entry.state);
     return c.json({ error: message }, 400);
   }
 });
@@ -491,7 +491,7 @@ runsRoute.get("/:id/stream", async (c) => {
   if (!session.googleUser) {
     return c.json({ error: "Unauthorized" }, 401);
   }
-  const entry = getOrLoadRun(c.req.param("id"), session.googleUser.email);
+  const entry = await getOrLoadRun(c.req.param("id"), session.googleUser.email);
   if (!entry) {
     return c.json({ error: "Run not found" }, 404);
   }
@@ -548,7 +548,7 @@ runsRoute.get("/:id/files", async (c) => {
   if (!session.googleUser) {
     return c.json({ error: "Unauthorized" }, 401);
   }
-  const entry = getOrLoadRun(c.req.param("id"), session.googleUser.email);
+  const entry = await getOrLoadRun(c.req.param("id"), session.googleUser.email);
   if (!entry?.sandbox) {
     return c.json({ error: "Sandbox not available" }, 404);
   }
@@ -561,7 +561,7 @@ runsRoute.get("/:id/file", async (c) => {
   if (!session.googleUser) {
     return c.json({ error: "Unauthorized" }, 401);
   }
-  const entry = getOrLoadRun(c.req.param("id"), session.googleUser.email);
+  const entry = await getOrLoadRun(c.req.param("id"), session.googleUser.email);
   const path = c.req.query("path");
   if (!entry?.sandbox || !path) {
     return c.json({ error: "Sandbox or path not available" }, 404);
@@ -585,7 +585,7 @@ runsRoute.post("/:id/publish", async (c) => {
   }
 
   const id = c.req.param("id");
-  const entry = getOrLoadRun(id, session.googleUser.email);
+  const entry = await getOrLoadRun(id, session.googleUser.email);
   if (!entry?.sandbox) {
     return c.json({ error: "Run or sandbox not found" }, 404);
   }
@@ -646,7 +646,7 @@ runsRoute.post("/:id/publish", async (c) => {
     entry.state.envKeys,
   );
 
-  updateProjectByRunId(id, {
+  await updateProjectByRunId(id, {
     repoUrl,
     vercelDeployUrl,
     status: "DEPLOYED",
@@ -658,7 +658,7 @@ runsRoute.post("/:id/publish", async (c) => {
   entry.sandbox = undefined;
   entry.server = undefined;
   entry.state.workDir = undefined;
-  savePersistedRunState(entry.state);
+  await savePersistedRunState(entry.state);
 
   return c.json({ repoUrl, fullName, vercelDeployUrl });
 });
@@ -669,7 +669,7 @@ runsRoute.delete("/:id", async (c) => {
     return c.json({ error: "Unauthorized" }, 401);
   }
   const id = c.req.param("id");
-  const entry = getOrLoadRun(id, session.googleUser.email);
+  const entry = await getOrLoadRun(id, session.googleUser.email);
   if (!entry) {
     return c.json({ error: "Run not found" }, 404);
   }
@@ -683,6 +683,6 @@ runsRoute.delete("/:id", async (c) => {
   await entry.server?.stop().catch(() => {});
   await entry.sandbox?.destroy().catch(() => {});
   runStore.delete(id);
-  deletePersistedRunState(id);
+  await deletePersistedRunState(id);
   return c.json({ ok: true });
 });

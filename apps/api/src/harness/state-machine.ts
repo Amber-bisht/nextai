@@ -348,7 +348,7 @@ Pre-installed dependencies: ${Object.keys(templateCtx.dependencies).join(", ")}`
           },
         ],
       });
-      const appSpec: AppSpec = planRes.data;
+      const appSpec: AppSpec = AppSpecSchema.parse(planRes.data);
       state.appSpec = appSpec;
       state.totalTokens += planRes.totalTokens;
       emit("PLAN", `Planned "${appSpec.appName}" via ${planRes.provider}/${planRes.model}`);
