@@ -1,4 +1,4 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { clearSession, consumeOAuthState, getSession, saveSession, setOAuthState } from "../infra/session";
 
 export const authRoute = new Hono();
@@ -6,7 +6,7 @@ export const authRoute = new Hono();
 const webOrigin = () => process.env.WEB_ORIGIN ?? "http://localhost:3000";
 const apiOrigin = () => process.env.API_ORIGIN ?? "http://localhost:4000";
 
-authRoute.get("/status", async (c) => {
+async function authStatusHandler(c: Context) {
   const session = await getSession(c);
   return c.json({
     authenticated: Boolean(session.googleUser),
@@ -16,7 +16,10 @@ authRoute.get("/status", async (c) => {
     supabaseConnected: Boolean(session.supabaseToken),
     googleConfigured: Boolean(process.env.GOOGLE_CLIENT_ID),
   });
-});
+}
+
+authRoute.get("/status", authStatusHandler);
+authRoute.get("/me", authStatusHandler);
 
 authRoute.post("/logout", (c) => {
   clearSession(c);

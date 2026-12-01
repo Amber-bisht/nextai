@@ -366,7 +366,7 @@ export default function WorkspacePage() {
 
   // Auth + Supabase projects load
   useEffect(() => {
-    fetch(`${API_URL}/api/auth/me`, { credentials: "include" })
+    fetch(`${API_URL}/api/auth/status`, { credentials: "include" })
       .then((r) => r.json())
       .then((data: AuthStatus) => {
         if (!data.authenticated) {

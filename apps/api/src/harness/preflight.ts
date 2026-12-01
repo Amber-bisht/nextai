@@ -194,7 +194,7 @@ export interface ClarifyingQuestion {
 
 export function suggestSiteName(prompt: string): string {
   const cleaned = prompt
-    .replace(/^(?:please\s+)?(?:build|create|make|design|generate)\s+(?:a|an|the)?\s*/i, "")
+    .replace(/^(?:please\s+)?(?:build|create|make|design|generate)\s+(?:(?:an|a|the)\s+)?/i, "")
     .replace(/\b(?:with|using|that\s+has|featuring|for|in\s+nextjs|next\.?js|supabase)\b[\s\S]*$/i, "")
     .replace(/[^A-Za-z0-9\s-]/g, " ")
     .trim();

@@ -264,13 +264,14 @@ async function main() {
   const dbPopupRunner = new HarnessRunner(new CapturingMockRouter(), provider);
   const pausedDb = await dbPopupRunner.run({
     runId: "test-db-setup-popup",
-    prompt: "Build a hospital clinic portal with doctors, patients, and role-based access",
+    prompt: "Build a hospital clinic portal with doctors, staff, and patient scheduling",
     requireDbSetup: true,
     dbSetupCompleted: false,
     siteNameProvided: false,
     interactiveMode: true,
     keepServerAlive: false,
   });
+  console.log("   2d-step1:", pausedDb.state.phase);
   assert(
     pausedDb.state.phase === "AWAITING_DB_SETUP",
     `Expected AWAITING_DB_SETUP, got ${pausedDb.state.phase}`,
@@ -287,6 +288,7 @@ async function main() {
     interactiveMode: true,
     keepServerAlive: false,
   });
+  console.log("   2d-step2:", resumedBrandClarify.state.phase);
   assert(
     resumedBrandClarify.state.phase === "AWAITING_CLARIFICATION",
     `Expected AWAITING_CLARIFICATION after DB setup, got ${resumedBrandClarify.state.phase}`,
@@ -520,13 +522,13 @@ async function main() {
     const iterClarify = await fullRunner.iterate({
       state: followUpState,
       sandbox: sandbox!,
-      followUpPrompt: "Add team member login portal with RBAC admin roles",
+      followUpPrompt: "Add a team member portal and staff workspace settings",
       interactiveMode: true,
       keepServerAlive: false,
     });
     assert(
       iterClarify.state.phase === "AWAITING_CLARIFICATION",
-      `Expected AWAITING_CLARIFICATION on follow-up RBAC request, got ${iterClarify.state.phase}`,
+      `Expected AWAITING_CLARIFICATION on follow-up team request, got ${iterClarify.state.phase}`,
     );
     const followQIds = new Set((iterClarify.state.clarifyingQuestions ?? []).map((q) => q.id));
     assert(followQIds.has("auth_rbac"), "Expected follow-up clarifier to ask RBAC question");
@@ -535,8 +537,8 @@ async function main() {
     const iterPlan = await fullRunner.iterate({
       state: iterClarify.state,
       sandbox: sandbox!,
-      followUpPrompt: "Add team member login portal with RBAC admin roles",
-      clarificationAnswers: { auth_rbac: "Role-based access (RBAC: Admin, Staff, Member)" },
+      followUpPrompt: "Add a team member portal and staff workspace settings",
+      clarificationAnswers: { auth_rbac: "RBAC (Admin + Member roles with role guards)" },
       interactiveMode: true,
       keepServerAlive: false,
     });
@@ -548,8 +550,8 @@ async function main() {
     const iterDone = await fullRunner.iterate({
       state: iterPlan.state,
       sandbox: sandbox!,
-      followUpPrompt: "Add team member login portal with RBAC admin roles",
-      clarificationAnswers: { auth_rbac: "Role-based access (RBAC: Admin, Staff, Member)" },
+      followUpPrompt: "Add a team member portal and staff workspace settings",
+      clarificationAnswers: { auth_rbac: "RBAC (Admin + Member roles with role guards)" },
       planApproved: true,
       interactiveMode: true,
       keepServerAlive: false,

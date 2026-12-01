@@ -1,33 +1,41 @@
-async function deriveAesKey(): Promise<CryptoKey> {
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
+
+function deriveAesKeyBuffer(): Buffer {
   const secret = process.env.SESSION_SECRET;
   if (process.env.NODE_ENV === "production" && (!secret || secret.length < 16)) {
     throw new Error("SESSION_SECRET (>= 16 chars) is required in production.");
   }
   const effective = secret ?? "dev-only-insecure-secret-change-me";
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(effective));
-  return crypto.subtle.importKey("raw", digest, "AES-GCM", false, ["encrypt", "decrypt"]);
+  return createHash("sha256").update(effective, "utf8").digest();
 }
 
 export async function encryptJson(data: unknown): Promise<string> {
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const key = await deriveAesKey();
-  const encoded = new TextEncoder().encode(JSON.stringify(data));
-  const cipherBuf = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, encoded);
+  const iv = randomBytes(12);
+  const key = deriveAesKeyBuffer();
+  const cipher = createCipheriv("aes-256-gcm", key, iv);
+  const encoded = Buffer.from(JSON.stringify(data), "utf8");
+  const encrypted = Buffer.concat([cipher.update(encoded), cipher.final()]);
+  const authTag = cipher.getAuthTag();
+  const combined = Buffer.concat([encrypted, authTag]);
 
-  const ivB64 = Buffer.from(iv).toString("base64");
-  const dataB64 = Buffer.from(cipherBuf).toString("base64");
-  return `${ivB64}.${dataB64}`;
+  return `${iv.toString("base64")}.${combined.toString("base64")}`;
 }
 
 export async function decryptJson<T>(token: string): Promise<T | null> {
   try {
-    const [ivB64, dataB64] = token.split(".");
-    if (!ivB64 || !dataB64) return null;
-    const iv = Buffer.from(ivB64, "base64");
-    const ciphertext = Buffer.from(dataB64, "base64");
-    const key = await deriveAesKey();
-    const plainBuf = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, ciphertext);
-    return JSON.parse(new TextDecoder().decode(plainBuf)) as T;
+    const parts = token.split(".");
+    if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+    const iv = Buffer.from(parts[0], "base64");
+    const combined = Buffer.from(parts[1], "base64");
+    if (iv.length !== 12 || combined.length < 16) return null;
+
+    const ciphertext = combined.subarray(0, combined.length - 16);
+    const authTag = combined.subarray(combined.length - 16);
+    const key = deriveAesKeyBuffer();
+    const decipher = createDecipheriv("aes-256-gcm", key, iv);
+    decipher.setAuthTag(authTag);
+    const plain = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
+    return JSON.parse(plain) as T;
   } catch {
     return null;
   }
