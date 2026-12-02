@@ -3,11 +3,13 @@
   "private": true,
   "workspaces": [
     "apps/api",
+    "apps/sandbox-vps",
     "apps/web"
   ],
   "scripts": {
     "dev:api": "bun --cwd apps/api dev",
     "dev:web": "npm --prefix apps/web run dev",
+    "test": "bun test apps/api/src/__tests__",
     "test:m1": "bun --cwd apps/api run src/scripts/test-m1.ts",
     "dev": "concurrently -n \"API,WEB\" -c \"cyan,magenta\" \"bun run dev:api\" \"bun run dev:web\""
   }

@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { redactConnectionSecrets } from "./guardrails";
-import type { MultiModelRouter } from "./router";
+import type { MultiModelRouter, ProviderId } from "./router";
 import type { VerificationResult } from "./verifier";
 
 export interface CompactedAttempt {
@@ -13,14 +13,27 @@ export interface CompactedAttempt {
   minimalFixHint: string;
 }
 
+export interface CompactionOutput {
+  compacted: CompactedAttempt;
+  usage?: {
+    provider: ProviderId;
+    model: string;
+    promptTokens: number;
+    completionTokens: number;
+    totalTokens: number;
+  };
+}
+
 const TriageSchema = z.object({
   rootCauseSummary: z.string(),
   targetFiles: z.array(z.string()).max(6),
   minimalFixHint: z.string(),
 });
 
-function countErrors(logs: string): number {
-  const matches = logs.match(/\b(error TS\d+|Error:|TypeError:|ReferenceError:|\[no-[a-z-]+\])/g);
+export function countErrors(logs: string): number {
+  const matches = logs.match(
+    /(?:error TS\d+|Error:|TypeError:|ReferenceError:|SyntaxError:|Module not found|Build error occurred|Failed to compile|\[no-[a-z-]+\]|(?:returned|:) HTTP (?:4\d\d|5\d\d)|scripts-dead detected|Console\/Hydration error|Blank screen detected)/gi,
+  );
   return Math.max(1, matches?.length ?? 1);
 }
 
@@ -41,13 +54,14 @@ function extractTargetFiles(logs: string): string[] {
 
 /**
  * Compresses noisy compiler/runtime logs into a <=15-line structured summary
- * via Groq (`triage` role), with a deterministic fallback if no LLM key is set.
+ * via Groq (`triage` role), returning token usage for credit metering.
  */
 export async function compactVerificationError(
   router: MultiModelRouter,
   attempt: number,
   result: VerificationResult,
-): Promise<CompactedAttempt> {
+  signal?: AbortSignal,
+): Promise<CompactionOutput> {
   const safeLogs = redactConnectionSecrets(result.logs);
   const failedGate = result.failedGate ?? "GATE_1_STATIC";
   const errorCount = countErrors(safeLogs);
@@ -58,11 +72,12 @@ export async function compactVerificationError(
     const triaged = await router.generateJSON({
       role: "triage",
       schema: TriageSchema,
+      signal,
       messages: [
         {
           role: "system",
           content:
-            "You are a build-log triage assistant. Compress the error log into concise JSON with keys: rootCauseSummary (max 3 sentences), targetFiles (array of relative paths), minimalFixHint (concrete 1-2 sentence fix).",
+            "You are a build-log triage assistant. Compress the error log into concise JSON with keys: rootCauseSummary (max 3 sentences), targetFiles (array of relative paths), minimalFixHint (concrete diagnostic guidance—tell the fixer which files/lines to inspect before editing).",
         },
         {
           role: "user",
@@ -72,24 +87,35 @@ export async function compactVerificationError(
     });
 
     return {
-      attempt,
-      failedGate,
-      errorCount,
-      errorHash,
-      rootCauseSummary: redactConnectionSecrets(triaged.data.rootCauseSummary),
-      targetFiles:
-        triaged.data.targetFiles.length > 0 ? triaged.data.targetFiles : fallbackFiles,
-      minimalFixHint: redactConnectionSecrets(triaged.data.minimalFixHint),
+      compacted: {
+        attempt,
+        failedGate,
+        errorCount,
+        errorHash,
+        rootCauseSummary: redactConnectionSecrets(triaged.data.rootCauseSummary),
+        targetFiles:
+          triaged.data.targetFiles.length > 0 ? triaged.data.targetFiles : fallbackFiles,
+        minimalFixHint: redactConnectionSecrets(triaged.data.minimalFixHint),
+      },
+      usage: {
+        provider: triaged.provider,
+        model: triaged.model,
+        promptTokens: triaged.promptTokens ?? 0,
+        completionTokens: triaged.completionTokens ?? 0,
+        totalTokens: triaged.totalTokens,
+      },
     };
   } catch {
     return {
-      attempt,
-      failedGate,
-      errorCount,
-      errorHash,
-      rootCauseSummary: safeLogs.split("\n").slice(0, 12).join("\n"),
-      targetFiles: fallbackFiles,
-      minimalFixHint: "Inspect the target files above and fix the reported type/build/runtime error.",
+      compacted: {
+        attempt,
+        failedGate,
+        errorCount,
+        errorHash,
+        rootCauseSummary: safeLogs.split("\n").slice(0, 12).join("\n"),
+        targetFiles: fallbackFiles,
+        minimalFixHint: "Inspect the target files above and fix the reported type/build/runtime error.",
+      },
     };
   }
 }

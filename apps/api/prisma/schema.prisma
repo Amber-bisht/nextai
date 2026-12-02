@@ -8,16 +8,18 @@ datasource db {
 }
 
 model HarnessRun {
-  id                   String   @id
-  ownerEmail           String?
-  prompt               String
-  phase                String
-  workDir              String?
-  design               Json?
-  envKeys              String[] @default([])
-  assets               String[] @default([])
-  clarifyingQuestions  Json?
-  clarificationAnswers Json?
+  id                    String   @id
+  ownerEmail            String?
+  prompt                String
+  phase                 String
+  workDir               String?
+  sandboxState          String   @default("NONE")
+  lastActivityAt        DateTime @default(now())
+  design                Json?
+  envKeys               String[] @default([])
+  assets                String[] @default([])
+  clarifyingQuestions   Json?
+  clarificationAnswers  Json?
   pendingConfirmation   Json?
   confirmDestructive    Boolean?
   requirePlanApproval   Boolean?
@@ -28,24 +30,30 @@ model HarnessRun {
   pendingFollowUpMode   Boolean?
   encryptedSecrets      String?
   supabaseProjectId     String?
-  supabaseProjectName  String?
-  migrationApplied     Boolean?
-  migrationError       String?
-  appSpec              Json?
-  checkpoints          String[] @default([])
-  attempts             Json     @default("[]")
-  events               Json     @default("[]")
-  previewUrl           String?
-  error                String?
-  totalTokens          Int      @default(0)
-  startedAt            Float
-  finishedAt           Float?
-  createdAt            DateTime @default(now())
-  updatedAt            DateTime @updatedAt
+  supabaseProjectName   String?
+  migrationApplied      Boolean?
+  migrationError        String?
+  appSpec               Json?
+  checkpoints           String[] @default([])
+  attempts              Json     @default("[]")
+  events                Json     @default("[]")
+  previewUrl            String?
+  error                 String?
+  promptTokens          Int      @default(0)
+  completionTokens      Int      @default(0)
+  totalTokens           Int      @default(0)
+  creditsUsed           Float    @default(0)
+  startedAt             Float
+  finishedAt            Float?
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
 
-  project Project?
+  project     Project?
+  snapshot    WorkspaceSnapshot?
+  usageEvents UsageEvent[]
 
   @@index([ownerEmail, createdAt(sort: Desc)])
+  @@index([sandboxState, lastActivityAt])
 }
 
 model Project {
@@ -64,10 +72,65 @@ model Project {
   repoUrl             String?
   vercelDeployUrl     String?
   status              String   @default("QUEUED")
+  creditsUsed         Float    @default(0)
   createdAt           DateTime @default(now())
   updatedAt           DateTime @updatedAt
 
-  run HarnessRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  run         HarnessRun   @relation(fields: [runId], references: [id], onDelete: Cascade)
+  usageEvents UsageEvent[]
 
   @@index([ownerEmail, createdAt(sort: Desc)])
+}
+
+model UsageEvent {
+  id               String      @id @default(cuid())
+  ownerEmail       String?
+  projectId        String?
+  runId            String?
+  runRefId         String
+  kind             String
+  provider         String?
+  model            String?
+  promptTokens     Int         @default(0)
+  completionTokens Int         @default(0)
+  totalTokens      Int         @default(0)
+  credits          Float
+  metadata         Json?
+  createdAt        DateTime    @default(now())
+
+  run     HarnessRun? @relation(fields: [runId], references: [id], onDelete: SetNull)
+  project Project?    @relation(fields: [projectId], references: [id], onDelete: SetNull)
+
+  @@index([ownerEmail, createdAt(sort: Desc)])
+  @@index([projectId, createdAt(sort: Desc)])
+  @@index([runRefId, createdAt(sort: Desc)])
+}
+
+model WorkspaceSnapshot {
+  id             String   @id @default(cuid())
+  runId          String   @unique
+  commitHash     String?
+  fileCount      Int      @default(0)
+  bundleBytes    Int      @default(0)
+  bundleBase64   String
+  manifest       Json     @default("[]")
+  pushedToGithub Boolean  @default(false)
+  githubRepoUrl  String?
+  pushError      String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  run HarnessRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+}
+
+model UserSession {
+  id        String   @id
+  email     String?
+  data      String
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([email])
+  @@index([expiresAt])
 }

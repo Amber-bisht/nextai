@@ -1,13 +1,13 @@
-import { existsSync, readdirSync } from "node:fs";
-import { join } from "node:path";
+import { z } from "zod";
 import type { SandboxInstance } from "../infra/sandbox";
 import { assertSafePackage } from "./guardrails";
 import type { ToolDefinition } from "./router";
 
+const MAX_READ_CHARS = 24_000;
+
 /**
  * Phase-scoped Agent-Computer Interface (ACI) tools.
- * Deliberately excludes raw bash access: the LLM only operates through
- * schema-validated, sandbox-guarded file, doc, and package primitives.
+ * Zod-validated at runtime and strictly routed through SandboxInstance (works both locally and on Firecracker VPS).
  */
 export const CODING_TOOLS: ToolDefinition[] = [
   {
@@ -40,9 +40,24 @@ export const CODING_TOOLS: ToolDefinition[] = [
   {
     type: "function",
     function: {
+      name: "grep",
+      description: "Search project text files for a case-insensitive substring (returns up to 60 file:line matches).",
+      parameters: {
+        type: "object",
+        required: ["pattern"],
+        properties: {
+          pattern: { type: "string", description: "Substring to search for" },
+          relDir: { type: "string", description: "Optional relative directory, defaults to '.'" },
+        },
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
       name: "readFile",
       description:
-        "Read a file inside the sandbox (including AGENTS.md, docs/*, or node_modules/next/dist/docs/*). Secret .env files are blocked.",
+        "Read a file inside the sandbox with 1-based line numbers (including AGENTS.md, docs/*, or node_modules/next/dist/docs/*). Secret .env files are blocked.",
       parameters: {
         type: "object",
         required: ["path"],
@@ -73,7 +88,7 @@ export const CODING_TOOLS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "applyPatch",
-      description: "Replace an exact target string in an existing file. Prefer this for repairs.",
+      description: "Replace an exact unique target string in an existing file. Prefer this for repairs.",
       parameters: {
         type: "object",
         required: ["path", "search", "replace"],
@@ -82,6 +97,31 @@ export const CODING_TOOLS: ToolDefinition[] = [
           search: { type: "string", description: "Exact existing text to replace" },
           replace: { type: "string", description: "Replacement text" },
         },
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "deleteFile",
+      description: "Delete an obsolete or broken file you created inside the sandbox (protected files blocked).",
+      parameters: {
+        type: "object",
+        required: ["path"],
+        properties: {
+          path: { type: "string" },
+        },
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "runTypecheck",
+      description: "Run `npx tsc --noEmit` inside the sandbox to verify TypeScript types before finishing.",
+      parameters: {
+        type: "object",
+        properties: {},
       },
     },
   },
@@ -101,26 +141,53 @@ export const CODING_TOOLS: ToolDefinition[] = [
   },
 ];
 
-function walkDocPaths(rootDir: string, currentDir: string, out: string[]): void {
-  if (!existsSync(currentDir)) return;
-  for (const entry of readdirSync(currentDir, { withFileTypes: true })) {
-    const full = join(currentDir, entry.name);
-    if (entry.isDirectory()) {
-      walkDocPaths(rootDir, full, out);
-    } else if (/\.(md|mdx)$/i.test(entry.name)) {
-      out.push(full.slice(rootDir.length + 1).replace(/\\/g, "/"));
-    }
-  }
-}
+const ListFilesArgsSchema = z.object({
+  relDir: z.string().optional(),
+});
+
+const ListDocsArgsSchema = z.object({
+  filter: z.string().optional(),
+});
+
+const GrepArgsSchema = z.object({
+  pattern: z.string().min(1),
+  relDir: z.string().optional(),
+});
+
+const ReadFileArgsSchema = z.object({
+  path: z.string().min(1),
+  startLine: z.number().int().min(1).optional(),
+  endLine: z.number().int().min(1).optional(),
+});
+
+const WriteFileArgsSchema = z.object({
+  path: z.string().min(1),
+  content: z.string(),
+});
+
+const ApplyPatchArgsSchema = z.object({
+  path: z.string().min(1),
+  search: z.string().min(1),
+  replace: z.string(),
+});
+
+const DeleteFileArgsSchema = z.object({
+  path: z.string().min(1),
+});
+
+const InstallPackageArgsSchema = z.object({
+  packageName: z.string().min(1),
+});
 
 export async function executeCodingTool(
   sandbox: SandboxInstance,
   name: string,
   rawArgs: string,
+  signal?: AbortSignal,
 ): Promise<string> {
-  let args: Record<string, unknown>;
+  let rawParsed: unknown;
   try {
-    args = JSON.parse(rawArgs || "{}") as Record<string, unknown>;
+    rawParsed = JSON.parse(rawArgs || "{}");
   } catch {
     return `Error: invalid JSON arguments for ${name}`;
   }
@@ -128,64 +195,90 @@ export async function executeCodingTool(
   try {
     switch (name) {
       case "listFiles": {
-        const files = await sandbox.listFiles(
-          typeof args.relDir === "string" ? args.relDir : ".",
-        );
-        return files.join("\n");
+        const parsed = ListFilesArgsSchema.parse(rawParsed);
+        const files = await sandbox.listFiles(parsed.relDir ?? ".");
+        const capped = files.slice(0, 300);
+        return capped.length < files.length
+          ? `${capped.join("\n")}\n... (${files.length - capped.length} more files)`
+          : capped.join("\n");
       }
 
       case "listDocs": {
-        const allDocs: string[] = [];
-        walkDocPaths(sandbox.workDir, join(sandbox.workDir, "docs"), allDocs);
-        walkDocPaths(sandbox.workDir, join(sandbox.workDir, "node_modules/next/dist/docs"), allDocs);
-        const filter = typeof args.filter === "string" ? args.filter.trim().toLowerCase() : "";
-        const filtered = filter
-          ? allDocs.filter((p) => p.toLowerCase().includes(filter))
-          : allDocs;
-        return filtered.sort().slice(0, 120).join("\n") || "No matching docs found.";
+        const parsed = ListDocsArgsSchema.parse(rawParsed);
+        const docs = await sandbox.listDocs(parsed.filter);
+        return docs.length > 0 ? docs.join("\n") : "No matching docs found.";
+      }
+
+      case "grep": {
+        const parsed = GrepArgsSchema.parse(rawParsed);
+        const matches = await sandbox.grep(parsed.pattern, parsed.relDir ?? ".");
+        if (matches.length === 0) return "No matches found.";
+        return matches.map((m) => `${m.file}:${m.line}: ${m.text}`).join("\n");
       }
 
       case "readFile": {
-        const path = String(args.path ?? "");
-        const content = await sandbox.readFile(path);
+        const parsed = ReadFileArgsSchema.parse(rawParsed);
+        const content = await sandbox.readFile(parsed.path);
         const lines = content.split("\n");
-        const start = typeof args.startLine === "number" ? Math.max(1, args.startLine) : 1;
-        const end =
-          typeof args.endLine === "number" ? Math.min(lines.length, args.endLine) : lines.length;
-        return lines.slice(start - 1, end).join("\n");
+        const start = parsed.startLine ?? 1;
+        const end = Math.min(lines.length, parsed.endLine ?? lines.length);
+        if (end < start) {
+          return `Error: endLine (${end}) must be >= startLine (${start}).`;
+        }
+        const slice = lines
+          .slice(start - 1, end)
+          .map((line, i) => `${start + i} | ${line}`)
+          .join("\n");
+        if (slice.length > MAX_READ_CHARS) {
+          return `${slice.slice(0, MAX_READ_CHARS)}\n... [truncated; pass startLine/endLine to read further]`;
+        }
+        return slice;
       }
 
       case "writeFile": {
-        const path = String(args.path ?? "");
-        const content = String(args.content ?? "");
-        await sandbox.writeFile(path, content);
-        return `Wrote ${path} (${content.length} chars)`;
+        const parsed = WriteFileArgsSchema.parse(rawParsed);
+        await sandbox.writeFile(parsed.path, parsed.content);
+        return `Wrote ${parsed.path} (${parsed.content.length} chars)`;
       }
 
       case "applyPatch": {
-        const path = String(args.path ?? "");
-        const search = String(args.search ?? "");
-        const replace = String(args.replace ?? "");
-        if (!search) {
-          return "Error: search string cannot be empty.";
-        }
-        const current = await sandbox.readFile(path);
-        const firstIdx = current.indexOf(search);
+        const parsed = ApplyPatchArgsSchema.parse(rawParsed);
+        const current = await sandbox.readFile(parsed.path);
+        const firstIdx = current.indexOf(parsed.search);
         if (firstIdx === -1) {
-          return `Error: search block not found in ${path}. Read the file first and match exact whitespace.`;
+          return `Error: search block not found in ${parsed.path}. Read the file first and match exact whitespace.`;
         }
-        const secondIdx = current.indexOf(search, firstIdx + search.length);
+        const secondIdx = current.indexOf(parsed.search, firstIdx + parsed.search.length);
         if (secondIdx !== -1) {
-          return `Error: search block matched multiple locations in ${path}. Include more surrounding context so the match is unique.`;
+          return `Error: search block matched multiple locations in ${parsed.path}. Include more surrounding context so the match is unique.`;
         }
-        const updated = current.replace(search, () => replace);
-        await sandbox.writeFile(path, updated);
-        return `Patched ${path}`;
+        const updated = current.replace(parsed.search, () => parsed.replace);
+        await sandbox.writeFile(parsed.path, updated);
+        return `Patched ${parsed.path}`;
+      }
+
+      case "deleteFile": {
+        const parsed = DeleteFileArgsSchema.parse(rawParsed);
+        await sandbox.deleteFile(parsed.path);
+        return `Deleted ${parsed.path}`;
+      }
+
+      case "runTypecheck": {
+        const res = await sandbox.execArgv(["npx", "tsc", "--noEmit"], {
+          timeoutMs: 45_000,
+          signal,
+        });
+        if (res.exitCode === 0) return "TypeScript check passed (0 errors).";
+        return `TypeScript errors:\n${`${res.stdout}\n${res.stderr}`.trim().slice(0, 6000)}`;
       }
 
       case "installPackage": {
-        const pkg = assertSafePackage(String(args.packageName ?? ""));
-        const res = await sandbox.exec(`npm install --ignore-scripts ${pkg}`, { timeoutMs: 60_000 });
+        const parsed = InstallPackageArgsSchema.parse(rawParsed);
+        const pkg = assertSafePackage(parsed.packageName);
+        const res = await sandbox.execArgv(["npm", "install", "--ignore-scripts", "--", pkg], {
+          timeoutMs: 60_000,
+          signal,
+        });
         if (res.exitCode !== 0) {
           return `npm install ${pkg} failed:\n${res.stderr.slice(0, 1000)}`;
         }
@@ -196,6 +289,9 @@ export async function executeCodingTool(
         return `Error: unknown tool "${name}"`;
     }
   } catch (err) {
+    if (err instanceof z.ZodError) {
+      return `Error: invalid tool arguments for ${name}: ${err.issues.map((e) => `${e.path.join(".")}: ${e.message}`).join("; ")}`;
+    }
     return `Error: ${err instanceof Error ? err.message : String(err)}`;
   }
 }

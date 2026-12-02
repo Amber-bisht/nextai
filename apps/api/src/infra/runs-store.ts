@@ -7,7 +7,7 @@ import type {
 } from "../harness/preflight";
 import { Prisma } from "../generated/prisma/client";
 import { decryptJson, encryptJson } from "./crypto";
-import { getPrisma } from "./db";
+import { getPrisma, isDatabaseConfigured } from "./db";
 
 export interface EncryptedRunSecrets {
   envVars?: Record<string, string>;
@@ -15,6 +15,18 @@ export interface EncryptedRunSecrets {
 }
 
 const writeQueues = new Map<string, Promise<void>>();
+const deletedRuns = new Set<string>();
+
+const ACTIVE_CRASH_PHASES = [
+  "QUEUED",
+  "PREFLIGHT",
+  "PLAN",
+  "PROVISION_DB",
+  "BOOT_SANDBOX",
+  "GENERATE_CODE",
+  "GATE_CHECK",
+  "REPAIR",
+];
 
 function toJsonInput(val: unknown): Prisma.InputJsonValue {
   return JSON.parse(JSON.stringify(val)) as Prisma.InputJsonValue;
@@ -28,11 +40,15 @@ function toNullableJsonInput(
 }
 
 async function performSaveRunState(state: RunState): Promise<void> {
+  if (!isDatabaseConfigured() || deletedRuns.has(state.id)) return;
+
   const payload = {
     ownerEmail: state.ownerEmail ?? null,
     prompt: state.prompt,
     phase: state.phase,
     workDir: state.workDir ?? null,
+    sandboxState: state.sandboxState ?? "NONE",
+    lastActivityAt: new Date(state.lastActivityAt ?? Date.now()),
     design: toNullableJsonInput(state.design),
     envKeys: state.envKeys,
     assets: state.assets,
@@ -56,7 +72,10 @@ async function performSaveRunState(state: RunState): Promise<void> {
     events: toJsonInput(state.events),
     previewUrl: state.previewUrl ?? null,
     error: state.error ?? null,
+    promptTokens: state.promptTokens ?? 0,
+    completionTokens: state.completionTokens ?? 0,
     totalTokens: state.totalTokens,
+    creditsUsed: state.creditsUsed ?? 0,
     startedAt: state.startedAt,
     finishedAt: state.finishedAt ?? null,
   };
@@ -71,40 +90,46 @@ async function performSaveRunState(state: RunState): Promise<void> {
   });
 }
 
+function enqueueWrite(runId: string, fn: () => Promise<void>): Promise<void> {
+  const prev = writeQueues.get(runId) ?? Promise.resolve();
+  const next = prev.catch(() => {}).then(fn);
+  const tracked = next.finally(() => {
+    if (writeQueues.get(runId) === tracked) {
+      writeQueues.delete(runId);
+    }
+  });
+  writeQueues.set(runId, tracked);
+  return tracked;
+}
+
 /**
- * Serializes writes per runId so concurrent SSE event callbacks never race out of order.
+ * Serializes writes per runId and cleans completed queue promises to avoid memory leaks.
  */
 export function savePersistedRunState(state: RunState): Promise<void> {
-  const prev = writeQueues.get(state.id) ?? Promise.resolve();
+  if (deletedRuns.has(state.id)) return Promise.resolve();
   const snapshot = JSON.parse(JSON.stringify(state)) as RunState;
-  const next = prev
-    .catch(() => {})
-    .then(() => performSaveRunState(snapshot));
-  writeQueues.set(state.id, next);
-  return next;
+  return enqueueWrite(state.id, () => performSaveRunState(snapshot));
 }
 
 export function saveEncryptedRunSecrets(
   runId: string,
   secrets: EncryptedRunSecrets,
 ): Promise<void> {
-  const prev = writeQueues.get(runId) ?? Promise.resolve();
-  const next = prev
-    .catch(() => {})
-    .then(async () => {
-      const cipher = await encryptJson(secrets);
-      await getPrisma().harnessRun.updateMany({
-        where: { id: runId },
-        data: { encryptedSecrets: cipher },
-      });
+  if (!isDatabaseConfigured() || deletedRuns.has(runId)) return Promise.resolve();
+  return enqueueWrite(runId, async () => {
+    if (deletedRuns.has(runId)) return;
+    const cipher = await encryptJson(secrets);
+    await getPrisma().harnessRun.updateMany({
+      where: { id: runId },
+      data: { encryptedSecrets: cipher },
     });
-  writeQueues.set(runId, next);
-  return next;
+  });
 }
 
 export async function loadEncryptedRunSecrets(
   runId: string,
 ): Promise<EncryptedRunSecrets | undefined> {
+  if (!isDatabaseConfigured()) return undefined;
   const pending = writeQueues.get(runId);
   if (pending) {
     await pending.catch(() => {});
@@ -118,6 +143,7 @@ export async function loadEncryptedRunSecrets(
 }
 
 export async function loadPersistedRunState(runId: string): Promise<RunState | undefined> {
+  if (!isDatabaseConfigured()) return undefined;
   const pending = writeQueues.get(runId);
   if (pending) {
     await pending.catch(() => {});
@@ -131,6 +157,8 @@ export async function loadPersistedRunState(runId: string): Promise<RunState | u
     prompt: row.prompt,
     phase: row.phase as RunPhase,
     workDir: row.workDir ?? undefined,
+    sandboxState: row.sandboxState as RunState["sandboxState"],
+    lastActivityAt: row.lastActivityAt.getTime(),
     design: (row.design ?? undefined) as DesignPreferences | undefined,
     envKeys: row.envKeys,
     assets: row.assets,
@@ -160,17 +188,71 @@ export async function loadPersistedRunState(runId: string): Promise<RunState | u
     events: (Array.isArray(row.events) ? row.events : []) as unknown as RunEvent[],
     previewUrl: row.previewUrl ?? undefined,
     error: row.error ?? undefined,
+    promptTokens: row.promptTokens,
+    completionTokens: row.completionTokens,
     totalTokens: row.totalTokens,
+    creditsUsed: Math.round((row.creditsUsed ?? 0) * 1000) / 1000,
     startedAt: row.startedAt,
     finishedAt: row.finishedAt ?? undefined,
   };
 }
 
+export async function touchRunActivity(runId: string, sandboxState?: string): Promise<void> {
+  if (!isDatabaseConfigured()) return;
+  await getPrisma().harnessRun
+    .updateMany({
+      where: { id: runId },
+      data: {
+        lastActivityAt: new Date(),
+        ...(sandboxState ? { sandboxState } : {}),
+      },
+    })
+    .catch(() => {});
+}
+
 export async function deletePersistedRunState(runId: string): Promise<void> {
+  deletedRuns.add(runId);
   const pending = writeQueues.get(runId);
   if (pending) {
     await pending.catch(() => {});
     writeQueues.delete(runId);
   }
-  await getPrisma().harnessRun.deleteMany({ where: { id: runId } });
+  if (isDatabaseConfigured()) {
+    await getPrisma().harnessRun.deleteMany({ where: { id: runId } });
+  }
+}
+
+export function clearDeletedRunMarker(runId: string): void {
+  deletedRuns.delete(runId);
+}
+
+/**
+ * Reconciles active runs interrupted by an API crash/restart so clients don't hang forever.
+ */
+export async function reconcileStaleActiveRuns(): Promise<number> {
+  if (!isDatabaseConfigured()) return 0;
+  const prisma = getPrisma();
+  const stuck = await prisma.harnessRun.findMany({
+    where: { phase: { in: ACTIVE_CRASH_PHASES } },
+    select: { id: true },
+  });
+  if (stuck.length === 0) return 0;
+
+  const ids = stuck.map((r) => r.id);
+  const now = Date.now();
+  await prisma.$transaction([
+    prisma.harnessRun.updateMany({
+      where: { id: { in: ids } },
+      data: {
+        phase: "FAILED",
+        error: "Build interrupted because the API worker restarted. Submit a retry or iterate.",
+        finishedAt: now,
+      },
+    }),
+    prisma.project.updateMany({
+      where: { runId: { in: ids } },
+      data: { status: "FAILED" },
+    }),
+  ]);
+  return stuck.length;
 }

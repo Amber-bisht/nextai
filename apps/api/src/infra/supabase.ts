@@ -1,5 +1,5 @@
 import { Pool } from "pg";
-import { redactConnectionSecrets } from "../harness/guardrails";
+import { assertSafeExternalPostgresUrl, redactConnectionSecrets } from "../harness/guardrails";
 
 const SUPABASE_API = "https://api.supabase.com/v1";
 
@@ -192,6 +192,7 @@ export async function buildSupabasePostgresUrls(params: {
 }
 
 export async function verifyPostgresConnection(connectionString: string): Promise<void> {
+  await assertSafeExternalPostgresUrl(connectionString);
   const pool = new Pool({
     connectionString,
     max: 1,

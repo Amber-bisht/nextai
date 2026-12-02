@@ -1,6 +1,15 @@
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
+import { timingSafeEqual } from "node:crypto";
 import { z } from "zod";
+import {
+  assertSafeExternalPostgresUrl,
+  redactConnectionSecrets,
+  sanitizeAssetFilename,
+  sanitizeEnvVars,
+  scanAntiLegacyAndSecrets,
+} from "../harness/guardrails";
+import { DesignPreferencesSchema, type DesignPreferences } from "../harness/preflight";
 import { MultiModelRouter } from "../harness/router";
 import {
   AppSpecSchema,
@@ -9,22 +18,20 @@ import {
   type RunState,
   type UploadedAsset,
 } from "../harness/state-machine";
-import { DesignPreferencesSchema, type DesignPreferences } from "../harness/preflight";
+import { MAX_PROJECTS_PER_ACCOUNT } from "../infra/credits";
+import { getPrisma, isDatabaseConfigured } from "../infra/db";
+import { decryptJson } from "../infra/crypto";
 import {
-  redactConnectionSecrets,
-  sanitizeEnvVars,
-  scanAntiLegacyAndSecrets,
-} from "../harness/guardrails";
-import { createSandboxProvider, type RunningServer, type SandboxInstance } from "../infra/sandbox";
-import { getSession } from "../infra/session";
+  buildVercelCloneUrl,
+  createRepoAndPush,
+  pushFilesToExistingRepoUrl,
+  type RepoFilePayload,
+} from "../infra/github";
 import {
-  buildSupabasePostgresUrls,
-  getSupabaseProject,
-  runSupabaseSql,
-  verifyPostgresConnection,
-} from "../infra/supabase";
-import { buildVercelCloneUrl, createRepoAndPush, type RepoFilePayload } from "../infra/github";
-import { updateProjectByRunId } from "../infra/projects";
+  countProjectsForUser,
+  getProjectByRunId,
+  updateProjectByRunId,
+} from "../infra/projects";
 import {
   deletePersistedRunState,
   loadEncryptedRunSecrets,
@@ -32,6 +39,22 @@ import {
   saveEncryptedRunSecrets,
   savePersistedRunState,
 } from "../infra/runs-store";
+import { createSandboxProvider, type RunningServer, type SandboxInstance } from "../infra/sandbox";
+import { getSession, getValidSupabaseToken, type SessionData } from "../infra/session";
+import {
+  captureSandboxSnapshot,
+  loadSnapshotFiles,
+  loadSnapshotMetadata,
+  markSnapshotGithubStatus,
+  restoreSnapshotToSandbox,
+  type SnapshotFileEntry,
+} from "../infra/snapshots";
+import {
+  buildSupabasePostgresUrls,
+  getSupabaseProject,
+  runSupabaseSql,
+  verifyPostgresConnection,
+} from "../infra/supabase";
 
 const UploadedAssetSchema = z.object({
   filename: z.string().min(1).max(120),
@@ -45,7 +68,7 @@ const CreateRunSchema = z.object({
   supabaseProjectId: z.string().optional(),
   supabaseProjectName: z.string().optional(),
   supabaseDbPassword: z.string().max(128).optional(),
-  envVars: z.record(z.string()).optional(),
+  envVars: z.record(z.string(), z.string()).optional(),
   assets: z.array(UploadedAssetSchema).max(5).optional(),
   confirmDestructive: z.boolean().optional(),
   requirePlanApproval: z.boolean().optional(),
@@ -60,7 +83,7 @@ const DbConfigSchema = z.object({
   dbPassword: z.string().max(128).optional(),
   customDatabaseUrl: z.string().max(2000).optional(),
   customDirectUrl: z.string().max(2000).optional(),
-  envVars: z.record(z.string()).optional(),
+  envVars: z.record(z.string(), z.string()).optional(),
 });
 
 const ConfirmSchema = z.object({
@@ -78,8 +101,8 @@ const ReplanSchema = z.object({
 });
 
 const ResumeClarifySchema = z.object({
-  answers: z.record(z.string()),
-  envVars: z.record(z.string()).optional(),
+  answers: z.record(z.string(), z.string()),
+  envVars: z.record(z.string(), z.string()).optional(),
   design: DesignPreferencesSchema.optional(),
   siteName: z.string().min(2).max(60).optional(),
   assets: z.array(UploadedAssetSchema).max(5).optional(),
@@ -90,12 +113,29 @@ const IterateSchema = z.object({
   confirmDestructive: z.boolean().optional(),
 });
 
+const PreDestroyBackupSchema = z.object({
+  vmId: z.string().optional(),
+  commitHash: z.string().optional(),
+  files: z.array(
+    z.object({
+      path: z.string().min(1),
+      encoding: z.enum(["utf-8", "base64"]),
+      content: z.string(),
+    }),
+  ),
+});
+
 const BINARY_EXT_RE = /\.(png|jpe?g|webp|gif|ico|woff2?|ttf|eot|pdf|zip|mp4|mp3)$/i;
+const IDLE_SANDBOX_TTL_MS = Number(process.env.SANDBOX_IDLE_TTL_MS ?? 15 * 60_000);
+const RUN_CACHE_TTL_MS = 30 * 60_000;
 
 interface StoredRun {
   state: RunState;
   sandbox?: SandboxInstance;
   server?: RunningServer;
+  startingServerPromise?: Promise<void>;
+  abortController?: AbortController;
+  transitionBusy?: boolean;
   pendingEnvVars?: Record<string, string>;
   pendingAssets?: UploadedAsset[];
   pendingSupabaseToken?: string;
@@ -108,6 +148,90 @@ interface StoredRun {
 const runStore = new Map<string, StoredRun>();
 const sandboxProvider = createSandboxProvider();
 
+function isValidSandboxSecret(provided?: string): boolean {
+  const expected = process.env.SANDBOX_VPS_SECRET ?? "";
+  if (!expected || !provided) return false;
+  const a = Buffer.from(provided, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+async function lookupLatestGithubTokenForUser(ownerEmail?: string): Promise<string | undefined> {
+  if (!ownerEmail || !isDatabaseConfigured()) return undefined;
+  try {
+    const sessions = await getPrisma().userSession.findMany({
+      where: { email: ownerEmail, expiresAt: { gt: new Date() } },
+      orderBy: { updatedAt: "desc" },
+      take: 3,
+    });
+    for (const s of sessions) {
+      const data = await decryptJson<SessionData>(s.data);
+      if (data?.githubToken) return data.githubToken;
+    }
+  } catch {
+    // Best-effort lookup
+  }
+  return undefined;
+}
+
+async function pushFilesToUserGithubIfAvailable(params: {
+  runId: string;
+  ownerEmail?: string;
+  githubToken?: string;
+  files: RepoFilePayload[];
+}): Promise<{ pushed: boolean; repoUrl?: string; error?: string }> {
+  const token = params.githubToken ?? (await lookupLatestGithubTokenForUser(params.ownerEmail));
+  if (!token) {
+    return { pushed: false };
+  }
+  const proj = await getProjectByRunId(params.runId).catch(() => undefined);
+  try {
+    if (proj?.repoUrl) {
+      const pushed = await pushFilesToExistingRepoUrl({
+        token,
+        repoUrl: proj.repoUrl,
+        files: params.files,
+      });
+      await markSnapshotGithubStatus(params.runId, {
+        pushedToGithub: true,
+        githubRepoUrl: pushed.repoUrl,
+      });
+      return { pushed: true, repoUrl: pushed.repoUrl };
+    }
+
+    const baseName =
+      proj?.githubRepoName ||
+      proj?.name.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-|-$/g, "") ||
+      `next-amber-${params.runId.slice(-4)}`;
+    const repoName = `${baseName}-${params.runId.slice(-4)}`;
+    const pushed = await createRepoAndPush({
+      token,
+      repoName,
+      description: proj?.prompt.slice(0, 140),
+      files: params.files,
+      isPrivate: proj?.githubVisibility === "private",
+      commitMessage: "chore: auto-push verified code before idle sandbox shutdown",
+    });
+    await updateProjectByRunId(params.runId, {
+      repoUrl: pushed.repoUrl,
+      vercelDeployUrl: buildVercelCloneUrl(pushed.repoUrl, repoName, proj?.envKeys ?? []),
+      status: "DEPLOYED",
+    });
+    await markSnapshotGithubStatus(params.runId, {
+      pushedToGithub: true,
+      githubRepoUrl: pushed.repoUrl,
+    });
+    return { pushed: true, repoUrl: pushed.repoUrl };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    await markSnapshotGithubStatus(params.runId, {
+      pushedToGithub: false,
+      pushError: msg.slice(0, 300),
+    }).catch(() => {});
+    return { pushed: false, error: msg };
+  }
+}
+
 async function getOrLoadRun(runId: string, ownerEmail: string): Promise<StoredRun | undefined> {
   let entry = runStore.get(runId);
   if (!entry) {
@@ -115,8 +239,8 @@ async function getOrLoadRun(runId: string, ownerEmail: string): Promise<StoredRu
     if (!persisted) return undefined;
     const encryptedSecrets = await loadEncryptedRunSecrets(runId);
     const rehydratedSandbox =
-      persisted.workDir && sandboxProvider.rehydrate
-        ? sandboxProvider.rehydrate(runId, persisted.workDir) ?? undefined
+      persisted.sandboxState !== "DESTROYED" && persisted.workDir && sandboxProvider.rehydrate
+        ? (sandboxProvider.rehydrate(runId, persisted.workDir) ?? undefined)
         : undefined;
     entry = {
       state: persisted,
@@ -171,6 +295,9 @@ function launchRunExecution(
     existingState?: RunState;
   },
 ) {
+  entry.abortController?.abort();
+  const ac = new AbortController();
+  entry.abortController = ac;
   const runner = new HarnessRunner(new MultiModelRouter(), sandboxProvider);
 
   void runner
@@ -194,12 +321,14 @@ function launchRunExecution(
       planApproved: params.planApproved,
       interactiveMode: params.interactiveMode,
       existingState: params.existingState,
+      signal: ac.signal,
       onEvent: (evt, state) => {
         broadcastEvent(entry, evt, state);
       },
     })
     .then(async ({ state, sandbox, server }) => {
       entry.state = state;
+      entry.transitionBusy = false;
       if (sandbox) entry.sandbox = sandbox;
       if (server) entry.server = server;
       if (state.phase === "READY" || state.phase === "FAILED") {
@@ -210,6 +339,9 @@ function launchRunExecution(
       }
       await savePersistedRunState(state);
       await updateProjectByRunId(state.id, { status: state.phase });
+    })
+    .catch(() => {
+      entry.transitionBusy = false;
     });
 }
 
@@ -221,10 +353,18 @@ function launchIterateExecution(
     confirmDestructive?: boolean;
     planApproved?: boolean;
     interactiveMode?: boolean;
+    supabaseToken?: string;
   },
 ) {
-  if (!entry.sandbox) return;
+  if (!entry.sandbox) {
+    entry.transitionBusy = false;
+    return;
+  }
+  entry.abortController?.abort();
+  const ac = new AbortController();
+  entry.abortController = ac;
   const runner = new HarnessRunner(new MultiModelRouter(), sandboxProvider);
+
   void runner
     .iterate({
       state: entry.state,
@@ -234,10 +374,13 @@ function launchIterateExecution(
       confirmDestructive: params.confirmDestructive,
       planApproved: params.planApproved,
       interactiveMode: params.interactiveMode ?? true,
+      supabaseToken: params.supabaseToken,
+      signal: ac.signal,
       onEvent: (evt, state) => broadcastEvent(entry, evt, state),
     })
     .then(async ({ state, server }) => {
       entry.state = state;
+      entry.transitionBusy = false;
       if (server) entry.server = server;
       if (state.phase === "READY" || state.phase === "FAILED") {
         entry.pendingFollowUpPrompt = undefined;
@@ -251,38 +394,15 @@ function launchIterateExecution(
       }
       await savePersistedRunState(state);
       await updateProjectByRunId(state.id, { status: state.phase });
+    })
+    .catch(() => {
+      entry.transitionBusy = false;
     });
-}
-
-async function upsertSandboxEnvKeys(
-  sandbox: SandboxInstance,
-  extraEnv: Record<string, string>,
-): Promise<void> {
-  const entries = Object.entries(extraEnv);
-  if (entries.length === 0) return;
-
-  for (const filename of [".env", ".env.example"] as const) {
-    const existing = await sandbox.readFile(filename).catch(() => "");
-    const lines = existing ? existing.split(/\r?\n/) : [];
-    const seen = new Set<string>();
-    const nextLines = lines.map((line) => {
-      const idx = line.indexOf("=");
-      if (idx <= 0) return line;
-      const key = line.slice(0, idx).trim();
-      if (!(key in extraEnv)) return line;
-      seen.add(key);
-      return `${key}=${filename === ".env" ? JSON.stringify(extraEnv[key]) : ""}`;
-    });
-    for (const [key, val] of entries) {
-      if (!seen.has(key)) {
-        nextLines.push(`${key}=${filename === ".env" ? JSON.stringify(val) : ""}`);
-      }
-    }
-    await sandbox.writeFile(filename, `${nextLines.filter((l, i, arr) => i < arr.length - 1 || l !== "").join("\n")}\n`);
-  }
 }
 
 export async function startHarnessRun(params: {
+  existingRunId?: string;
+  deferExecution?: boolean;
   ownerEmail?: string;
   prompt: string;
   design?: DesignPreferences;
@@ -299,7 +419,7 @@ export async function startHarnessRun(params: {
   siteNameProvided?: boolean;
   interactiveMode?: boolean;
 }): Promise<string> {
-  const runId = `run-${crypto.randomUUID().slice(0, 8)}`;
+  const runId = params.existingRunId ?? `run-${crypto.randomUUID().slice(0, 8)}`;
   const cleanEnv = sanitizeEnvVars(params.envVars);
   const dbPass = params.supabaseDbPassword?.trim() || cleanEnv.SUPABASE_DB_PASSWORD;
   delete cleanEnv.SUPABASE_DB_PASSWORD;
@@ -308,45 +428,58 @@ export async function startHarnessRun(params: {
     params.dbSetupCompleted ??
     Boolean(!params.requireDbSetup || params.supabaseProjectId || cleanEnv.DATABASE_URL);
 
-  const initialState: RunState = {
-    id: runId,
-    ownerEmail: params.ownerEmail,
-    prompt: params.prompt,
-    phase: params.requireDbSetup && !dbSetupCompleted ? "AWAITING_DB_SETUP" : "QUEUED",
-    design: params.design,
-    envKeys: Object.keys(cleanEnv),
-    assets: (params.assets ?? []).map((a) => `public/assets/${a.filename}`),
-    confirmDestructive: params.confirmDestructive,
-    requirePlanApproval: params.requirePlanApproval,
-    requireDbSetup: params.requireDbSetup,
-    dbSetupCompleted,
-    supabaseProjectId: params.supabaseProjectId,
-    supabaseProjectName: params.supabaseProjectName,
-    checkpoints: [],
-    attempts: [],
-    totalTokens: 0,
-    startedAt: Date.now(),
-    events: [],
-  };
+  let entry = runStore.get(runId);
+  if (!entry) {
+    const initialState: RunState = {
+      id: runId,
+      ownerEmail: params.ownerEmail,
+      prompt: params.prompt,
+      phase: params.requireDbSetup && !dbSetupCompleted ? "AWAITING_DB_SETUP" : "QUEUED",
+      sandboxState: "NONE",
+      lastActivityAt: Date.now(),
+      design: params.design,
+      envKeys: Object.keys(cleanEnv),
+      assets: (params.assets ?? []).map((a) => `public/assets/${sanitizeAssetFilename(a.filename)}`),
+      confirmDestructive: params.confirmDestructive,
+      requirePlanApproval: params.requirePlanApproval,
+      requireDbSetup: params.requireDbSetup,
+      dbSetupCompleted,
+      supabaseProjectId: params.supabaseProjectId,
+      supabaseProjectName: params.supabaseProjectName,
+      checkpoints: [],
+      attempts: [],
+      promptTokens: 0,
+      completionTokens: 0,
+      totalTokens: 0,
+      creditsUsed: 0,
+      startedAt: Date.now(),
+      events: [],
+    };
 
-  const entry: StoredRun = {
-    state: initialState,
-    pendingEnvVars: cleanEnv,
-    pendingAssets: params.assets,
-    pendingSupabaseToken: params.supabaseToken,
-    pendingDbPassword: dbPass,
-    siteNameProvided: params.siteNameProvided,
-    listeners: new Set(),
-  };
-  runStore.set(runId, entry);
-  await savePersistedRunState(initialState);
-  if (Object.keys(cleanEnv).length > 0 || dbPass) {
-    await saveEncryptedRunSecrets(runId, {
-      envVars: cleanEnv,
-      dbPassword: dbPass,
-    });
+    entry = {
+      state: initialState,
+      pendingEnvVars: cleanEnv,
+      pendingAssets: params.assets,
+      pendingSupabaseToken: params.supabaseToken,
+      pendingDbPassword: dbPass,
+      siteNameProvided: params.siteNameProvided,
+      listeners: new Set(),
+    };
+    runStore.set(runId, entry);
+    await savePersistedRunState(initialState);
+    if (Object.keys(cleanEnv).length > 0 || dbPass) {
+      await saveEncryptedRunSecrets(runId, {
+        envVars: cleanEnv,
+        dbPassword: dbPass,
+      });
+    }
   }
 
+  if (params.deferExecution) {
+    return runId;
+  }
+
+  entry.transitionBusy = true;
   launchRunExecution(entry, {
     prompt: params.prompt,
     design: params.design,
@@ -367,12 +500,100 @@ export async function startHarnessRun(params: {
   return runId;
 }
 
+export async function cancelAndDestroyRun(runId: string): Promise<void> {
+  const entry = runStore.get(runId);
+  if (entry) {
+    entry.abortController?.abort();
+    await entry.server?.stop().catch(() => {});
+    await entry.sandbox?.destroy().catch(() => {});
+    runStore.delete(runId);
+  }
+  await deletePersistedRunState(runId).catch(() => {});
+}
+
+export async function shutdownAllActiveSandboxes(): Promise<void> {
+  for (const entry of runStore.values()) {
+    entry.abortController?.abort();
+    await entry.server?.stop().catch(() => {});
+  }
+}
+
+/**
+ * Local idle-sandbox reaper (also guarantees snapshot + optional GitHub push before destroy).
+ */
+async function sweepIdleSandboxes(): Promise<void> {
+  const now = Date.now();
+  for (const [runId, entry] of runStore.entries()) {
+    if (entry.sandbox && entry.sandbox.provider === "local") {
+      const idleMs = now - entry.sandbox.lastActivityAt;
+      if (idleMs > IDLE_SANDBOX_TTL_MS && !entry.transitionBusy) {
+        entry.transitionBusy = true;
+        try {
+          const snap = await captureSandboxSnapshot(
+            runId,
+            entry.sandbox,
+            entry.state.checkpoints[entry.state.checkpoints.length - 1],
+          );
+          const files = (await loadSnapshotFiles(runId)) ?? [];
+          await pushFilesToUserGithubIfAvailable({
+            runId,
+            ownerEmail: entry.state.ownerEmail,
+            files: files.map((f) => ({ path: f.path, content: f.content, encoding: f.encoding })),
+          });
+          await entry.server?.stop().catch(() => {});
+          await entry.sandbox.destroy().catch(() => {});
+          entry.sandbox = undefined;
+          entry.server = undefined;
+          entry.state.workDir = undefined;
+          entry.state.previewUrl = undefined;
+          entry.state.sandboxState = "DESTROYED";
+          entry.state.events.push({
+            id: `${runId}-${entry.state.events.length + 1}`,
+            timestamp: new Date().toISOString(),
+            phase: entry.state.phase,
+            message: `Idle sandbox saved (${snap.fileCount} files) and safely destroyed to reclaim memory.`,
+          });
+          await savePersistedRunState(entry.state);
+        } finally {
+          entry.transitionBusy = false;
+        }
+      }
+    }
+
+    // Evict finished entries with no listeners and no live sandbox to prevent memory leaks
+    if (
+      !entry.sandbox &&
+      !entry.server &&
+      entry.listeners.size === 0 &&
+      now - (entry.state.lastActivityAt ?? entry.state.startedAt) > RUN_CACHE_TTL_MS
+    ) {
+      runStore.delete(runId);
+    }
+  }
+}
+
+setInterval(() => {
+  void sweepIdleSandboxes();
+}, 60_000).unref?.();
+
 export const runsRoute = new Hono();
 
 runsRoute.post("/", async (c) => {
   const session = await getSession(c);
   if (!session.googleUser) {
     return c.json({ error: "Unauthorized" }, 401);
+  }
+
+  if (isDatabaseConfigured()) {
+    const projectCount = await countProjectsForUser(session.googleUser.email);
+    if (projectCount >= MAX_PROJECTS_PER_ACCOUNT) {
+      return c.json(
+        {
+          error: `Project limit reached (${MAX_PROJECTS_PER_ACCOUNT} max active projects per account).`,
+        },
+        403,
+      );
+    }
   }
 
   const body = await c.req.json().catch(() => null);
@@ -388,6 +609,7 @@ runsRoute.post("/", async (c) => {
     return c.json({ error: err instanceof Error ? err.message : "Invalid envVars" }, 400);
   }
 
+  const supabaseToken = await getValidSupabaseToken(c);
   const runId = await startHarnessRun({
     ownerEmail: session.googleUser.email,
     prompt: parsed.data.prompt,
@@ -395,7 +617,7 @@ runsRoute.post("/", async (c) => {
     supabaseProjectId: parsed.data.supabaseProjectId,
     supabaseProjectName: parsed.data.supabaseProjectName,
     supabaseDbPassword: parsed.data.supabaseDbPassword,
-    supabaseToken: session.supabaseToken,
+    supabaseToken,
     envVars: cleanEnv,
     assets: parsed.data.assets,
     confirmDestructive: parsed.data.confirmDestructive,
@@ -407,6 +629,88 @@ runsRoute.post("/", async (c) => {
   return c.json({ runId, status: "QUEUED" }, 202);
 });
 
+/**
+ * Callback invoked by remote VPS Firecracker idle reaper BEFORE destroying an idle VM.
+ * Guarantees code is persisted in WorkspaceSnapshot and auto-pushed to GitHub if available.
+ */
+runsRoute.post("/:id/pre-destroy-backup", async (c) => {
+  if (!isValidSandboxSecret(c.req.header("X-Sandbox-Secret"))) {
+    return c.json({ error: "Unauthorized" }, 401);
+  }
+
+  const id = c.req.param("id");
+  const body = await c.req.json().catch(() => null);
+  const parsed = PreDestroyBackupSchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: parsed.error.flatten() }, 400);
+  }
+
+  const persisted = await loadPersistedRunState(id);
+  if (!persisted) {
+    return c.json({ error: "Run not found" }, 404);
+  }
+
+  // Persist snapshot bundle in Postgres via virtual sandbox adapter or direct upsert
+  const files = parsed.data.files;
+  const manifest = files.map((f) => f.path);
+  const { gzipSync } = await import("node:zlib");
+  const compressed = gzipSync(Buffer.from(JSON.stringify({ files }), "utf8"));
+  if (isDatabaseConfigured()) {
+    await getPrisma().workspaceSnapshot.upsert({
+      where: { runId: id },
+      create: {
+        runId: id,
+        commitHash: parsed.data.commitHash ?? null,
+        fileCount: files.length,
+        bundleBytes: compressed.byteLength,
+        bundleBase64: compressed.toString("base64"),
+        manifest,
+      },
+      update: {
+        commitHash: parsed.data.commitHash ?? null,
+        fileCount: files.length,
+        bundleBytes: compressed.byteLength,
+        bundleBase64: compressed.toString("base64"),
+        manifest,
+      },
+    });
+  }
+
+  const pushRes = await pushFilesToUserGithubIfAvailable({
+    runId: id,
+    ownerEmail: persisted.ownerEmail,
+    files: files.map((f) => ({ path: f.path, content: f.content, encoding: f.encoding })),
+  });
+
+  const entry = runStore.get(id);
+  if (entry) {
+    entry.sandbox = undefined;
+    entry.server = undefined;
+    entry.state.workDir = undefined;
+    entry.state.previewUrl = undefined;
+    entry.state.sandboxState = "DESTROYED";
+    broadcastEvent(
+      entry,
+      {
+        id: `${id}-${entry.state.events.length + 1}`,
+        timestamp: new Date().toISOString(),
+        phase: entry.state.phase,
+        message: pushRes.pushed
+          ? `Idle Firecracker VM backed up (${files.length} files) and pushed to ${pushRes.repoUrl} before destruction.`
+          : `Idle Firecracker VM snapshot saved (${files.length} files) before destruction.`,
+      },
+      entry.state,
+    );
+  } else {
+    persisted.sandboxState = "DESTROYED";
+    persisted.workDir = undefined;
+    persisted.previewUrl = undefined;
+    await savePersistedRunState(persisted);
+  }
+
+  return c.json({ ok: true, pushedToGithub: pushRes.pushed, repoUrl: pushRes.repoUrl });
+});
+
 runsRoute.post("/:id/db-config", async (c) => {
   const session = await getSession(c);
   if (!session.googleUser) {
@@ -416,6 +720,9 @@ runsRoute.post("/:id/db-config", async (c) => {
   const entry = await getOrLoadRun(id, session.googleUser.email);
   if (!entry) {
     return c.json({ error: "Run not found" }, 404);
+  }
+  if (entry.transitionBusy) {
+    return c.json({ error: "Run transition already in progress" }, 409);
   }
   if (entry.state.phase !== "AWAITING_DB_SETUP") {
     return c.json({ error: "Run is not awaiting database setup" }, 400);
@@ -447,6 +754,8 @@ runsRoute.post("/:id/db-config", async (c) => {
   let finalDbPass: string | undefined =
     submittedDbPass || prevSecrets?.dbPassword || entry.pendingDbPassword;
 
+  const supabaseToken = await getValidSupabaseToken(c);
+
   if (parsed.data.mode === "none") {
     finalDbPass = undefined;
     delete mergedEnv.DATABASE_URL;
@@ -460,7 +769,11 @@ runsRoute.post("/:id/db-config", async (c) => {
       return c.json({ error: "Enter a PostgreSQL DATABASE_URL connection string." }, 400);
     }
     try {
+      await assertSafeExternalPostgresUrl(dbUrl);
       await verifyPostgresConnection(dbUrl);
+      if (parsed.data.customDirectUrl?.trim()) {
+        await assertSafeExternalPostgresUrl(parsed.data.customDirectUrl.trim());
+      }
     } catch (err) {
       return c.json(
         {
@@ -491,12 +804,12 @@ runsRoute.post("/:id/db-config", async (c) => {
         400,
       );
     }
-    if (session.supabaseToken && finalDbPass) {
+    if (supabaseToken && finalDbPass) {
       try {
-        const proj = await getSupabaseProject(session.supabaseToken, projectId).catch(() => null);
+        const proj = await getSupabaseProject(supabaseToken, projectId).catch(() => null);
         if (proj?.status === "ACTIVE_HEALTHY" || parsed.data.mode === "existing") {
           const { DATABASE_URL } = await buildSupabasePostgresUrls({
-            token: session.supabaseToken,
+            token: supabaseToken,
             projectRef: projectId,
             dbPassword: finalDbPass,
             region: proj?.region,
@@ -519,6 +832,9 @@ runsRoute.post("/:id/db-config", async (c) => {
       entry.state.supabaseProjectName = parsed.data.supabaseProjectName;
     }
   }
+
+  entry.transitionBusy = true;
+  entry.state.phase = "QUEUED";
 
   await saveEncryptedRunSecrets(id, {
     envVars: mergedEnv,
@@ -545,7 +861,7 @@ runsRoute.post("/:id/db-config", async (c) => {
     supabaseProjectId: entry.state.supabaseProjectId,
     supabaseProjectName: entry.state.supabaseProjectName,
     supabaseDbPassword: finalDbPass,
-    supabaseToken: session.supabaseToken ?? entry.pendingSupabaseToken,
+    supabaseToken: supabaseToken ?? entry.pendingSupabaseToken,
     confirmDestructive: entry.state.confirmDestructive,
     requirePlanApproval: entry.state.requirePlanApproval,
     requireDbSetup: false,
@@ -568,23 +884,60 @@ runsRoute.get("/:id", async (c) => {
     return c.json({ error: "Run not found" }, 404);
   }
 
-  // If API restarted and sandbox still exists for a READY run, restore live preview server
   if (entry.state.phase === "READY" && entry.sandbox && !entry.server) {
-    try {
-      const alive = entry.state.previewUrl
-        ? await fetch(`${entry.state.previewUrl}/api/health`).then((r) => r.ok).catch(() => false)
-        : false;
-      if (!alive) {
-        entry.server = await entry.sandbox.startServer();
-        entry.state.previewUrl = entry.server.previewUrl;
-        await savePersistedRunState(entry.state);
-      }
-    } catch {
-      // Leave previewUrl absent if server cannot restart
+    if (!entry.startingServerPromise) {
+      entry.startingServerPromise = (async () => {
+        try {
+          const alive = entry.state.previewUrl
+            ? await fetch(`${entry.state.previewUrl}/api/health`).then((r) => r.ok).catch(() => false)
+            : false;
+          if (!alive && entry.sandbox) {
+            entry.server = await entry.sandbox.startServer();
+            entry.state.previewUrl = entry.server.previewUrl;
+            await savePersistedRunState(entry.state);
+          }
+        } catch {
+          // Preview unavailable
+        } finally {
+          entry.startingServerPromise = undefined;
+        }
+      })();
     }
+    await entry.startingServerPromise;
   }
 
-  return c.json(entry.state);
+  const snapshotMeta = await loadSnapshotMetadata(entry.state.id).catch(() => undefined);
+  return c.json({
+    ...entry.state,
+    snapshot: snapshotMeta,
+  });
+});
+
+runsRoute.post("/:id/cancel", async (c) => {
+  const session = await getSession(c);
+  if (!session.googleUser) {
+    return c.json({ error: "Unauthorized" }, 401);
+  }
+  const entry = await getOrLoadRun(c.req.param("id"), session.googleUser.email);
+  if (!entry) {
+    return c.json({ error: "Run not found" }, 404);
+  }
+  entry.abortController?.abort();
+  entry.transitionBusy = false;
+  await entry.server?.stop().catch(() => {});
+  entry.state.error = "Cancelled by user.";
+  entry.state.finishedAt = Date.now();
+  broadcastEvent(
+    entry,
+    {
+      id: `${entry.state.id}-${entry.state.events.length + 1}`,
+      timestamp: new Date().toISOString(),
+      phase: "FAILED",
+      message: entry.state.error,
+    },
+    entry.state,
+  );
+  return c.json({ ok: true });
 });
 
 runsRoute.post("/:id/confirm", async (c) => {
@@ -595,6 +948,9 @@ runsRoute.post("/:id/confirm", async (c) => {
   const entry = await getOrLoadRun(c.req.param("id"), session.googleUser.email);
   if (!entry) {
     return c.json({ error: "Run not found" }, 404);
+  }
+  if (entry.transitionBusy) {
+    return c.json({ error: "Run transition already in progress" }, 409);
   }
   if (entry.state.phase !== "AWAITING_CONFIRMATION" || !entry.state.pendingConfirmation) {
     return c.json({ error: "Run is not awaiting destructive confirmation" }, 400);
@@ -613,6 +969,7 @@ runsRoute.post("/:id/confirm", async (c) => {
     broadcastEvent(
       entry,
       {
+        id: `${entry.state.id}-${entry.state.events.length + 1}`,
         timestamp: new Date().toISOString(),
         phase: "FAILED",
         message: entry.state.error,
@@ -630,9 +987,13 @@ runsRoute.post("/:id/confirm", async (c) => {
     );
   }
 
+  entry.transitionBusy = true;
   entry.state.confirmDestructive = true;
   entry.state.pendingConfirmation = undefined;
+  entry.state.phase = "PLAN";
+  await savePersistedRunState(entry.state);
 
+  const supabaseToken = await getValidSupabaseToken(c);
   const followUp = entry.state.pendingFollowUpPrompt || entry.pendingFollowUpPrompt;
   if (followUp && entry.sandbox) {
     launchIterateExecution(entry, {
@@ -641,6 +1002,7 @@ runsRoute.post("/:id/confirm", async (c) => {
       confirmDestructive: true,
       planApproved: entry.state.planApproved,
       interactiveMode: true,
+      supabaseToken,
     });
     return c.json({ ok: true, status: "RESUMED_ITERATE" });
   }
@@ -654,7 +1016,7 @@ runsRoute.post("/:id/confirm", async (c) => {
     supabaseProjectId: entry.state.supabaseProjectId,
     supabaseProjectName: entry.state.supabaseProjectName,
     supabaseDbPassword: secrets?.dbPassword ?? entry.pendingDbPassword,
-    supabaseToken: session.supabaseToken ?? entry.pendingSupabaseToken,
+    supabaseToken: supabaseToken ?? entry.pendingSupabaseToken,
     clarificationAnswers: entry.state.clarificationAnswers,
     confirmDestructive: true,
     requirePlanApproval: entry.state.requirePlanApproval,
@@ -678,6 +1040,9 @@ runsRoute.post("/:id/resume", async (c) => {
   const entry = await getOrLoadRun(id, session.googleUser.email);
   if (!entry) {
     return c.json({ error: "Run not found" }, 404);
+  }
+  if (entry.transitionBusy) {
+    return c.json({ error: "Run transition already in progress" }, 409);
   }
   if (entry.state.phase !== "AWAITING_CLARIFICATION") {
     return c.json({ error: "Run is not awaiting clarification" }, 400);
@@ -706,6 +1071,19 @@ runsRoute.post("/:id/resume", async (c) => {
   };
   const mergedDbPass =
     submittedDbPass || existingSecrets?.dbPassword || entry.pendingDbPassword;
+
+  // Validate and sanitize uploaded assets before writing
+  const sanitizedAssets: UploadedAsset[] = [];
+  for (const a of parsed.data.assets ?? []) {
+    try {
+      sanitizedAssets.push({ ...a, filename: sanitizeAssetFilename(a.filename) });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Invalid asset" }, 400);
+    }
+  }
+
+  entry.transitionBusy = true;
+  entry.state.phase = "PLAN";
 
   if (Object.keys(mergedEnv).length > 0 || mergedDbPass) {
     await saveEncryptedRunSecrets(id, {
@@ -743,14 +1121,14 @@ runsRoute.post("/:id/resume", async (c) => {
     entry.state.design = { ...(entry.state.design ?? {}), ...parsed.data.design };
   }
 
-  if (parsed.data.assets && parsed.data.assets.length > 0) {
+  if (sanitizedAssets.length > 0) {
     const byName = new Map<string, UploadedAsset>();
     for (const a of entry.pendingAssets ?? []) byName.set(a.filename, a);
-    for (const a of parsed.data.assets) byName.set(a.filename, a);
+    for (const a of sanitizedAssets) byName.set(a.filename, a);
     entry.pendingAssets = Array.from(byName.values());
 
     const assetPaths = new Set(entry.state.assets);
-    for (const a of parsed.data.assets) {
+    for (const a of sanitizedAssets) {
       const targetPath = `public/assets/${a.filename}`;
       assetPaths.add(targetPath);
       if (entry.sandbox) {
@@ -761,7 +1139,7 @@ runsRoute.post("/:id/resume", async (c) => {
   }
 
   if (entry.sandbox && Object.keys(extraEnv).length > 0) {
-    await upsertSandboxEnvKeys(entry.sandbox, extraEnv);
+    await entry.sandbox.writeEnvFiles(extraEnv);
   }
 
   await savePersistedRunState(entry.state);
@@ -770,7 +1148,10 @@ runsRoute.post("/:id/resume", async (c) => {
     design: entry.state.design,
     envKeys: entry.state.envKeys,
     assets: entry.state.assets,
+    status: "PLAN",
   });
+
+  const supabaseToken = await getValidSupabaseToken(c);
 
   if (entry.state.pendingFollowUpMode && entry.state.pendingFollowUpPrompt && entry.sandbox) {
     launchIterateExecution(entry, {
@@ -779,6 +1160,7 @@ runsRoute.post("/:id/resume", async (c) => {
       confirmDestructive: entry.state.confirmDestructive,
       planApproved: entry.state.planApproved,
       interactiveMode: true,
+      supabaseToken,
     });
     return c.json({ ok: true, status: "RESUMED_ITERATE" });
   }
@@ -791,7 +1173,7 @@ runsRoute.post("/:id/resume", async (c) => {
     supabaseProjectId: entry.state.supabaseProjectId,
     supabaseProjectName: entry.state.supabaseProjectName,
     supabaseDbPassword: mergedDbPass,
-    supabaseToken: session.supabaseToken ?? entry.pendingSupabaseToken,
+    supabaseToken: supabaseToken ?? entry.pendingSupabaseToken,
     clarificationAnswers: sanitizedAnswers,
     confirmDestructive: entry.state.confirmDestructive,
     requirePlanApproval: entry.state.requirePlanApproval,
@@ -816,6 +1198,9 @@ runsRoute.post("/:id/approve-plan", async (c) => {
   if (!entry) {
     return c.json({ error: "Run not found" }, 404);
   }
+  if (entry.transitionBusy) {
+    return c.json({ error: "Run transition already in progress" }, 409);
+  }
   if (entry.state.phase !== "AWAITING_PLAN_APPROVAL") {
     return c.json({ error: "Run is not awaiting plan approval" }, 400);
   }
@@ -834,6 +1219,7 @@ runsRoute.post("/:id/approve-plan", async (c) => {
     broadcastEvent(
       entry,
       {
+        id: `${id}-${entry.state.events.length + 1}`,
         timestamp: new Date().toISOString(),
         phase: "FAILED",
         message: entry.state.error,
@@ -843,11 +1229,15 @@ runsRoute.post("/:id/approve-plan", async (c) => {
     return c.json({ ok: true, state: entry.state });
   }
 
+  entry.transitionBusy = true;
   if (parsed.data.appSpec) {
     entry.state.appSpec = parsed.data.appSpec;
   }
   entry.state.planApproved = true;
+  entry.state.phase = "PROVISION_DB";
   await savePersistedRunState(entry.state);
+
+  const supabaseToken = await getValidSupabaseToken(c);
 
   if (entry.state.pendingFollowUpMode && entry.state.pendingFollowUpPrompt && entry.sandbox) {
     launchIterateExecution(entry, {
@@ -856,6 +1246,7 @@ runsRoute.post("/:id/approve-plan", async (c) => {
       confirmDestructive: entry.state.confirmDestructive,
       planApproved: true,
       interactiveMode: true,
+      supabaseToken,
     });
     return c.json({ ok: true, status: "PLAN_APPROVED" });
   }
@@ -869,7 +1260,7 @@ runsRoute.post("/:id/approve-plan", async (c) => {
     supabaseProjectId: entry.state.supabaseProjectId,
     supabaseProjectName: entry.state.supabaseProjectName,
     supabaseDbPassword: secrets?.dbPassword ?? entry.pendingDbPassword,
-    supabaseToken: session.supabaseToken ?? entry.pendingSupabaseToken,
+    supabaseToken: supabaseToken ?? entry.pendingSupabaseToken,
     clarificationAnswers: entry.state.clarificationAnswers,
     confirmDestructive: entry.state.confirmDestructive,
     requirePlanApproval: entry.state.requirePlanApproval,
@@ -893,6 +1284,9 @@ runsRoute.post("/:id/replan", async (c) => {
   if (!entry) {
     return c.json({ error: "Run not found" }, 404);
   }
+  if (entry.transitionBusy) {
+    return c.json({ error: "Run transition already in progress" }, 409);
+  }
   if (entry.state.phase !== "AWAITING_PLAN_APPROVAL") {
     return c.json({ error: "Run is not awaiting plan approval" }, 400);
   }
@@ -903,17 +1297,28 @@ runsRoute.post("/:id/replan", async (c) => {
     return c.json({ error: parsed.error.flatten() }, 400);
   }
 
+  entry.transitionBusy = true;
+  entry.state.phase = "PLAN";
+  await savePersistedRunState(entry.state);
+
+  const ac = new AbortController();
+  entry.abortController = ac;
   const runner = new HarnessRunner(new MultiModelRouter(), sandboxProvider);
   void runner
     .replan({
       state: entry.state,
       feedback: parsed.data.feedback,
+      signal: ac.signal,
       onEvent: (evt, state) => broadcastEvent(entry, evt, state),
     })
     .then(async (state) => {
       entry.state = state;
+      entry.transitionBusy = false;
       await savePersistedRunState(state);
       await updateProjectByRunId(state.id, { status: state.phase });
+    })
+    .catch(() => {
+      entry.transitionBusy = false;
     });
 
   return c.json({ ok: true, status: "REPLANNING" }, 202);
@@ -924,9 +1329,13 @@ runsRoute.post("/:id/iterate", async (c) => {
   if (!session.googleUser) {
     return c.json({ error: "Unauthorized" }, 401);
   }
-  const entry = await getOrLoadRun(c.req.param("id"), session.googleUser.email);
-  if (!entry?.sandbox) {
-    return c.json({ error: "Sandbox not available for iteration" }, 404);
+  const id = c.req.param("id");
+  const entry = await getOrLoadRun(id, session.googleUser.email);
+  if (!entry) {
+    return c.json({ error: "Run not found" }, 404);
+  }
+  if (entry.transitionBusy) {
+    return c.json({ error: "Run transition already in progress" }, 409);
   }
   if (entry.state.phase !== "READY" && entry.state.phase !== "FAILED") {
     return c.json(
@@ -941,6 +1350,21 @@ runsRoute.post("/:id/iterate", async (c) => {
     return c.json({ error: parsed.error.flatten() }, 400);
   }
 
+  // Lazy rehydration if idle Firecracker/local sandbox was previously destroyed after snapshot
+  if (!entry.sandbox) {
+    const snapFiles = await loadSnapshotFiles(id).catch(() => undefined);
+    if (!snapFiles || snapFiles.length === 0) {
+      return c.json({ error: "Sandbox and snapshot not available for iteration" }, 404);
+    }
+    const secrets = await loadEncryptedRunSecrets(id);
+    const booted = await sandboxProvider.boot(id, secrets?.envVars ?? entry.pendingEnvVars ?? {});
+    await restoreSnapshotToSandbox(id, booted);
+    entry.sandbox = booted;
+    entry.state.workDir = booted.workDir;
+    entry.state.sandboxState = "RUNNING";
+  }
+
+  entry.transitionBusy = true;
   await entry.server?.stop().catch(() => {});
   entry.server = undefined;
   entry.pendingFollowUpPrompt = parsed.data.prompt;
@@ -949,11 +1373,16 @@ runsRoute.post("/:id/iterate", async (c) => {
   entry.state.planApproved = false;
   entry.state.clarificationAnswers = undefined;
   entry.state.clarifyingQuestions = undefined;
+  entry.state.phase = "PREFLIGHT";
+  await savePersistedRunState(entry.state);
+
+  const supabaseToken = await getValidSupabaseToken(c);
 
   launchIterateExecution(entry, {
     followUpPrompt: parsed.data.prompt,
     confirmDestructive: parsed.data.confirmDestructive,
     interactiveMode: true,
+    supabaseToken,
   });
 
   return c.json({ ok: true, status: "ITERATING" }, 202);
@@ -980,12 +1409,14 @@ runsRoute.post("/:id/migrate", async (c) => {
     return c.json({ error: "No prisma/schema.prisma or SQL migration found in sandbox" }, 404);
   }
 
+  const supabaseToken = await getValidSupabaseToken(c);
+
   try {
     if (hasPrismaSchema) {
-      const pushCmd = allowDestructive
-        ? "npx prisma db push --accept-data-loss"
-        : "npx prisma db push";
-      const pushRes = await entry.sandbox.exec(pushCmd, { timeoutMs: 60_000 });
+      const pushArgv = allowDestructive
+        ? ["npx", "prisma", "db", "push", "--accept-data-loss"]
+        : ["npx", "prisma", "db", "push"];
+      const pushRes = await entry.sandbox.execArgv(pushArgv, { timeoutMs: 60_000 });
       if (pushRes.exitCode !== 0) {
         throw new Error(
           redactConnectionSecrets(`${pushRes.stdout}\n${pushRes.stderr}`.trim()),
@@ -993,8 +1424,8 @@ runsRoute.post("/:id/migrate", async (c) => {
       }
     }
 
-    if (sql.trim() && session.supabaseToken && entry.state.supabaseProjectId) {
-      await runSupabaseSql(session.supabaseToken, entry.state.supabaseProjectId, sql, {
+    if (sql.trim() && supabaseToken && entry.state.supabaseProjectId) {
+      await runSupabaseSql(supabaseToken, entry.state.supabaseProjectId, sql, {
         allowDestructive,
       });
     }
@@ -1025,8 +1456,10 @@ runsRoute.get("/:id/stream", async (c) => {
   }
 
   return streamSSE(c, async (stream) => {
-    for (const evt of entry.state.events) {
+    for (let i = 0; i < entry.state.events.length; i++) {
+      const evt = entry.state.events[i]!;
       await stream.writeSSE({
+        id: evt.id ?? `${entry.state.id}-${i + 1}`,
         event: evt.phase,
         data: JSON.stringify(evt),
       });
@@ -1046,6 +1479,7 @@ runsRoute.get("/:id/stream", async (c) => {
     await new Promise<void>((resolve) => {
       const listener = async (evt: RunEvent, state: RunState) => {
         await stream.writeSSE({
+          id: evt.id ?? `${state.id}-${state.events.length}`,
           event: evt.phase,
           data: JSON.stringify(evt),
         });
@@ -1076,12 +1510,20 @@ runsRoute.get("/:id/files", async (c) => {
   if (!session.googleUser) {
     return c.json({ error: "Unauthorized" }, 401);
   }
-  const entry = await getOrLoadRun(c.req.param("id"), session.googleUser.email);
-  if (!entry?.sandbox) {
-    return c.json({ error: "Sandbox not available" }, 404);
+  const id = c.req.param("id");
+  const entry = await getOrLoadRun(id, session.googleUser.email);
+  if (!entry) {
+    return c.json({ error: "Run not found" }, 404);
   }
-  const files = await entry.sandbox.listFiles();
-  return c.json({ files });
+  if (entry.sandbox) {
+    const files = await entry.sandbox.listFiles();
+    return c.json({ files, source: "sandbox" });
+  }
+  const snapMeta = await loadSnapshotMetadata(id);
+  if (snapMeta) {
+    return c.json({ files: snapMeta.manifest, source: "snapshot" });
+  }
+  return c.json({ error: "Sandbox not available" }, 404);
 });
 
 runsRoute.get("/:id/file", async (c) => {
@@ -1089,21 +1531,36 @@ runsRoute.get("/:id/file", async (c) => {
   if (!session.googleUser) {
     return c.json({ error: "Unauthorized" }, 401);
   }
-  const entry = await getOrLoadRun(c.req.param("id"), session.googleUser.email);
+  const id = c.req.param("id");
+  const entry = await getOrLoadRun(id, session.googleUser.email);
   const path = c.req.query("path");
-  if (!entry?.sandbox || !path) {
-    return c.json({ error: "Sandbox or path not available" }, 404);
+  if (!entry || !path) {
+    return c.json({ error: "Run or path not available" }, 404);
   }
-  try {
-    if (BINARY_EXT_RE.test(path)) {
-      const buf = await entry.sandbox.readFileBuffer(path);
-      return c.json({ path, content: `[Binary asset: ${buf.byteLength} bytes]`, binary: true });
+
+  if (entry.sandbox) {
+    try {
+      if (BINARY_EXT_RE.test(path)) {
+        const buf = await entry.sandbox.readFileBuffer(path);
+        return c.json({ path, content: `[Binary asset: ${buf.byteLength} bytes]`, binary: true });
+      }
+      const content = await entry.sandbox.readFile(path);
+      return c.json({ path, content });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Read failed" }, 400);
     }
-    const content = await entry.sandbox.readFile(path);
-    return c.json({ path, content });
-  } catch (err) {
-    return c.json({ error: err instanceof Error ? err.message : "Read failed" }, 400);
   }
+
+  const snapFiles = await loadSnapshotFiles(id);
+  const matched = snapFiles?.find((f) => f.path === path);
+  if (!matched) {
+    return c.json({ error: "File not found in sandbox or snapshot" }, 404);
+  }
+  if (matched.encoding === "base64") {
+    const bytes = Buffer.from(matched.content, "base64").byteLength;
+    return c.json({ path, content: `[Binary asset: ${bytes} bytes]`, binary: true });
+  }
+  return c.json({ path, content: matched.content });
 });
 
 runsRoute.post("/:id/publish", async (c) => {
@@ -1114,46 +1571,64 @@ runsRoute.post("/:id/publish", async (c) => {
 
   const id = c.req.param("id");
   const entry = await getOrLoadRun(id, session.googleUser.email);
-  if (!entry?.sandbox) {
-    return c.json({ error: "Run or sandbox not found" }, 404);
+  if (!entry) {
+    return c.json({ error: "Run not found" }, 404);
   }
-
   if (!session.githubToken) {
     return c.json({ error: "GitHub not connected" }, 401);
   }
 
-  const body = (await c.req.json().catch(() => ({}))) as { repoName?: string };
+  const body = (await c.req.json().catch(() => ({}))) as {
+    repoName?: string;
+    visibility?: "public" | "private";
+  };
+  const project = await getProjectByRunId(id).catch(() => undefined);
   const repoName =
     body.repoName?.trim() ||
+    project?.githubRepoName ||
     `${entry.state.appSpec?.appName ?? "next-amber-app"}-${id.slice(-4)}`;
+  const isPrivate = (body.visibility ?? project?.githubVisibility) === "private";
 
-  const paths = await entry.sandbox.listFiles();
-  const safePaths = paths.filter(
-    (p) => p === ".env.example" || (!p.startsWith(".env") && !p.startsWith(".git")),
-  );
-
+  let files: RepoFilePayload[] = [];
   const textFilesForScan: Array<{ path: string; content: string }> = [];
-  const files: RepoFilePayload[] = await Promise.all(
-    safePaths.map(async (path) => {
-      if (BINARY_EXT_RE.test(path)) {
-        const buf = await entry.sandbox!.readFileBuffer(path);
-        return {
-          path,
-          content: buf.toString("base64"),
-          encoding: "base64" as const,
-        };
-      }
-      const content = await entry.sandbox!.readFile(path);
-      textFilesForScan.push({ path, content });
-      return {
-        path,
-        content,
-        encoding: "utf-8" as const,
-      };
-    }),
-  );
 
-  // Final pre-push security scan on all text files
+  if (entry.sandbox) {
+    // Capture durable snapshot before publishing & destroying sandbox
+    await captureSandboxSnapshot(
+      id,
+      entry.sandbox,
+      entry.state.checkpoints[entry.state.checkpoints.length - 1],
+    ).catch(() => {});
+
+    const paths = await entry.sandbox.listFiles();
+    const safePaths = paths.filter(
+      (p) => p === ".env.example" || (!p.startsWith(".env") && !p.startsWith(".git")),
+    );
+
+    files = await Promise.all(
+      safePaths.map(async (path) => {
+        if (BINARY_EXT_RE.test(path)) {
+          const buf = await entry.sandbox!.readFileBuffer(path);
+          return { path, content: buf.toString("base64"), encoding: "base64" as const };
+        }
+        const content = await entry.sandbox!.readFile(path);
+        textFilesForScan.push({ path, content });
+        return { path, content, encoding: "utf-8" as const };
+      }),
+    );
+  } else {
+    const snapFiles: SnapshotFileEntry[] | undefined = await loadSnapshotFiles(id);
+    if (!snapFiles || snapFiles.length === 0) {
+      return c.json({ error: "Run sandbox and snapshot not found" }, 404);
+    }
+    files = snapFiles.map((f) => {
+      if (f.encoding === "utf-8") {
+        textFilesForScan.push({ path: f.path, content: f.content });
+      }
+      return { path: f.path, content: f.content, encoding: f.encoding };
+    });
+  }
+
   const violations = scanAntiLegacyAndSecrets(textFilesForScan, {
     allowDestructiveSql: entry.state.confirmDestructive,
   });
@@ -1161,34 +1636,49 @@ runsRoute.post("/:id/publish", async (c) => {
     return c.json({ error: "Pre-push guardrail failed", violations }, 400);
   }
 
-  const { repoUrl, fullName } = await createRepoAndPush({
-    token: session.githubToken,
-    repoName,
-    description: entry.state.appSpec?.summary,
-    files,
-  });
+  try {
+    const { repoUrl, fullName } = project?.repoUrl
+      ? await pushFilesToExistingRepoUrl({
+          token: session.githubToken,
+          repoUrl: project.repoUrl,
+          files,
+        })
+      : await createRepoAndPush({
+          token: session.githubToken,
+          repoName,
+          description: entry.state.appSpec?.summary,
+          files,
+          isPrivate,
+        });
 
-  const vercelDeployUrl = buildVercelCloneUrl(
-    repoUrl,
-    repoName,
-    entry.state.envKeys,
-  );
+    const vercelDeployUrl = buildVercelCloneUrl(repoUrl, repoName, entry.state.envKeys);
 
-  await updateProjectByRunId(id, {
-    repoUrl,
-    vercelDeployUrl,
-    status: "DEPLOYED",
-  });
+    await updateProjectByRunId(id, {
+      repoUrl,
+      vercelDeployUrl,
+      githubVisibility: isPrivate ? "private" : "public",
+      status: "DEPLOYED",
+    });
+    await markSnapshotGithubStatus(id, { pushedToGithub: true, githubRepoUrl: repoUrl }).catch(
+      () => {},
+    );
 
-  // Tear down temporary sandbox immediately after pushing to user's GitHub
-  await entry.server?.stop().catch(() => {});
-  await entry.sandbox.destroy().catch(() => {});
-  entry.sandbox = undefined;
-  entry.server = undefined;
-  entry.state.workDir = undefined;
-  await savePersistedRunState(entry.state);
+    await entry.server?.stop().catch(() => {});
+    await entry.sandbox?.destroy().catch(() => {});
+    entry.sandbox = undefined;
+    entry.server = undefined;
+    entry.state.workDir = undefined;
+    entry.state.previewUrl = undefined;
+    entry.state.sandboxState = "DESTROYED";
+    await savePersistedRunState(entry.state);
 
-  return c.json({ repoUrl, fullName, vercelDeployUrl });
+    return c.json({ repoUrl, fullName, vercelDeployUrl });
+  } catch (err) {
+    return c.json(
+      { error: err instanceof Error ? err.message : "GitHub export failed" },
+      502,
+    );
+  }
 });
 
 runsRoute.delete("/:id", async (c) => {
@@ -1208,6 +1698,7 @@ runsRoute.delete("/:id", async (c) => {
     );
   }
 
+  entry.abortController?.abort();
   await entry.server?.stop().catch(() => {});
   await entry.sandbox?.destroy().catch(() => {});
   runStore.delete(id);

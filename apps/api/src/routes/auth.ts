@@ -1,5 +1,12 @@
 import { Hono, type Context } from "hono";
-import { clearSession, consumeOAuthState, getSession, saveSession, setOAuthState } from "../infra/session";
+import { getAccountUsageSummary } from "../infra/credits";
+import {
+  clearSession,
+  consumeOAuthState,
+  getSession,
+  saveSession,
+  setOAuthState,
+} from "../infra/session";
 
 export const authRoute = new Hono();
 
@@ -8,6 +15,10 @@ const apiOrigin = () => process.env.API_ORIGIN ?? "http://localhost:4000";
 
 async function authStatusHandler(c: Context) {
   const session = await getSession(c);
+  const usage = session.googleUser
+    ? await getAccountUsageSummary(session.googleUser.email).catch(() => null)
+    : null;
+
   return c.json({
     authenticated: Boolean(session.googleUser),
     user: session.googleUser ?? null,
@@ -15,14 +26,24 @@ async function authStatusHandler(c: Context) {
     githubUser: session.githubUser ?? null,
     supabaseConnected: Boolean(session.supabaseToken),
     googleConfigured: Boolean(process.env.GOOGLE_CLIENT_ID),
+    usage,
   });
 }
 
 authRoute.get("/status", authStatusHandler);
 authRoute.get("/me", authStatusHandler);
 
-authRoute.post("/logout", (c) => {
-  clearSession(c);
+authRoute.get("/usage", async (c) => {
+  const session = await getSession(c);
+  if (!session.googleUser) {
+    return c.json({ error: "Unauthorized" }, 401);
+  }
+  const summary = await getAccountUsageSummary(session.googleUser.email);
+  return c.json(summary);
+});
+
+authRoute.post("/logout", async (c) => {
+  await clearSession(c);
   return c.json({ ok: true });
 });
 
@@ -68,6 +89,7 @@ authRoute.get("/google/callback", async (c) => {
       redirect_uri: redirectUri,
       grant_type: "authorization_code",
     }),
+    signal: AbortSignal.timeout(15_000),
   });
 
   const tokenJson = (await tokenRes.json()) as { access_token?: string };
@@ -77,6 +99,7 @@ authRoute.get("/google/callback", async (c) => {
 
   const userRes = await fetch("https://www.googleapis.com/oauth2/v2/userinfo", {
     headers: { Authorization: `Bearer ${tokenJson.access_token}` },
+    signal: AbortSignal.timeout(15_000),
   });
   const profile = (await userRes.json()) as {
     id?: string;
@@ -136,6 +159,7 @@ authRoute.get("/github/callback", async (c) => {
     method: "POST",
     headers: { Accept: "application/json", "Content-Type": "application/json" },
     body: JSON.stringify({ client_id: clientId, client_secret: clientSecret, code }),
+    signal: AbortSignal.timeout(15_000),
   });
   const tokenJson = (await tokenRes.json()) as { access_token?: string };
   if (!tokenJson.access_token) {
@@ -147,6 +171,7 @@ authRoute.get("/github/callback", async (c) => {
       Authorization: `Bearer ${tokenJson.access_token}`,
       "User-Agent": "next-amber",
     },
+    signal: AbortSignal.timeout(15_000),
   });
   const userJson = (await userRes.json()) as { login?: string };
 
@@ -202,13 +227,25 @@ authRoute.get("/supabase/callback", async (c) => {
       code,
       redirect_uri: redirectUri,
     }),
+    signal: AbortSignal.timeout(15_000),
   });
-  const tokenJson = (await tokenRes.json()) as { access_token?: string };
+  const tokenJson = (await tokenRes.json()) as {
+    access_token?: string;
+    refresh_token?: string;
+    expires_in?: number;
+  };
   if (!tokenJson.access_token) {
     return c.redirect(`${webOrigin()}/dashboard?auth_error=supabase_token`);
   }
 
   const current = await getSession(c);
-  await saveSession(c, { ...current, supabaseToken: tokenJson.access_token });
+  await saveSession(c, {
+    ...current,
+    supabaseToken: tokenJson.access_token,
+    supabaseRefreshToken: tokenJson.refresh_token ?? current.supabaseRefreshToken,
+    supabaseExpiresAt: tokenJson.expires_in
+      ? Date.now() + tokenJson.expires_in * 1000
+      : undefined,
+  });
   return c.redirect(`${webOrigin()}${stateCheck.returnTo ?? "/dashboard"}`);
 });

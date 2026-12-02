@@ -53,10 +53,20 @@ interface ProjectRecord {
   assets?: string[];
   supabaseProjectName?: string;
   githubRepoName?: string;
+  githubVisibility?: "public" | "private";
   repoUrl?: string;
   vercelDeployUrl?: string;
   status: string;
+  creditsUsed?: number;
   createdAt: string;
+  updatedAt?: string;
+}
+
+interface AccountUsageInfo {
+  projectCount: number;
+  maxProjects: number;
+  totalCreditsUsed: number;
+  totalTokensUsed: number;
 }
 
 interface EnvEntry {
@@ -186,12 +196,16 @@ export default function DashboardPage() {
   const router = useRouter();
   const [auth, setAuth] = useState<AuthStatus | null>(null);
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
+  const [quota, setQuota] = useState<{ used: number; max: number }>({ used: 0, max: 5 });
+  const [usage, setUsage] = useState<AccountUsageInfo | null>(null);
+  const [deletingProjectId, setDeletingProjectId] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
 
   // Hero composer state
   const [prompt, setPrompt] = useState("");
   const [requirePlanApproval, setRequirePlanApproval] = useState(true);
   const [requireDbSetup, setRequireDbSetup] = useState(true);
+  const [githubVisibility, setGithubVisibility] = useState<"public" | "private">("public");
   const [optionalName, setOptionalName] = useState("");
   const [envEntries, setEnvEntries] = useState<EnvEntry[]>([]);
   const [assets, setAssets] = useState<AssetUpload[]>([]);
@@ -219,11 +233,36 @@ export default function DashboardPage() {
     try {
       const r = await fetch(`${API_URL}/api/projects`, { credentials: "include" });
       if (r.ok) {
-        const res = (await r.json()) as { projects?: ProjectRecord[] };
-        setProjects(res.projects ?? []);
+        const res = (await r.json()) as {
+          projects?: ProjectRecord[];
+          quota?: { used: number; max: number };
+          usage?: AccountUsageInfo;
+        };
+        const list = res.projects ?? [];
+        setProjects(list);
+        setQuota(res.quota ?? { used: list.length, max: 5 });
+        if (res.usage) setUsage(res.usage);
       }
     } finally {
       setRefreshing(false);
+    }
+  }
+
+  async function handleDeleteProject(projectId: string, projectName: string) {
+    if (!window.confirm(`Delete project "${projectName}" and free 1 of your 5 project slots?`)) {
+      return;
+    }
+    setDeletingProjectId(projectId);
+    try {
+      const res = await fetch(`${API_URL}/api/projects/${projectId}?confirmed=true`, {
+        method: "DELETE",
+        credentials: "include",
+      });
+      if (res.ok) {
+        await loadProjects();
+      }
+    } finally {
+      setDeletingProjectId(null);
     }
   }
 
@@ -322,6 +361,12 @@ export default function DashboardPage() {
 
   async function submitHeroPrompt() {
     setComposerError(null);
+    if (quota.used >= quota.max) {
+      setComposerError(
+        `Project limit reached (${quota.used} / ${quota.max} max projects per account). Delete an existing project below to create a new one.`,
+      );
+      return;
+    }
     const trimmedPrompt = prompt.trim();
     if (trimmedPrompt.length < 3) {
       setComposerError("Tell us what you want to build (at least a few words).");
@@ -348,6 +393,7 @@ export default function DashboardPage() {
           assets: assets.length > 0 ? assets : undefined,
           requirePlanApproval,
           requireDbSetup,
+          githubVisibility,
         }),
       });
 
@@ -422,6 +468,27 @@ export default function DashboardPage() {
             </Link>
 
             <div className="flex items-center gap-2.5">
+              <div
+                title="Usage credits consumed across all runs (informational only)"
+                className="hidden md:flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-white/10 bg-[#0F1115]/80 text-xs text-neutral-300"
+              >
+                <Sparkles className="w-3.5 h-3.5 text-[#FFC900]" />
+                <span>{(usage?.totalCreditsUsed ?? 0).toFixed(2)} credits used</span>
+              </div>
+
+              <div
+                title="Maximum 5 active projects per account"
+                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs ${
+                  quota.used >= quota.max
+                    ? "border-rose-500/40 bg-rose-950/60 text-rose-200"
+                    : "border-white/10 bg-[#0F1115]/80 text-neutral-300"
+                }`}
+              >
+                <span>
+                  {quota.used} / {quota.max} projects
+                </span>
+              </div>
+
               <button
                 type="button"
                 onClick={() => setShowConnectModal(true)}
@@ -613,6 +680,23 @@ export default function DashboardPage() {
                             </span>
                             {requireDbSetup && <Check className="w-3.5 h-3.5 text-[#FFC900]" />}
                           </button>
+                          <button
+                            type="button"
+                            role="menuitemcheckbox"
+                            aria-checked={githubVisibility === "private"}
+                            onClick={() =>
+                              setGithubVisibility((v) => (v === "private" ? "public" : "private"))
+                            }
+                            className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-left text-neutral-200 hover:bg-white/5"
+                          >
+                            <span className="flex items-center gap-2">
+                              <Github className="w-3.5 h-3.5 text-neutral-400" />
+                              <span>Private GitHub Repo</span>
+                            </span>
+                            {githubVisibility === "private" && (
+                              <Check className="w-3.5 h-3.5 text-[#FFC900]" />
+                            )}
+                          </button>
                         </div>
                       )}
 
@@ -753,7 +837,7 @@ export default function DashboardPage() {
             <div className="flex items-center gap-3">
               <h2 className="text-lg font-semibold text-[#F5F3EF]">Your Projects</h2>
               <span className="text-xs px-2 py-0.5 rounded-full bg-[#0F1115] border border-[#1B1E24] text-neutral-400">
-                {projects.length}
+                {quota.used} / {quota.max}
               </span>
             </div>
 
@@ -953,12 +1037,24 @@ export default function DashboardPage() {
                               {proj.name}
                             </h3>
                             <p className="text-xs text-neutral-500">
-                              {formatRelativeTime(proj.createdAt)}
+                              {formatRelativeTime(proj.updatedAt ?? proj.createdAt)} ·{" "}
+                              {(proj.creditsUsed ?? 0).toFixed(2)} cr
                             </p>
                           </div>
                         </div>
                       </div>
                     </Link>
+
+                    <button
+                      type="button"
+                      disabled={deletingProjectId === proj.id}
+                      onClick={() => void handleDeleteProject(proj.id, proj.name)}
+                      title="Delete project to free a slot"
+                      aria-label={`Delete ${proj.name}`}
+                      className="absolute bottom-3 right-1 p-1.5 rounded-md text-neutral-500 hover:text-rose-400 hover:bg-rose-950/40 transition disabled:opacity-40"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
 
                     {/* Sibling GitHub Repo Quick Link (outside <Link> for clean HTML) */}
                     {proj.repoUrl && (

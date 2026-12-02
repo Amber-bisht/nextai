@@ -1,14 +1,20 @@
-import { join, resolve, relative } from "node:path";
+import { existsSync, realpathSync } from "node:fs";
+import { lookup } from "node:dns/promises";
+import { isIP } from "node:net";
+import { basename, dirname, relative, resolve } from "node:path";
 
 /**
- * Deterministic guardrails for agent tool calls and generated code.
- * Enforces path sandboxing, package pinning, anti-legacy Next.js checks,
- * and client-side secret leak detection.
+ * Deterministic guardrails for agent tool calls, uploaded assets, URLs, and generated code.
  */
 
 const PROTECTED_PATHS = new Set([
   "package.json",
   "package-lock.json",
+  ".npmrc",
+  ".yarnrc",
+  ".yarnrc.yml",
+  ".bunfig.toml",
+  ".pnpmfile.cjs",
   "AGENTS.md",
   "next.config.ts",
   "next.config.mjs",
@@ -25,7 +31,7 @@ const PROTECTED_PATHS = new Set([
 
 const ENV_FILE_RE = /^\.env(?:\.(?!example$)[\w.-]+)?$/i;
 
-const PROTECTED_PACKAGES = new Set([
+export const PROTECTED_PACKAGES = new Set([
   "next",
   "react",
   "react-dom",
@@ -45,8 +51,11 @@ const PROTECTED_PACKAGES = new Set([
   "lucide-react",
 ]);
 
-const NPM_NAME_RE = /^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*(@[\w.-]+)?$/i;
+// Strictly require alphanumeric start (no leading '-' CLI flags or '~' shell expansion)
+const NPM_NAME_RE =
+  /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*(?:@[0-9a-zA-Z._^~-]+)?$/;
 const ENV_KEY_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
+const ALLOWED_ASSET_EXT_RE = /\.(png|jpe?g|webp|gif|ico|svg)$/i;
 
 export interface GuardViolation {
   file: string;
@@ -60,9 +69,19 @@ export interface DestructiveIntentResult {
   reason?: string;
 }
 
+function findNearestExistingAncestor(absTarget: string): string | null {
+  let cur = absTarget;
+  while (!existsSync(cur)) {
+    const parent = dirname(cur);
+    if (parent === cur) return null;
+    cur = parent;
+  }
+  return cur;
+}
+
 /**
- * Resolves a relative path inside `sandboxRoot`, throwing if it escapes
- * the sandbox, reads secret `.env*` files, or targets a protected file.
+ * Resolves a relative path inside `sandboxRoot`, blocking traversal, symlinks escaping
+ * `sandboxRoot`, secret `.env*` files, and protected template files.
  */
 export function assertSafePath(
   sandboxRoot: string,
@@ -95,12 +114,41 @@ export function assertSafePath(
     throw new Error(`Guardrail: path traversal blocked ("${relPath}")`);
   }
 
+  // Symlink escape guard on host filesystem when sandboxRoot exists locally
+  if (existsSync(absRoot)) {
+    const realRoot = realpathSync(absRoot);
+    const existing = findNearestExistingAncestor(absTarget);
+    if (existing) {
+      const realExisting = realpathSync(existing);
+      const realRel = relative(realRoot, realExisting).replace(/\\/g, "/");
+      if (realRel.startsWith("..") || realRel.includes("/../")) {
+        throw new Error(`Guardrail: symlink traversal blocked ("${relPath}")`);
+      }
+    }
+  }
+
   const resolvedBase = rel.split("/").pop() ?? rel;
   if (!opts.allowEnvFiles && (ENV_FILE_RE.test(rel) || ENV_FILE_RE.test(resolvedBase))) {
     throw new Error(`Guardrail: access to secret env file "${rel}" is blocked`);
   }
 
   return absTarget;
+}
+
+/**
+ * Normalizes uploaded asset filenames strictly under `public/assets/`.
+ */
+export function sanitizeAssetFilename(rawFilename: string): string {
+  const base = basename(rawFilename.replace(/\\/g, "/")).replace(/[^A-Za-z0-9._-]/g, "_");
+  if (!base || base === "." || base === ".." || base.startsWith(".")) {
+    throw new Error(`Guardrail: invalid asset filename "${rawFilename}"`);
+  }
+  if (!ALLOWED_ASSET_EXT_RE.test(base)) {
+    throw new Error(
+      `Guardrail: unsupported asset extension "${base}". Allowed: png, jpg, jpeg, webp, gif, ico, svg.`,
+    );
+  }
+  return base;
 }
 
 /**
@@ -130,9 +178,76 @@ export function sanitizePromptInput(prompt: string): string {
 
 export function redactConnectionSecrets(text: string): string {
   return text.replace(
-    /\b(postgres(?:ql)?:\/\/[^:\s/]+):([^\s/]+)@([^\s:/]+(?::\d+)?)/gi,
+    /\b(postgres(?:ql)?:\/\/[^:\s/]+):([^\s]+)@([A-Za-z0-9._-]+(?::\d+)?)/gi,
     "$1:***@$3",
   );
+}
+
+function isPrivateOrReservedIp(ip: string): boolean {
+  const kind = isIP(ip);
+  if (kind === 4) {
+    const parts = ip.split(".").map(Number);
+    const [a, b] = parts;
+    if (a === undefined || b === undefined) return true;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true; // link-local / cloud metadata
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+    if (a >= 224) return true; // multicast/reserved
+    return false;
+  }
+  if (kind === 6) {
+    const lower = ip.toLowerCase();
+    if (lower === "::1" || lower === "::" || lower.startsWith("fe80:") || lower.startsWith("fc") || lower.startsWith("fd")) {
+      return true;
+    }
+    if (lower.startsWith("::ffff:")) {
+      return isPrivateOrReservedIp(lower.slice(7));
+    }
+    return false;
+  }
+  return true;
+}
+
+/**
+ * SSRF guard for user-provided custom DATABASE_URL / DIRECT_URL strings.
+ */
+export async function assertSafeExternalPostgresUrl(rawUrl: string): Promise<string> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error("Guardrail: invalid PostgreSQL URL format.");
+  }
+
+  if (parsed.protocol !== "postgres:" && parsed.protocol !== "postgresql:") {
+    throw new Error("Guardrail: URL scheme must be postgres:// or postgresql://.");
+  }
+
+  const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) {
+    throw new Error("Guardrail: private or local database hosts are blocked (SSRF protection).");
+  }
+
+  if (isIP(host)) {
+    if (isPrivateOrReservedIp(host)) {
+      throw new Error("Guardrail: private/loopback/metadata IP addresses are blocked.");
+    }
+    return parsed.toString();
+  }
+
+  const resolved = await lookup(host, { all: true }).catch(() => null);
+  if (!resolved || resolved.length === 0) {
+    throw new Error(`Guardrail: could not resolve database host "${host}".`);
+  }
+  for (const addr of resolved) {
+    if (isPrivateOrReservedIp(addr.address)) {
+      throw new Error("Guardrail: database hostname resolves to a private/reserved IP address.");
+    }
+  }
+
+  return parsed.toString();
 }
 
 const DESTRUCTIVE_INTENT_PATTERNS: Array<{ label: string; re: RegExp }> = [
@@ -160,11 +275,11 @@ export function detectDestructiveIntent(input: string): DestructiveIntentResult 
 }
 
 /**
- * Validates an npm package name and blocks downgrading/modifying pinned core packages.
+ * Validates an npm package name strictly (no leading hyphens/flags, no shell expansion, no pinned downgrades).
  */
 export function assertSafePackage(pkgSpec: string): string {
   const trimmed = pkgSpec.trim();
-  if (!NPM_NAME_RE.test(trimmed)) {
+  if (!trimmed || trimmed.startsWith("-") || trimmed.startsWith("~") || !NPM_NAME_RE.test(trimmed)) {
     throw new Error(`Guardrail: invalid npm package name "${pkgSpec}"`);
   }
 
@@ -202,7 +317,6 @@ function stripLeadingComments(content: string): string {
 
 /**
  * Fast (<50ms) static gate run before `next build` and before pushing to GitHub.
- * Catches legacy Next.js patterns, destructive SQL, and client-side secret leaks deterministically.
  */
 export function scanAntiLegacyAndSecrets(
   files: Array<{ path: string; content: string }>,
@@ -276,6 +390,24 @@ export function scanAntiLegacyAndSecrets(
         rule: "no-destructive-sql",
         message: "Destructive SQL (DROP/TRUNCATE/unguarded DELETE) is blocked unless explicitly confirmed by the user.",
       });
+    }
+
+    // Server-side secret exfiltration guard: prevent reading .env* files or serializing entire process.env
+    if (/\.(ts|tsx|js|jsx)$/.test(norm)) {
+      if (/readFile(?:Sync)?\s*\([^)]*["'`]\.env/i.test(content)) {
+        violations.push({
+          file: norm,
+          rule: "no-env-file-read",
+          message: "Generated application code must never read .env files directly from disk.",
+        });
+      }
+      if (/(?:JSON\.stringify|NextResponse\.json|Response\.json)\s*\(\s*(?:\{[^}]*\.\.\.)?process\.env\b/.test(content)) {
+        violations.push({
+          file: norm,
+          rule: "no-bulk-env-serialization",
+          message: "Never serialize or return process.env directly in HTTP responses.",
+        });
+      }
     }
 
     const isClientFile = /^["']use client["']\s*;?/.test(stripLeadingComments(content));

@@ -1,10 +1,11 @@
 import { Hono } from "hono";
 import { cors } from "hono/cors";
-import { runsRoute } from "./routes/runs";
+import { closePrisma, getPrisma, isDatabaseConfigured } from "./infra/db";
+import { reconcileStaleActiveRuns } from "./infra/runs-store";
 import { authRoute } from "./routes/auth";
-import { supabaseRoute } from "./routes/supabase";
 import { projectsRoute } from "./routes/projects";
-import { getPrisma, isDatabaseConfigured } from "./infra/db";
+import { runsRoute, shutdownAllActiveSandboxes } from "./routes/runs";
+import { supabaseRoute } from "./routes/supabase";
 
 const app = new Hono();
 
@@ -17,6 +18,22 @@ app.use(
     credentials: true,
   }),
 );
+
+// CSRF defense on cookie-authenticated mutations when Origin header is present
+app.use("/api/*", async (c, next) => {
+  const method = c.req.method.toUpperCase();
+  if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
+    const origin = c.req.header("origin");
+    if (origin && origin !== webOrigin) {
+      return c.json({ error: "Forbidden origin" }, 403);
+    }
+    const contentType = c.req.header("content-type");
+    if (contentType && contentType.startsWith("text/plain")) {
+      return c.json({ error: "Unsupported Content-Type" }, 415);
+    }
+  }
+  await next();
+});
 
 app.get("/health", async (c) => {
   let dbOk = false;
@@ -41,6 +58,18 @@ app.route("/api/auth", authRoute);
 app.route("/api/supabase", supabaseRoute);
 app.route("/api/projects", projectsRoute);
 app.route("/api/runs", runsRoute);
+
+// Reconcile any runs left active by a previous crash/restart
+void reconcileStaleActiveRuns().catch(() => {});
+
+async function gracefulShutdown() {
+  await shutdownAllActiveSandboxes().catch(() => {});
+  await closePrisma().catch(() => {});
+  process.exit(0);
+}
+
+process.on("SIGINT", () => void gracefulShutdown());
+process.on("SIGTERM", () => void gracefulShutdown());
 
 const port = Number(process.env.PORT ?? 4000);
 console.log(`[next-amber-api] listening on http://localhost:${port}`);

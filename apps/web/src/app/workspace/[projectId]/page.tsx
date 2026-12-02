@@ -90,12 +90,15 @@ interface ProjectRecord {
   supabaseProjectId?: string;
   supabaseProjectName?: string;
   githubRepoName?: string;
+  githubVisibility?: "public" | "private";
   repoUrl?: string;
   vercelDeployUrl?: string;
+  creditsUsed?: number;
   status: string;
 }
 
 interface RunEvent {
+  id?: string;
   timestamp: string;
   phase: string;
   message: string;
@@ -137,6 +140,7 @@ interface AppSpec {
 interface RunStateSnapshot {
   id: string;
   phase: string;
+  sandboxState?: string;
   envKeys?: string[];
   design?: DesignPreferences;
   assets?: string[];
@@ -151,7 +155,14 @@ interface RunStateSnapshot {
   pendingConfirmation?: PendingConfirmation;
   previewUrl?: string;
   error?: string;
+  creditsUsed?: number;
+  totalTokens?: number;
   events?: RunEvent[];
+  snapshot?: {
+    fileCount: number;
+    pushedToGithub: boolean;
+    githubRepoUrl?: string;
+  };
 }
 
 const PALETTE_PRESETS = [
@@ -184,9 +195,27 @@ const PAUSE_PHASES = new Set([
 ]);
 
 function generateStrongDbPassword(): string {
-  const random = Math.random().toString(36).slice(2, 10);
-  const stamp = Date.now().toString(36).slice(-4);
-  return `Na_${random}${stamp}9!`;
+  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*";
+  const bytes = new Uint8Array(18);
+  window.crypto.getRandomValues(bytes);
+  return `Na_${Array.from(bytes, (b) => alphabet[b % alphabet.length]).join("")}9!`;
+}
+
+function eventKey(evt: RunEvent): string {
+  return evt.id || `${evt.timestamp}|${evt.phase}|${evt.message}`;
+}
+
+function mergeEventsDedup(prev: RunEvent[], incoming: RunEvent[]): RunEvent[] {
+  const seen = new Set(prev.map(eventKey));
+  const next = [...prev];
+  for (const evt of incoming) {
+    const k = eventKey(evt);
+    if (!seen.has(k)) {
+      seen.add(k);
+      next.push(evt);
+    }
+  }
+  return next;
 }
 
 export default function WorkspacePage() {
@@ -279,13 +308,13 @@ export default function WorkspacePage() {
     const snap = (await res.json()) as RunStateSnapshot;
     setRunState(snap);
     setCurrentPhase(snap.phase);
-    if (snap.previewUrl) setPreviewUrl(snap.previewUrl);
+    setPreviewUrl(snap.previewUrl ?? null);
     if (snap.appSpec) setEditedPlan(snap.appSpec);
     if (snap.design) {
       setClarifyDesign((prev) => ({ ...prev, ...snap.design }));
     }
     if (snap.events && snap.events.length > 0) {
-      setEvents((prev) => (prev.length >= snap.events!.length ? prev : snap.events!));
+      setEvents((prev) => mergeEventsDedup(prev, snap.events!));
     }
 
     if (snap.phase === "AWAITING_DB_SETUP") {
@@ -301,21 +330,21 @@ export default function WorkspacePage() {
           if (!next[q.id] && (q.defaultValue || q.options?.[0])) {
             next[q.id] = q.defaultValue ?? q.options?.[0] ?? "";
           }
-          if (q.id === "site_name" && !clarifySiteName && q.defaultValue) {
-            setClarifySiteName(q.defaultValue);
+          if (q.id === "site_name" && q.defaultValue) {
+            setClarifySiteName((cur) => cur || q.defaultValue || "");
           }
         }
         return next;
       });
     }
 
-    if (snap.phase === "READY") {
+    if (snap.phase === "READY" || snap.snapshot) {
       fetch(`${API_URL}/api/runs/${runId}/files`, { credentials: "include" })
         .then((r) => (r.ok ? r.json() : { files: [] }))
         .then((fRes: { files?: string[] }) => setFiles(fRes.files ?? []))
         .catch(() => {});
     }
-  }, [clarifySiteName]);
+  }, []);
 
   const openRunEventStream = useCallback(
     (runId: string) => {
@@ -328,7 +357,7 @@ export default function WorkspacePage() {
       const onEvt = (e: MessageEvent) => {
         const parsed = JSON.parse(e.data) as RunEvent;
         setCurrentPhase(parsed.phase);
-        setEvents((prev) => [...prev, parsed]);
+        setEvents((prev) => mergeEventsDedup(prev, [parsed]));
         if (PAUSE_PHASES.has(parsed.phase)) {
           void syncRunState(runId);
         }
@@ -578,7 +607,7 @@ export default function WorkspacePage() {
           confirmationPhrase: confirmPhrase.trim(),
         }),
       });
-      const data = (await res.json()) as { error?: string };
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
       if (!res.ok) {
         setActionError(data.error ?? "Confirmation failed");
         return;
@@ -586,8 +615,29 @@ export default function WorkspacePage() {
       setConfirmPhrase("");
       openRunEventStream(project.runId);
       await syncRunState(project.runId);
+    } catch {
+      setActionError("Network error while confirming operation.");
     } finally {
       setSubmittingConfirm(false);
+    }
+  }
+
+  async function handleCancelRun() {
+    if (!project) return;
+    setActionError(null);
+    try {
+      const res = await fetch(`${API_URL}/api/runs/${project.runId}/cancel`, {
+        method: "POST",
+        credentials: "include",
+      });
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        setActionError(data.error ?? "Could not cancel run.");
+        return;
+      }
+      await syncRunState(project.runId);
+    } catch {
+      setActionError("Network error while cancelling run.");
     }
   }
 
@@ -656,7 +706,7 @@ export default function WorkspacePage() {
         }),
       });
 
-      const data = (await res.json()) as { error?: string };
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
       if (!res.ok) {
         setActionError(data.error ?? "Failed to resume build with answers");
         return;
@@ -664,6 +714,8 @@ export default function WorkspacePage() {
 
       openRunEventStream(project.runId);
       await Promise.all([refreshProjectMeta(project.id), syncRunState(project.runId)]);
+    } catch {
+      setActionError("Network error submitting answers.");
     } finally {
       setSubmittingClarify(false);
     }
@@ -683,13 +735,15 @@ export default function WorkspacePage() {
           appSpec: approved ? (editedPlan ?? undefined) : undefined,
         }),
       });
-      const data = (await res.json()) as { error?: string };
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
       if (!res.ok) {
         setActionError(data.error ?? "Failed to approve plan");
         return;
       }
       openRunEventStream(project.runId);
       await syncRunState(project.runId);
+    } catch {
+      setActionError("Network error while approving plan.");
     } finally {
       setSubmittingPlan(false);
     }
@@ -707,13 +761,15 @@ export default function WorkspacePage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ feedback: planFeedback.trim() }),
       });
-      const data = (await res.json()) as { error?: string };
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
       if (!res.ok) {
         setActionError(data.error ?? "Failed to revise plan");
         return;
       }
       setPlanFeedback("");
       openRunEventStream(project.runId);
+    } catch {
+      setActionError("Network error while revising plan.");
     } finally {
       setReplanning(false);
     }
@@ -730,7 +786,7 @@ export default function WorkspacePage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ prompt: followUpPrompt.trim() }),
       });
-      const data = (await res.json()) as { error?: string };
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
       if (!res.ok) {
         setActionError(data.error ?? "Follow-up request failed");
         return;
@@ -742,6 +798,8 @@ export default function WorkspacePage() {
       setClarifyAssets([]);
       setCurrentPhase("PREFLIGHT");
       openRunEventStream(project.runId);
+    } catch {
+      setActionError("Network error submitting follow-up change.");
     } finally {
       setIterating(false);
     }
@@ -758,11 +816,13 @@ export default function WorkspacePage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ allowDestructive: false }),
       });
-      const data = (await res.json()) as { ok?: boolean; error?: string };
+      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
       if (!res.ok) {
         setActionError(data.error ?? "Migration failed");
       }
       await syncRunState(project.runId);
+    } catch {
+      setActionError("Network error running Prisma schema push.");
     } finally {
       setMigrating(false);
     }
@@ -779,9 +839,10 @@ export default function WorkspacePage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           repoName: exportRepoName.trim() || project.githubRepoName,
+          visibility: project.githubVisibility,
         }),
       });
-      const data = (await res.json()) as {
+      const data = (await res.json().catch(() => ({}))) as {
         repoUrl?: string;
         vercelDeployUrl?: string;
         error?: string;
@@ -802,6 +863,8 @@ export default function WorkspacePage() {
       );
       setPreviewUrl(null);
       setShowExportModal(false);
+    } catch {
+      setExportError("Network error while exporting to GitHub.");
     } finally {
       setPublishing(false);
     }
@@ -814,8 +877,22 @@ export default function WorkspacePage() {
     currentPhase === "AWAITING_CLARIFICATION" ||
     currentPhase === "AWAITING_PLAN_APPROVAL";
 
-  const canFollowUp = currentPhase === "READY" || currentPhase === "FAILED";
+  const isActiveBuild =
+    currentPhase === "QUEUED" ||
+    currentPhase === "PREFLIGHT" ||
+    currentPhase === "PLAN" ||
+    currentPhase === "PROVISION_DB" ||
+    currentPhase === "BOOT_SANDBOX" ||
+    currentPhase === "GENERATE_CODE" ||
+    currentPhase === "GATE_CHECK" ||
+    currentPhase === "REPAIR";
+
+  const hasWorkspaceSource = Boolean(
+    previewUrl || runState?.sandboxState === "RUNNING" || runState?.snapshot,
+  );
+  const canFollowUp = (currentPhase === "READY" || currentPhase === "FAILED") && hasWorkspaceSource;
   const canExportGithub = Boolean(project?.runId && !project?.repoUrl && currentPhase === "READY");
+  const displayCredits = runState?.creditsUsed ?? project?.creditsUsed ?? 0;
 
   return (
     <div className="min-h-screen bg-[#08090B] text-[#F5F3EF] flex flex-col">
@@ -839,6 +916,24 @@ export default function WorkspacePage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <span
+            title="Usage credits consumed on this run (informational only)"
+            className="text-xs px-2.5 py-1 rounded-md border border-[#1B1E24] bg-[#0F1115] text-neutral-300 flex items-center gap-1"
+          >
+            <Sparkles className="w-3 h-3 text-[#FFC900]" />
+            {displayCredits.toFixed(2)} cr
+          </span>
+
+          {isActiveBuild && (
+            <button
+              type="button"
+              onClick={() => void handleCancelRun()}
+              className="text-xs px-2.5 py-1 rounded-md border border-rose-500/40 bg-rose-500/10 text-rose-300 hover:bg-rose-500/20 transition"
+            >
+              Cancel
+            </button>
+          )}
+
           <span
             className={`text-xs px-2.5 py-1 rounded-md border ${
               currentPhase === "READY"
@@ -1632,11 +1727,12 @@ export default function WorkspacePage() {
             <div className="m-6 rounded-xl border border-[#FFC900]/40 bg-[#0F1115] p-6 space-y-3">
               <div className="flex items-center gap-2 text-emerald-400 text-sm font-semibold">
                 <CheckCircle2 className="w-4 h-4" />
-                Exported to Your GitHub! Sandbox Cleaned Up.
+                Exported to Your GitHub! Idle VM Snapshot Saved.
               </div>
               <p className="text-xs text-neutral-400">
                 Your generated Next.js 16 + Prisma + Supabase code is safely pushed to your own
-                repository. Click Deploy on Vercel whenever you want to ship live.
+                repository. Click Deploy on Vercel whenever you want to ship live, or switch to the
+                Generated Code tab to inspect files.
               </p>
               <div className="flex flex-wrap gap-3 pt-1">
                 <a
@@ -1669,6 +1765,7 @@ export default function WorkspacePage() {
                 <iframe
                   src={previewUrl}
                   title="Live Next.js Preview"
+                  sandbox="allow-scripts allow-forms allow-popups allow-same-origin"
                   className="w-full h-full border-0 bg-white"
                 />
               ) : (
@@ -1677,6 +1774,8 @@ export default function WorkspacePage() {
                     <XCircle className="w-8 h-8 text-rose-400" />
                   ) : isWaitingHuman ? (
                     <HelpCircle className="w-8 h-8 text-[#FFC900]" />
+                  ) : runState?.sandboxState === "DESTROYED" ? (
+                    <CheckCircle2 className="w-8 h-8 text-emerald-400" />
                   ) : (
                     <Loader2 className="w-8 h-8 text-[#FFC900] animate-spin" />
                   )}
@@ -1689,13 +1788,16 @@ export default function WorkspacePage() {
                           ? "Answer brand and domain questions on the left..."
                           : currentPhase === "AWAITING_CONFIRMATION"
                             ? "Confirm destructive operation on the left..."
-                            : currentPhase === "FAILED"
-                              ? "Run failed — check harness logs on the left"
-                              : "Building and verifying your Next.js 16 + Prisma + Supabase app..."}
+                            : runState?.sandboxState === "DESTROYED" && runState?.snapshot
+                              ? "Idle sandbox destroyed after saving snapshot & pushing backup."
+                              : currentPhase === "FAILED"
+                                ? "Run failed — check harness logs on the left"
+                                : "Building and verifying your Next.js 16 + Prisma + Supabase app..."}
                   </p>
                   <p className="text-xs text-neutral-500 max-w-md">
-                    Every app uses server-side Prisma + direct/pooler Postgres queries plus TypeScript,
-                    ESLint, Next.js build, and live SSR health checks.
+                    {runState?.sandboxState === "DESTROYED" && runState?.snapshot
+                      ? "Inspect files in the Code tab, export to GitHub, or send a follow-up prompt below to rehydrate a fresh 2 GB microVM."
+                      : "Every app uses server-side Prisma + Postgres queries plus TypeScript, Next.js build, and Gate 2 runtime verification."}
                   </p>
                 </div>
               )}

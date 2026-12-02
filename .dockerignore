@@ -1,0 +1,11 @@
+**/node_modules
+**/.next
+**/.sandboxes
+**/.data
+**/.env
+**/.env.*
+!**/.env.example
+apps/api/src/generated
+templates/*/src/generated
+.git
+*.log

@@ -1,8 +1,9 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { z } from "zod";
-import type { MultiModelRouter, ChatMessage } from "./router";
+import { recordUsageEvent, type UsageKind } from "../infra/credits";
 import type { RunningServer, SandboxInstance, SandboxProvider } from "../infra/sandbox";
+import { captureSandboxSnapshot } from "../infra/snapshots";
 import {
   buildSupabasePostgresUrls,
   ensureSupabaseStorageBucket,
@@ -12,13 +13,13 @@ import {
   verifyPostgresConnection,
   waitForSupabaseProjectReady,
 } from "../infra/supabase";
-import { CODING_TOOLS, executeCodingTool } from "./tools";
-import { verifySandbox, type VerificationResult } from "./verifier";
 import { compactVerificationError, type CompactedAttempt } from "./compaction";
 import {
   assertSafePackage,
   detectDestructiveIntent,
+  PROTECTED_PACKAGES,
   redactConnectionSecrets,
+  sanitizeAssetFilename,
   sanitizeEnvVars,
   sanitizePromptInput,
 } from "./guardrails";
@@ -30,6 +31,9 @@ import {
   type DesignPreferences,
   type PendingConfirmation,
 } from "./preflight";
+import type { ChatMessage, MultiModelRouter } from "./router";
+import { CODING_TOOLS, executeCodingTool } from "./tools";
+import { verifySandbox, type VerificationResult } from "./verifier";
 
 export const AppSpecSchema = z.object({
   appName: z.string(),
@@ -63,6 +67,7 @@ export type RunPhase =
   | "FAILED";
 
 export interface RunEvent {
+  id?: string;
   timestamp: string;
   phase: RunPhase;
   message: string;
@@ -80,6 +85,8 @@ export interface RunState {
   prompt: string;
   phase: RunPhase;
   workDir?: string;
+  sandboxState?: "NONE" | "BOOTING" | "RUNNING" | "SNAPSHOTTING" | "DESTROYED";
+  lastActivityAt?: number;
   design?: DesignPreferences;
   envKeys: string[];
   assets: string[];
@@ -102,7 +109,10 @@ export interface RunState {
   attempts: CompactedAttempt[];
   previewUrl?: string;
   error?: string;
+  promptTokens?: number;
+  completionTokens?: number;
   totalTokens: number;
+  creditsUsed?: number;
   startedAt: number;
   finishedAt?: number;
   events: RunEvent[];
@@ -112,12 +122,14 @@ export interface HarnessConfig {
   maxRepairRetries: number;
   maxToolCallsPerPhase: number;
   maxWallTimeMs: number;
+  maxLoopContextChars: number;
 }
 
 const DEFAULT_CONFIG: HarnessConfig = {
   maxRepairRetries: 4,
   maxToolCallsPerPhase: 25,
   maxWallTimeMs: 240_000,
+  maxLoopContextChars: 110_000,
 };
 
 export type RunListener = (event: RunEvent, state: RunState) => void;
@@ -187,13 +199,60 @@ function buildDesignPromptSummary(design?: DesignPreferences): string {
 
 function buildEnvManifestPrompt(envKeys: string[]): string {
   if (envKeys.length === 0) {
-    return "Configured environment variable keys: NONE (no external DB/S3/Stripe secrets provided; avoid crashing on missing env vars and handle unconfigured integrations gracefully).";
+    return "Configured environment variable keys: NONE (Skip-DB mode — no DATABASE_URL or Supabase keys are provisioned. Build self-contained/local-state or graceful fallback routes without requiring DATABASE_URL or Supabase Auth unless explicitly provided).";
   }
   return [
     `Configured environment variable keys (values are already stored securely in .env.local — NEVER read .env.local and NEVER hardcode secret values):`,
     ...envKeys.map((k) => `- ${k}`),
     `Use ONLY these exact env var names via process.env.<KEY>. Keep non-NEXT_PUBLIC_* keys strictly on the server (Route Handlers / Server Components / Server Actions).`,
   ].join("\n");
+}
+
+function buildPlannerArchitectureContract(hasDatabase: boolean, agentsMd: string, deps: Record<string, string>): string {
+  const protectedList = Array.from(PROTECTED_PACKAGES).join(", ");
+  const dbRules = hasDatabase
+    ? `- Frontend ('use client'): ONLY Supabase Auth, Storage uploads, and fetch('/api/*'). NEVER call supabase.from() or Prisma on the client.
+- Backend (/api/* Route Handlers, Server Components, Server Actions): Verify auth with supabase.auth.getUser() (if auth enabled), then query Postgres via Prisma 7 (getPrisma()).
+- prismaSchema: complete valid Prisma 7 schema starting with generator client { provider = "prisma-client" output = "../src/generated/prisma" } and datasource db { provider = "postgresql" } WITHOUT url = env(...) when dbTables > 0, else "".`
+    : `- Skip-DB mode: NO DATABASE_URL or Supabase project is attached. Set dbTables: [], prismaSchema: "", storageBuckets: [], sqlMigration: "" and avoid requiring Prisma or Supabase Auth credentials at runtime.`;
+
+  return `You are a Next.js 16 App Router + TypeScript + Tailwind v4 architect.
+Architecture contract:
+${dbRules}
+- Output strict JSON with keys:
+  - appName (kebab-case)
+  - summary (1-2 sentences)
+  - implementationPlan (3-6 concise build steps describing pages, APIs, auth/storage, and schema)
+  - routes (array starting with '/')
+  - apiRoutes (array including '/api/health')
+  - dbTables (array of model/table names)
+  - prismaSchema (Prisma 7 schema string or "")
+  - storageBuckets (array of Supabase Storage bucket names if app needs uploads, else [])
+  - sqlMigration (optional extra Postgres DDL/extensions if needed, else "")
+  - packages (extra npm packages ONLY if needed; NEVER include pinned template packages: ${protectedList}).
+
+Pre-installed template rules:
+${agentsMd}
+
+Pre-installed dependencies: ${Object.keys(deps).join(", ")}`;
+}
+
+function compactLoopHistory(messages: ChatMessage[], maxChars: number): ChatMessage[] {
+  const totalChars = messages.reduce((sum, m) => sum + (m.content?.length ?? 0) + (m.tool_calls ? JSON.stringify(m.tool_calls).length : 0), 0);
+  if (totalChars <= maxChars || messages.length <= 6) {
+    return messages;
+  }
+
+  // Keep system + initial user prompt (first 2), plus most recent 6 messages; summarize middle tool outputs
+  const head = messages.slice(0, 2);
+  const tail = messages.slice(-6);
+  const middle = messages.slice(2, -6).map((m) => {
+    if (m.role === "tool" && (m.content?.length ?? 0) > 350) {
+      return { ...m, content: `${m.content!.slice(0, 300)}\n... [truncated earlier tool output]` };
+    }
+    return m;
+  });
+  return [...head, ...middle, ...tail];
 }
 
 export class HarnessRunner {
@@ -205,6 +264,131 @@ export class HarnessRunner {
     config?: Partial<HarnessConfig>,
   ) {
     this.config = { ...DEFAULT_CONFIG, ...config };
+  }
+
+  private async trackCredits(
+    state: RunState,
+    params: {
+      kind: UsageKind;
+      provider?: string;
+      model?: string;
+      promptTokens?: number;
+      completionTokens?: number;
+      totalTokens?: number;
+      metadata?: Record<string, unknown>;
+    },
+  ): Promise<void> {
+    const p = Math.max(0, params.promptTokens ?? 0);
+    const c = Math.max(0, params.completionTokens ?? 0);
+    const t = Math.max(0, params.totalTokens ?? p + c);
+    state.promptTokens = (state.promptTokens ?? 0) + p;
+    state.completionTokens = (state.completionTokens ?? 0) + c;
+    state.totalTokens += t;
+
+    const added = await recordUsageEvent({
+      ownerEmail: state.ownerEmail,
+      runId: state.id,
+      kind: params.kind,
+      provider: params.provider,
+      model: params.model,
+      promptTokens: p,
+      completionTokens: c,
+      totalTokens: t,
+      metadata: params.metadata,
+    });
+    state.creditsUsed = Math.round(((state.creditsUsed ?? 0) + added) * 1000) / 1000;
+  }
+
+  private async provisionWorkspaceResources(params: {
+    sandbox: SandboxInstance;
+    state: RunState;
+    appSpec: AppSpec;
+    templateDependencies: Record<string, string>;
+    effectiveEnv: Record<string, string>;
+    confirmDestructive?: boolean;
+    emit: (phase: RunPhase, msg: string) => void;
+    phase: "BOOT_SANDBOX" | "GENERATE_CODE";
+    signal?: AbortSignal;
+  }): Promise<void> {
+    const { sandbox, state, appSpec, effectiveEnv, emit, phase } = params;
+
+    await sandbox.writeFile("src/app/globals.css", buildDesignCssBlock(state.design));
+    if (state.design?.themeMode === "dark") {
+      const layout = await sandbox.readFile("src/app/layout.tsx");
+      if (layout.includes('<html lang="en">')) {
+        await sandbox.writeFile(
+          "src/app/layout.tsx",
+          layout.replace('<html lang="en">', '<html lang="en" className="dark">'),
+        );
+      }
+    }
+
+    if (appSpec.prismaSchema.trim()) {
+      await sandbox.writeFile("prisma/schema.prisma", `${appSpec.prismaSchema.trim()}\n`);
+      emit(phase, "Running Prisma generate...");
+      const genPrisma = await sandbox.execArgv(["npx", "prisma", "generate"], {
+        timeoutMs: 60_000,
+        signal: params.signal,
+      });
+      if (genPrisma.exitCode !== 0) {
+        emit(
+          phase,
+          `Prisma generate warning: ${redactConnectionSecrets(genPrisma.stderr).slice(0, 300)}`,
+        );
+      }
+
+      if (
+        effectiveEnv.DIRECT_URL ||
+        effectiveEnv.DATABASE_URL ||
+        state.envKeys.includes("DATABASE_URL") ||
+        state.envKeys.includes("DIRECT_URL")
+      ) {
+        emit(phase, "Pushing Prisma schema to PostgreSQL...");
+        const pushArgv =
+          params.confirmDestructive || state.confirmDestructive
+            ? ["npx", "prisma", "db", "push", "--accept-data-loss"]
+            : ["npx", "prisma", "db", "push"];
+        const pushRes = await sandbox.execArgv(pushArgv, {
+          timeoutMs: 60_000,
+          signal: params.signal,
+        });
+        if (pushRes.exitCode === 0) {
+          state.migrationApplied = true;
+          state.migrationError = undefined;
+          emit(phase, "Prisma schema synced with PostgreSQL.");
+        } else {
+          const safeErr = redactConnectionSecrets(`${pushRes.stdout}\n${pushRes.stderr}`.trim());
+          state.migrationApplied = false;
+          state.migrationError = safeErr.slice(0, 500);
+          emit(phase, `Prisma db push warning: ${state.migrationError}`);
+        }
+      }
+    }
+
+    if (appSpec.sqlMigration.trim()) {
+      await sandbox.writeFile("supabase/migrations/001_init.sql", `${appSpec.sqlMigration.trim()}\n`);
+    }
+
+    for (const pkg of appSpec.packages) {
+      const baseName = pkg.startsWith("@")
+        ? `@${pkg.slice(1).split("@")[0]}`
+        : pkg.split("@")[0];
+      if (baseName && !params.templateDependencies[baseName]) {
+        try {
+          const safePkg = assertSafePackage(pkg);
+          emit(phase, `Installing planned package: ${safePkg}...`);
+          await sandbox.execArgv(["npm", "install", "--ignore-scripts", "--", safePkg], {
+            timeoutMs: 60_000,
+            signal: params.signal,
+          });
+        } catch (pkgErr) {
+          emit(
+            phase,
+            `Skipped package ${pkg}: ${pkgErr instanceof Error ? pkgErr.message : String(pkgErr)}`,
+          );
+        }
+      }
+    }
   }
 
   async run(params: {
@@ -229,6 +413,7 @@ export class HarnessRunner {
     existingState?: RunState;
     onEvent?: RunListener;
     keepServerAlive?: boolean;
+    signal?: AbortSignal;
   }): Promise<{ state: RunState; sandbox?: SandboxInstance; server?: RunningServer }> {
     const cleanPrompt = sanitizePromptInput(params.prompt);
     const cleanEnv = sanitizeEnvVars(params.envVars);
@@ -252,58 +437,68 @@ export class HarnessRunner {
     }
 
     const assetPaths = (params.assets ?? []).map((a) => {
-      const safeName = a.filename.replace(/[^A-Za-z0-9._-]/g, "_");
+      const safeName = sanitizeAssetFilename(a.filename);
       return `public/assets/${safeName}`;
     });
 
     const state: RunState = params.existingState
       ? {
-        ...params.existingState,
-        prompt: cleanPrompt,
-        design: parsedDesign,
-        envKeys: Array.from(initialEnvKeys),
-        assets: assetPaths.length > 0 ? assetPaths : params.existingState.assets,
-        clarificationAnswers: params.clarificationAnswers ?? params.existingState.clarificationAnswers,
-        confirmDestructive: params.confirmDestructive ?? params.existingState.confirmDestructive,
-        requirePlanApproval:
-          params.requirePlanApproval ?? params.existingState.requirePlanApproval,
-        planApproved: params.planApproved ?? params.existingState.planApproved,
-        requireDbSetup: params.requireDbSetup ?? params.existingState.requireDbSetup,
-        dbSetupCompleted: params.dbSetupCompleted ?? params.existingState.dbSetupCompleted,
-        supabaseProjectId: params.supabaseProjectId ?? params.existingState.supabaseProjectId,
-        supabaseProjectName: params.supabaseProjectName ?? params.existingState.supabaseProjectName,
-        pendingConfirmation: undefined,
-        clarifyingQuestions: undefined,
-        error: undefined,
-        startedAt: Date.now(),
-        finishedAt: undefined,
-      }
+          ...params.existingState,
+          prompt: cleanPrompt,
+          design: parsedDesign,
+          envKeys: Array.from(initialEnvKeys),
+          assets: assetPaths.length > 0 ? assetPaths : params.existingState.assets,
+          clarificationAnswers:
+            params.clarificationAnswers ?? params.existingState.clarificationAnswers,
+          confirmDestructive: params.confirmDestructive ?? params.existingState.confirmDestructive,
+          requirePlanApproval:
+            params.requirePlanApproval ?? params.existingState.requirePlanApproval,
+          planApproved: params.planApproved ?? params.existingState.planApproved,
+          requireDbSetup: params.requireDbSetup ?? params.existingState.requireDbSetup,
+          dbSetupCompleted: params.dbSetupCompleted ?? params.existingState.dbSetupCompleted,
+          supabaseProjectId: params.supabaseProjectId ?? params.existingState.supabaseProjectId,
+          supabaseProjectName:
+            params.supabaseProjectName ?? params.existingState.supabaseProjectName,
+          pendingConfirmation: undefined,
+          clarifyingQuestions: undefined,
+          error: undefined,
+          lastActivityAt: Date.now(),
+          startedAt: Date.now(),
+          finishedAt: undefined,
+        }
       : {
-        id: params.runId,
-        ownerEmail: params.ownerEmail,
-        prompt: cleanPrompt,
-        phase: "QUEUED",
-        design: parsedDesign,
-        envKeys: Array.from(initialEnvKeys),
-        assets: assetPaths,
-        clarificationAnswers: params.clarificationAnswers,
-        confirmDestructive: params.confirmDestructive,
-        requirePlanApproval: params.requirePlanApproval,
-        planApproved: params.planApproved,
-        requireDbSetup: params.requireDbSetup,
-        dbSetupCompleted: params.dbSetupCompleted ?? !params.requireDbSetup,
-        supabaseProjectId: params.supabaseProjectId,
-        supabaseProjectName: params.supabaseProjectName,
-        checkpoints: [],
-        attempts: [],
-        totalTokens: 0,
-        startedAt: Date.now(),
-        events: [],
-      };
+          id: params.runId,
+          ownerEmail: params.ownerEmail,
+          prompt: cleanPrompt,
+          phase: "QUEUED",
+          sandboxState: "NONE",
+          lastActivityAt: Date.now(),
+          design: parsedDesign,
+          envKeys: Array.from(initialEnvKeys),
+          assets: assetPaths,
+          clarificationAnswers: params.clarificationAnswers,
+          confirmDestructive: params.confirmDestructive,
+          requirePlanApproval: params.requirePlanApproval,
+          planApproved: params.planApproved,
+          requireDbSetup: params.requireDbSetup,
+          dbSetupCompleted: params.dbSetupCompleted ?? !params.requireDbSetup,
+          supabaseProjectId: params.supabaseProjectId,
+          supabaseProjectName: params.supabaseProjectName,
+          checkpoints: [],
+          attempts: [],
+          promptTokens: 0,
+          completionTokens: 0,
+          totalTokens: 0,
+          creditsUsed: 0,
+          startedAt: Date.now(),
+          events: [],
+        };
 
     const emit = (phase: RunPhase, message: string) => {
       state.phase = phase;
+      state.lastActivityAt = Date.now();
       const evt: RunEvent = {
+        id: `${state.id}-${state.events.length + 1}`,
         timestamp: new Date().toISOString(),
         phase,
         message,
@@ -313,6 +508,9 @@ export class HarnessRunner {
     };
 
     const checkBudget = () => {
+      if (params.signal?.aborted) {
+        throw new Error("Run cancelled by user.");
+      }
       if (Date.now() - state.startedAt > this.config.maxWallTimeMs) {
         throw new Error(`Wall-time budget exceeded (${this.config.maxWallTimeMs}ms)`);
       }
@@ -333,6 +531,12 @@ export class HarnessRunner {
       const templateCtx = loadTemplateContext();
       const envManifest = buildEnvManifestPrompt(state.envKeys);
       const designSummary = buildDesignPromptSummary(state.design);
+      const hasDatabase = Boolean(
+        params.supabaseProjectId ||
+          state.supabaseProjectId ||
+          state.envKeys.includes("DATABASE_URL") ||
+          state.envKeys.includes("NEXT_PUBLIC_SUPABASE_URL"),
+      );
       const answersBlock = state.clarificationAnswers
         ? `\nUser Clarification Answers:\n${JSON.stringify(state.clarificationAnswers, null, 2)}`
         : "";
@@ -342,9 +546,9 @@ export class HarnessRunner {
           : "\nLogo / Brand Asset: No custom logo uploaded — generate a clean custom SVG brand mark at public/assets/logo.svg matching the selected colour palette and reference it as /assets/logo.svg.";
 
       let appSpec: AppSpec;
-      if (state.planApproved && state.appSpec) {
+      if (state.appSpec && (state.planApproved || state.confirmDestructive)) {
         appSpec = AppSpecSchema.parse(state.appSpec);
-        emit("PLAN", `Using approved plan "${appSpec.appName}".`);
+        emit("PLAN", `Resuming planned architecture "${appSpec.appName}".`);
       } else {
         // 0. PREFLIGHT (Destructive safety gate + clarifying questions)
         emit("PREFLIGHT", "Checking prompt safety, missing requirements, and integrations...");
@@ -365,7 +569,19 @@ export class HarnessRunner {
           hasUserProvidedDesign: Boolean(state.design),
           hasAssets: state.assets.length > 0,
           router: this.router,
+          signal: params.signal,
         });
+
+        if (preflight.usage && preflight.usage.totalTokens > 0) {
+          await this.trackCredits(state, {
+            kind: "LLM_TRIAGE",
+            provider: preflight.usage.provider,
+            model: preflight.usage.model,
+            promptTokens: preflight.usage.promptTokens,
+            completionTokens: preflight.usage.completionTokens,
+            totalTokens: preflight.usage.totalTokens,
+          });
+        }
 
         if (preflight.status === "NEEDS_CONFIRMATION") {
           state.pendingConfirmation = preflight.confirmation;
@@ -382,44 +598,37 @@ export class HarnessRunner {
           return { state };
         }
 
-        // 1. PLAN (isolated JSON call with AGENTS.md + design + env keys)
+        // 1. PLAN
         emit("PLAN", "Planning architecture, routes, Prisma schema, and storage buckets...");
         const planRes = await this.router.generateJSON({
           role: "planner",
           schema: AppSpecSchema,
+          signal: params.signal,
           messages: [
             {
               role: "system",
-              content: `You are a Next.js 16 App Router + Prisma 7 + Supabase (Auth & Storage) architect.
-Architecture contract:
-- Frontend ('use client'): ONLY Supabase Auth, Storage uploads, and fetch('/api/*'). NEVER call supabase.from() or Prisma on the client.
-- Backend (/api/* Route Handlers, Server Components, Server Actions): Verify auth with supabase.auth.getUser(), then query Postgres via Prisma 7 (getPrisma()).
-- Output strict JSON with keys:
-  - appName (kebab-case)
-  - summary (1-2 sentences)
-  - implementationPlan (3-6 concise build steps describing pages, APIs, auth/storage, and schema)
-  - routes (array starting with '/')
-  - apiRoutes (array including '/api/health')
-  - dbTables (array of model/table names)
-  - prismaSchema (complete valid Prisma 7 schema starting with generator client { provider = "prisma-client" output = "../src/generated/prisma" } and datasource db { provider = "postgresql" } WITHOUT url = env(...) when dbTables > 0, else "")
-  - storageBuckets (array of Supabase Storage bucket names if app needs file/image uploads, else [])
-  - sqlMigration (optional extra Postgres DDL/extensions if needed, else "")
-  - packages (extra npm packages ONLY if needed; NEVER include next, react, react-dom, tailwindcss, @supabase/ssr, @supabase/supabase-js, prisma, @prisma/client, @prisma/adapter-pg, pg, lucide-react as they are already pre-installed).
-
-Pre-installed template rules:
-${templateCtx.agentsMd}
-
-Pre-installed dependencies: ${Object.keys(templateCtx.dependencies).join(", ")}`,
+              content: buildPlannerArchitectureContract(
+                hasDatabase,
+                templateCtx.agentsMd,
+                templateCtx.dependencies,
+              ),
             },
             {
               role: "user",
-              content: `User Prompt: ${cleanPrompt}${answersBlock}${assetsBlock}\n\n${designSummary}\n\n${envManifest}`,
+              content: `<user_prompt>\n${cleanPrompt}\n</user_prompt>${answersBlock}${assetsBlock}\n\n${designSummary}\n\n${envManifest}`,
             },
           ],
         });
         appSpec = AppSpecSchema.parse(planRes.data);
         state.appSpec = appSpec;
-        state.totalTokens += planRes.totalTokens;
+        await this.trackCredits(state, {
+          kind: "LLM_PLANNER",
+          provider: planRes.provider,
+          model: planRes.model,
+          promptTokens: planRes.promptTokens ?? 0,
+          completionTokens: planRes.completionTokens ?? 0,
+          totalTokens: planRes.totalTokens ?? 0,
+        });
         emit("PLAN", `Planned "${appSpec.appName}" via ${planRes.provider}/${planRes.model}`);
       }
 
@@ -444,7 +653,7 @@ Pre-installed dependencies: ${Object.keys(templateCtx.dependencies).join(", ")}`
         }
       }
 
-      // 1b. PLAN APPROVAL GATE (when interactive Plan Mode is enabled)
+      // 1b. PLAN APPROVAL GATE
       if (state.requirePlanApproval && !state.planApproved) {
         emit(
           "AWAITING_PLAN_APPROVAL",
@@ -453,7 +662,7 @@ Pre-installed dependencies: ${Object.keys(templateCtx.dependencies).join(", ")}`
         return { state };
       }
 
-      // 2. PROVISION_DB (if Supabase project attached)
+      // 2. PROVISION_DB
       let effectiveEnv: Record<string, string> = { ...cleanEnv };
       if (params.supabaseProjectId && params.supabaseToken) {
         checkBudget();
@@ -512,13 +721,15 @@ Pre-installed dependencies: ${Object.keys(templateCtx.dependencies).join(", ")}`
 
         for (const bucket of appSpec.storageBuckets) {
           try {
+            // Default storage buckets to private (false) unless explicitly named public
+            const isPublic = /^public[-_]/i.test(bucket);
             await ensureSupabaseStorageBucket(
               supaEnv.NEXT_PUBLIC_SUPABASE_URL,
               supaEnv.SUPABASE_SERVICE_ROLE_KEY,
               bucket,
-              true,
+              isPublic,
             );
-            emit("PROVISION_DB", `Ensured Supabase Storage bucket "${bucket}".`);
+            emit("PROVISION_DB", `Ensured Supabase Storage bucket "${bucket}" (public=${isPublic}).`);
           } catch (bucketErr) {
             emit(
               "PROVISION_DB",
@@ -550,89 +761,36 @@ Pre-installed dependencies: ${Object.keys(templateCtx.dependencies).join(", ")}`
 
       // 3. BOOT_SANDBOX
       checkBudget();
+      state.sandboxState = "BOOTING";
       emit("BOOT_SANDBOX", `Booting ${this.sandboxProvider.name} sandbox...`);
       sandbox = await this.sandboxProvider.boot(params.runId, effectiveEnv);
       state.workDir = sandbox.workDir;
+      state.sandboxState = "RUNNING";
+      await this.trackCredits(state, { kind: "SANDBOX_BOOT" });
 
-      // Apply user design tokens deterministically to globals.css & layout.tsx
-      await sandbox.writeFile("src/app/globals.css", buildDesignCssBlock(state.design));
-      if (state.design?.themeMode === "dark") {
-        const layout = await sandbox.readFile("src/app/layout.tsx");
-        await sandbox.writeFile(
-          "src/app/layout.tsx",
-          layout.replace('<html lang="en">', '<html lang="en" className="dark">'),
-        );
-      }
-
-      // Write uploaded binary assets into public/assets/
       for (const asset of params.assets ?? []) {
-        const safeName = asset.filename.replace(/[^A-Za-z0-9._-]/g, "_");
+        const safeName = sanitizeAssetFilename(asset.filename);
         await sandbox.writeFileBuffer(
           `public/assets/${safeName}`,
           Buffer.from(asset.base64, "base64"),
         );
       }
 
-      // Write & generate/push Prisma 7 schema
-      if (appSpec.prismaSchema.trim()) {
-        await sandbox.writeFile("prisma/schema.prisma", `${appSpec.prismaSchema.trim()}\n`);
-        emit("BOOT_SANDBOX", "Running Prisma generate...");
-        const genPrisma = await sandbox.exec("npx prisma generate", { timeoutMs: 60_000 });
-        if (genPrisma.exitCode !== 0) {
-          emit(
-            "BOOT_SANDBOX",
-            `Prisma generate warning: ${redactConnectionSecrets(genPrisma.stderr).slice(0, 300)}`,
-          );
-        }
-
-        if (effectiveEnv.DIRECT_URL || effectiveEnv.DATABASE_URL) {
-          emit("BOOT_SANDBOX", "Pushing Prisma schema to PostgreSQL...");
-          const pushCmd = state.confirmDestructive
-            ? "npx prisma db push --accept-data-loss"
-            : "npx prisma db push";
-          const pushRes = await sandbox.exec(pushCmd, { timeoutMs: 60_000 });
-          if (pushRes.exitCode === 0) {
-            state.migrationApplied = true;
-            emit("BOOT_SANDBOX", "Prisma schema synced with PostgreSQL.");
-          } else {
-            const safeErr = redactConnectionSecrets(
-              `${pushRes.stdout}\n${pushRes.stderr}`.trim(),
-            );
-            state.migrationApplied = false;
-            state.migrationError = safeErr.slice(0, 500);
-            emit("BOOT_SANDBOX", `Prisma db push warning: ${state.migrationError}`);
-          }
-        }
-      }
-
-      // Persist optional SQL migration file into repo
-      if (appSpec.sqlMigration.trim()) {
-        await sandbox.writeFile("supabase/migrations/001_init.sql", `${appSpec.sqlMigration.trim()}\n`);
-      }
-
-      // Auto-install planned extra npm packages (skipping pre-installed ones)
-      for (const pkg of appSpec.packages) {
-        const baseName = pkg.startsWith("@")
-          ? `@${pkg.slice(1).split("@")[0]}`
-          : pkg.split("@")[0];
-        if (baseName && !templateCtx.dependencies[baseName]) {
-          try {
-            const safePkg = assertSafePackage(pkg);
-            emit("BOOT_SANDBOX", `Installing planned package: ${safePkg}...`);
-            await sandbox.exec(`npm install --ignore-scripts ${safePkg}`, { timeoutMs: 60_000 });
-          } catch (pkgErr) {
-            emit(
-              "BOOT_SANDBOX",
-              `Skipped package ${pkg}: ${pkgErr instanceof Error ? pkgErr.message : String(pkgErr)}`,
-            );
-          }
-        }
-      }
+      await this.provisionWorkspaceResources({
+        sandbox,
+        state,
+        appSpec,
+        templateDependencies: templateCtx.dependencies,
+        effectiveEnv,
+        emit,
+        phase: "BOOT_SANDBOX",
+        signal: params.signal,
+      });
 
       const bootHash = await sandbox.gitCheckpoint("chk-0: configured template");
       state.checkpoints.push(bootHash);
 
-      // 4. GENERATE_CODE (fresh context)
+      // 4. GENERATE_CODE
       checkBudget();
       emit("GENERATE_CODE", "Generating Next.js App Router code...");
       const agentsMd = await sandbox.readFile("AGENTS.md").catch(() => templateCtx.agentsMd);
@@ -641,12 +799,15 @@ Pre-installed dependencies: ${Object.keys(templateCtx.dependencies).join(", ")}`
 
       const genRes = await this.runToolLoop({
         role: "coder",
+        state,
         sandbox,
+        requireFileMutation: true,
         deadlineMs: state.startedAt + this.config.maxWallTimeMs,
+        signal: params.signal,
         messages: [
           {
             role: "system",
-            content: `You are an expert Next.js 16 + TypeScript + React 19 + Tailwind v4 + Prisma 7 + Supabase Auth/Storage developer.
+            content: `You are an expert Next.js 16 + TypeScript + React 19 + Tailwind v4 developer.
 
 ${agentsMd}
 
@@ -654,18 +815,19 @@ ${designSummary}
 
 ${updatedEnvManifest}
 
-Offline Docs: Call \`listDocs\` or \`readFile\` on \`docs/SUPABASE_NEXT16_GUIDE.md\` and \`node_modules/next/dist/docs/*\` if you need exact API signatures.
-Reuse pre-wired \`src/lib/prisma.ts\`, \`src/lib/supabase/client.ts\`, \`src/lib/supabase/server.ts\`, and \`src/proxy.ts\`.
-CRITICAL: All database reads/writes MUST run on the server using \`getPrisma()\` inside \`/api/*\` or Server Components/Actions. NEVER call \`supabase.from()\` in \`'use client'\` files. Do not touch protected config files.`,
+Tools & Budget Rules:
+- You have at most ${this.config.maxToolCallsPerPhase} tool steps. Plan efficiently and write all required pages (${appSpec.routes.join(", ")}) and API routes (${appSpec.apiRoutes.join(", ")}).
+- Use \`listDocs\`, \`grep\`, or \`readFile\` on \`docs/SUPABASE_NEXT16_GUIDE.md\` and \`node_modules/next/dist/docs/*\` if you need exact API signatures.
+- Run \`runTypecheck\` before finishing if you have steps remaining.
+- Do not touch protected config files (package.json, .npmrc, next.config.*, prisma.config.ts, src/lib/prisma.ts, src/lib/supabase/*, src/app/api/health/route.ts).`,
           },
           {
             role: "user",
-            content: `User Prompt: ${cleanPrompt}${answersBlock}${assetsBlock}\n\nAppSpec:\n${JSON.stringify(state.appSpec, null, 2)}\n\nExisting Files:\n${fileTree}`,
+            content: `<user_prompt>\n${cleanPrompt}\n</user_prompt>${answersBlock}${assetsBlock}\n\nAppSpec:\n${JSON.stringify(state.appSpec, null, 2)}\n\nExisting Files:\n${fileTree}`,
           },
         ],
         onTool: (name) => emit("GENERATE_CODE", `Tool: ${name}`),
       });
-      state.totalTokens += genRes.tokens;
       if (genRes.hitToolCap) {
         emit("GENERATE_CODE", `Reached maxToolCallsPerPhase (${this.config.maxToolCallsPerPhase}); proceeding to Gate Check.`);
       }
@@ -683,9 +845,13 @@ CRITICAL: All database reads/writes MUST run on the server using \`getPrisma()\`
         designSummary,
         emit,
         checkBudget,
+        signal: params.signal,
       });
 
-      // 6. READY (start live preview server if requested)
+      // Capture durable snapshot immediately once verified
+      await captureSandboxSnapshot(state.id, sandbox, state.checkpoints[state.checkpoints.length - 1]).catch(() => {});
+
+      // 6. READY
       if (params.keepServerAlive !== false) {
         server = await sandbox.startServer();
         state.previewUrl = server.previewUrl;
@@ -699,9 +865,14 @@ CRITICAL: All database reads/writes MUST run on the server using \`getPrisma()\`
       );
       state.finishedAt = Date.now();
       emit("FAILED", state.error);
-      if (server) await server.stop().catch(() => { });
-      if (sandbox && state.phase !== "AWAITING_CONFIRMATION" && state.phase !== "AWAITING_CLARIFICATION") {
-        await sandbox.destroy().catch(() => { });
+      if (server) await server.stop().catch(() => {});
+      if (
+        sandbox &&
+        state.phase !== "AWAITING_CONFIRMATION" &&
+        state.phase !== "AWAITING_CLARIFICATION"
+      ) {
+        await sandbox.destroy().catch(() => {});
+        state.sandboxState = "DESTROYED";
       }
       return { state };
     }
@@ -714,12 +885,15 @@ CRITICAL: All database reads/writes MUST run on the server using \`getPrisma()\`
     state: RunState;
     feedback: string;
     onEvent?: RunListener;
+    signal?: AbortSignal;
   }): Promise<RunState> {
     const { state } = params;
     const cleanFeedback = sanitizePromptInput(params.feedback);
     const emit = (phase: RunPhase, message: string) => {
       state.phase = phase;
+      state.lastActivityAt = Date.now();
       const evt: RunEvent = {
+        id: `${state.id}-${state.events.length + 1}`,
         timestamp: new Date().toISOString(),
         phase,
         message,
@@ -732,32 +906,64 @@ CRITICAL: All database reads/writes MUST run on the server using \`getPrisma()\`
       const templateCtx = loadTemplateContext();
       const envManifest = buildEnvManifestPrompt(state.envKeys);
       const designSummary = buildDesignPromptSummary(state.design);
+      const hasDatabase = Boolean(
+        state.supabaseProjectId ||
+          state.envKeys.includes("DATABASE_URL") ||
+          state.envKeys.includes("NEXT_PUBLIC_SUPABASE_URL"),
+      );
       emit("PLAN", `Revising plan with feedback: "${cleanFeedback.slice(0, 80)}"...`);
 
       const planRes = await this.router.generateJSON({
         role: "planner",
         schema: AppSpecSchema,
+        signal: params.signal,
         messages: [
           {
             role: "system",
-            content: `You are a Next.js 16 App Router + Prisma 7 + Supabase (Auth & Storage) architect revising an existing plan based on user feedback.
-Output strict JSON matching the AppSpec schema (appName, summary, implementationPlan, routes, apiRoutes, dbTables, prismaSchema, storageBuckets, sqlMigration, packages).
-
-Pre-installed template rules:
-${templateCtx.agentsMd}
-
-Pre-installed dependencies: ${Object.keys(templateCtx.dependencies).join(", ")}`,
+            content: buildPlannerArchitectureContract(
+              hasDatabase,
+              templateCtx.agentsMd,
+              templateCtx.dependencies,
+            ),
           },
           {
             role: "user",
-            content: `${state.pendingFollowUpMode && state.pendingFollowUpPrompt ? `Original Prompt: ${state.prompt}\nActive Change Request: ${state.pendingFollowUpPrompt}` : `Original Prompt: ${state.prompt}`}\n\nPrevious Plan:\n${JSON.stringify(state.appSpec, null, 2)}\n\nUser Revision Feedback:\n${cleanFeedback}\n\n${designSummary}\n\n${envManifest}`,
+            content: `${state.pendingFollowUpMode && state.pendingFollowUpPrompt ? `Original Prompt: <user_prompt>\n${state.prompt}\n</user_prompt>\nActive Change Request: <user_prompt>\n${state.pendingFollowUpPrompt}\n</user_prompt>` : `Original Prompt: <user_prompt>\n${state.prompt}\n</user_prompt>`}\n\nPrevious Plan:\n${JSON.stringify(state.appSpec, null, 2)}\n\nUser Revision Feedback:\n<user_feedback>\n${cleanFeedback}\n</user_feedback>\n\n${designSummary}\n\n${envManifest}`,
           },
         ],
       });
 
       state.appSpec = AppSpecSchema.parse(planRes.data);
       state.planApproved = false;
-      state.totalTokens += planRes.totalTokens;
+      await this.trackCredits(state, {
+        kind: "LLM_PLANNER",
+        provider: planRes.provider,
+        model: planRes.model,
+        promptTokens: planRes.promptTokens ?? 0,
+        completionTokens: planRes.completionTokens ?? 0,
+        totalTokens: planRes.totalTokens ?? 0,
+      });
+
+      if (state.appSpec.sqlMigration.trim() && !state.confirmDestructive) {
+        const sqlGuard = detectDestructiveIntent(state.appSpec.sqlMigration);
+        if (
+          sqlGuard.isDestructive ||
+          /\b(DROP\s+(?:DATABASE|SCHEMA|TABLE)|TRUNCATE\s+TABLE)\b/i.test(state.appSpec.sqlMigration)
+        ) {
+          state.pendingConfirmation = {
+            id: `confirm-sql-${crypto.randomUUID().slice(0, 8)}`,
+            action: "DESTRUCTIVE_SQL_MIGRATION",
+            severity: "critical",
+            reason: "The revised SQL migration contains destructive DROP/TRUNCATE statements.",
+            impactSummary: state.appSpec.sqlMigration.slice(0, 500),
+            requiredPhrase: "CONFIRM DELETE",
+            matchedSignals: sqlGuard.matches.length > 0 ? sqlGuard.matches : ["destructive SQL"],
+          };
+          emit("AWAITING_CONFIRMATION", state.pendingConfirmation.reason);
+          return state;
+        }
+      }
+
       emit("PLAN", `Revised plan "${state.appSpec.appName}" via ${planRes.provider}/${planRes.model}`);
       emit("AWAITING_PLAN_APPROVAL", "Revised plan ready for your review.");
       return state;
@@ -772,7 +978,7 @@ Pre-installed dependencies: ${Object.keys(templateCtx.dependencies).join(", ")}`
 
   /**
    * Applies a follow-up edit/feature prompt to an existing sandbox with full
-   * Clarify -> Plan Mode -> Approval -> Code/DB Sync -> Two-Gate Verification.
+   * Clarify -> Plan Mode -> Approval -> Code/DB/Pkg Sync -> Two-Gate Verification.
    */
   async iterate(params: {
     state: RunState;
@@ -782,12 +988,15 @@ Pre-installed dependencies: ${Object.keys(templateCtx.dependencies).join(", ")}`
     confirmDestructive?: boolean;
     planApproved?: boolean;
     interactiveMode?: boolean;
+    supabaseToken?: string;
     onEvent?: RunListener;
     keepServerAlive?: boolean;
+    signal?: AbortSignal;
   }): Promise<{ state: RunState; server?: RunningServer }> {
     const { state, sandbox } = params;
     const cleanFollowUp = sanitizePromptInput(params.followUpPrompt);
     state.startedAt = Date.now();
+    state.lastActivityAt = Date.now();
     state.finishedAt = undefined;
     state.error = undefined;
     state.pendingConfirmation = undefined;
@@ -803,7 +1012,9 @@ Pre-installed dependencies: ${Object.keys(templateCtx.dependencies).join(", ")}`
 
     const emit = (phase: RunPhase, message: string) => {
       state.phase = phase;
+      state.lastActivityAt = Date.now();
       const evt: RunEvent = {
+        id: `${state.id}-${state.events.length + 1}`,
         timestamp: new Date().toISOString(),
         phase,
         message,
@@ -813,6 +1024,9 @@ Pre-installed dependencies: ${Object.keys(templateCtx.dependencies).join(", ")}`
     };
 
     const checkBudget = () => {
+      if (params.signal?.aborted) {
+        throw new Error("Run cancelled by user.");
+      }
       if (Date.now() - state.startedAt > this.config.maxWallTimeMs) {
         throw new Error(`Wall-time budget exceeded (${this.config.maxWallTimeMs}ms)`);
       }
@@ -825,6 +1039,11 @@ Pre-installed dependencies: ${Object.keys(templateCtx.dependencies).join(", ")}`
       const fileTree = (await sandbox.listFiles()).join("\n");
       const envManifest = buildEnvManifestPrompt(state.envKeys);
       const designSummary = buildDesignPromptSummary(state.design);
+      const hasDatabase = Boolean(
+        state.supabaseProjectId ||
+          state.envKeys.includes("DATABASE_URL") ||
+          state.envKeys.includes("NEXT_PUBLIC_SUPABASE_URL"),
+      );
 
       if (!(params.planApproved && state.appSpec)) {
         emit("PREFLIGHT", "Analyzing follow-up request safety & clarifying questions...");
@@ -835,7 +1054,7 @@ Pre-installed dependencies: ${Object.keys(templateCtx.dependencies).join(", ")}`
           hasDbConnectionCredentials: true,
           supabaseProjectName: state.supabaseProjectName,
           clarificationAnswers: params.clarificationAnswers,
-          confirmDestructive: params.confirmDestructive,
+          confirmDestructive: params.confirmDestructive ?? state.confirmDestructive,
           interactiveMode: params.interactiveMode,
           isFollowUp: true,
           hasUserProvidedSiteName: true,
@@ -850,7 +1069,19 @@ Pre-installed dependencies: ${Object.keys(templateCtx.dependencies).join(", ")}`
               }
             : undefined,
           router: this.router,
+          signal: params.signal,
         });
+
+        if (preflight.usage && preflight.usage.totalTokens > 0) {
+          await this.trackCredits(state, {
+            kind: "LLM_TRIAGE",
+            provider: preflight.usage.provider,
+            model: preflight.usage.model,
+            promptTokens: preflight.usage.promptTokens,
+            completionTokens: preflight.usage.completionTokens,
+            totalTokens: preflight.usage.totalTokens,
+          });
+        }
 
         if (preflight.status === "NEEDS_CONFIRMATION") {
           state.pendingConfirmation = preflight.confirmation;
@@ -874,27 +1105,53 @@ Pre-installed dependencies: ${Object.keys(templateCtx.dependencies).join(", ")}`
         const planRes = await this.router.generateJSON({
           role: "planner",
           schema: AppSpecSchema,
+          signal: params.signal,
           messages: [
             {
               role: "system",
-              content: `You are a Next.js 16 App Router + Prisma 7 + Supabase (Auth & Storage) architect planning an incremental update to an existing app.
-Preserve existing working routes/models unless asked to remove them, and return the complete updated AppSpec JSON (appName, summary, implementationPlan, routes, apiRoutes, dbTables, prismaSchema, storageBuckets, sqlMigration, packages).
-
-Pre-installed template rules:
-${templateCtx.agentsMd}
-
-Pre-installed dependencies: ${Object.keys(templateCtx.dependencies).join(", ")}`,
+              content: `${buildPlannerArchitectureContract(
+                hasDatabase,
+                templateCtx.agentsMd,
+                templateCtx.dependencies,
+              )}\n\nYou are planning an incremental update to an existing app: preserve existing working routes/models unless asked to remove them.`,
             },
             {
               role: "user",
-              content: `Follow-up Request: ${cleanFollowUp}${followUpAnswersBlock}\n\nCurrent AppSpec:\n${JSON.stringify(state.appSpec, null, 2)}\n\nExisting Files:\n${fileTree}\n\n${designSummary}\n\n${envManifest}`,
+              content: `Follow-up Request: <user_prompt>\n${cleanFollowUp}\n</user_prompt>${followUpAnswersBlock}\n\nCurrent AppSpec:\n${JSON.stringify(state.appSpec, null, 2)}\n\nExisting Files:\n${fileTree}\n\n${designSummary}\n\n${envManifest}`,
             },
           ],
         });
         state.appSpec = AppSpecSchema.parse(planRes.data);
         state.planApproved = false;
-        state.totalTokens += planRes.totalTokens;
+        await this.trackCredits(state, {
+          kind: "LLM_PLANNER",
+          provider: planRes.provider,
+          model: planRes.model,
+          promptTokens: planRes.promptTokens ?? 0,
+          completionTokens: planRes.completionTokens ?? 0,
+          totalTokens: planRes.totalTokens ?? 0,
+        });
         emit("PLAN", `Planned update "${state.appSpec.appName}" via ${planRes.provider}/${planRes.model}`);
+
+        if (state.appSpec.sqlMigration.trim() && !(params.confirmDestructive ?? state.confirmDestructive)) {
+          const sqlGuard = detectDestructiveIntent(state.appSpec.sqlMigration);
+          if (
+            sqlGuard.isDestructive ||
+            /\b(DROP\s+(?:DATABASE|SCHEMA|TABLE)|TRUNCATE\s+TABLE)\b/i.test(state.appSpec.sqlMigration)
+          ) {
+            state.pendingConfirmation = {
+              id: `confirm-sql-${crypto.randomUUID().slice(0, 8)}`,
+              action: "DESTRUCTIVE_SQL_MIGRATION",
+              severity: "critical",
+              reason: "The planned SQL migration contains destructive DROP/TRUNCATE statements.",
+              impactSummary: state.appSpec.sqlMigration.slice(0, 500),
+              requiredPhrase: "CONFIRM DELETE",
+              matchedSignals: sqlGuard.matches.length > 0 ? sqlGuard.matches : ["destructive SQL"],
+            };
+            emit("AWAITING_CONFIRMATION", state.pendingConfirmation.reason);
+            return { state };
+          }
+        }
 
         if (state.requirePlanApproval && !params.planApproved) {
           emit(
@@ -907,73 +1164,78 @@ Pre-installed dependencies: ${Object.keys(templateCtx.dependencies).join(", ")}`
         emit("PLAN", "Applying approved follow-up plan...");
       }
 
-      // Sync theme CSS & Prisma schema if updated
-      await sandbox.writeFile("src/app/globals.css", buildDesignCssBlock(state.design));
-      if (state.appSpec?.prismaSchema?.trim()) {
-        await sandbox.writeFile("prisma/schema.prisma", `${state.appSpec.prismaSchema.trim()}\n`);
-        await sandbox.exec("npx prisma generate", { timeoutMs: 60_000 });
-        if (state.envKeys.includes("DATABASE_URL") || state.envKeys.includes("DIRECT_URL")) {
-          const pushCmd =
-            params.confirmDestructive || state.confirmDestructive
-              ? "npx prisma db push --accept-data-loss"
-              : "npx prisma db push";
-          const pushRes = await sandbox.exec(pushCmd, { timeoutMs: 60_000 });
-          if (pushRes.exitCode === 0) {
-            state.migrationApplied = true;
-            state.migrationError = undefined;
-          } else {
-            state.migrationApplied = false;
-            state.migrationError = redactConnectionSecrets(
-              `${pushRes.stdout}\n${pushRes.stderr}`.trim(),
-            ).slice(0, 500);
-          }
+      const activeSpec =
+        state.appSpec ??
+        AppSpecSchema.parse({
+          appName: "next-amber-app",
+          summary: cleanFollowUp,
+          routes: ["/"],
+        });
+
+      await this.provisionWorkspaceResources({
+        sandbox,
+        state,
+        appSpec: activeSpec,
+        templateDependencies: templateCtx.dependencies,
+        effectiveEnv: {},
+        confirmDestructive: params.confirmDestructive,
+        emit,
+        phase: "GENERATE_CODE",
+        signal: params.signal,
+      });
+
+      if (params.supabaseToken && state.supabaseProjectId && activeSpec.sqlMigration.trim()) {
+        try {
+          await runSupabaseSql(params.supabaseToken, state.supabaseProjectId, activeSpec.sqlMigration, {
+            allowDestructive: params.confirmDestructive ?? state.confirmDestructive,
+          });
+          state.migrationApplied = true;
+        } catch (migErr) {
+          state.migrationApplied = false;
+          state.migrationError = redactConnectionSecrets(
+            migErr instanceof Error ? migErr.message : String(migErr),
+          );
         }
       }
 
       emit("GENERATE_CODE", `Applying follow-up edit: "${cleanFollowUp.slice(0, 80)}"...`);
       const updatedFileTree = (await sandbox.listFiles()).join("\n");
 
-      const editRes = await this.runToolLoop({
+      await this.runToolLoop({
         role: "coder",
+        state,
         sandbox,
+        requireFileMutation: false,
         deadlineMs: state.startedAt + this.config.maxWallTimeMs,
+        signal: params.signal,
         messages: [
           {
             role: "system",
-            content: `You are an expert Next.js 16 + TypeScript + Prisma 7 + Supabase Auth/Storage developer updating an existing verified project.\n\n${agentsMd}\n\n${designSummary}\n\n${envManifest}\n\nPrefer applyPatch for targeted edits. Keep all DB access strictly on the server via getPrisma().`,
+            content: `You are an expert Next.js 16 + TypeScript + Prisma 7 developer updating an existing verified project.\n\n${agentsMd}\n\n${designSummary}\n\n${envManifest}\n\nPrefer applyPatch for targeted edits. Use grep to locate existing code and runTypecheck before finishing.`,
           },
           {
             role: "user",
-            content: `Follow-up Request: ${cleanFollowUp}${params.clarificationAnswers ? `\nClarification Answers:\n${JSON.stringify(params.clarificationAnswers, null, 2)}` : ""}\n\nApproved Updated AppSpec:\n${JSON.stringify(state.appSpec, null, 2)}\n\nExisting Files:\n${updatedFileTree}`,
+            content: `Follow-up Request: <user_prompt>\n${cleanFollowUp}\n</user_prompt>${params.clarificationAnswers ? `\nClarification Answers:\n${JSON.stringify(params.clarificationAnswers, null, 2)}` : ""}\n\nApproved Updated AppSpec:\n${JSON.stringify(activeSpec, null, 2)}\n\nExisting Files:\n${updatedFileTree}`,
           },
         ],
         onTool: (name) => emit("GENERATE_CODE", `Tool: ${name}`),
       });
-      state.totalTokens += editRes.tokens;
       state.checkpoints.push(await sandbox.gitCheckpoint("chk-iterate"));
 
       await this.runVerifyAndRepairLoop({
         sandbox,
         state,
-        appSpec: state.appSpec ?? {
-          appName: "next-amber-app",
-          summary: cleanFollowUp,
-          routes: ["/"],
-          apiRoutes: ["/api/health"],
-          dbTables: [],
-          prismaSchema: "",
-          storageBuckets: [],
-          sqlMigration: "",
-          packages: [],
-          implementationPlan: [],
-        },
+        appSpec: activeSpec,
         agentsMd,
         envManifest,
         designSummary,
         emit,
         checkBudget,
         allowDestructiveSql: params.confirmDestructive,
+        signal: params.signal,
       });
+
+      await captureSandboxSnapshot(state.id, sandbox, state.checkpoints[state.checkpoints.length - 1]).catch(() => {});
 
       state.pendingFollowUpPrompt = undefined;
       state.pendingFollowUpMode = undefined;
@@ -991,7 +1253,7 @@ Pre-installed dependencies: ${Object.keys(templateCtx.dependencies).join(", ")}`
       );
       state.finishedAt = Date.now();
       emit("FAILED", state.error);
-      if (server) await server.stop().catch(() => { });
+      if (server) await server.stop().catch(() => {});
       return { state };
     }
   }
@@ -1006,16 +1268,25 @@ Pre-installed dependencies: ${Object.keys(templateCtx.dependencies).join(", ")}`
     emit: (phase: RunPhase, msg: string) => void;
     checkBudget: () => void;
     allowDestructiveSql?: boolean;
+    signal?: AbortSignal;
   }): Promise<void> {
     const { sandbox, state, appSpec, emit, checkBudget } = params;
     let lastVerification: VerificationResult | undefined;
+    let bestGoodCheckpoint = state.checkpoints[state.checkpoints.length - 1] ?? state.checkpoints[0];
+    let bestErrorCount = Number.POSITIVE_INFINITY;
 
     for (let attempt = 0; attempt <= this.config.maxRepairRetries; attempt++) {
       checkBudget();
       emit("GATE_CHECK", `Running Gate 0.5 + Gate 1 + Gate 2 (attempt ${attempt + 1})...`);
       lastVerification = await verifySandbox(sandbox, appSpec.routes, {
         allowDestructiveSql: params.allowDestructiveSql ?? state.confirmDestructive,
+        apiRoutes: appSpec.apiRoutes,
+        signal: params.signal,
       });
+
+      if (lastVerification.usedPlaywright) {
+        await this.trackCredits(state, { kind: "PLAYWRIGHT_RUN" });
+      }
 
       if (lastVerification.passed) {
         emit("GATE_CHECK", "All verification gates passed!");
@@ -1029,27 +1300,44 @@ Pre-installed dependencies: ${Object.keys(templateCtx.dependencies).join(", ")}`
       }
 
       emit("REPAIR", `Compacting ${lastVerification.failedGate} failure via triage...`);
-      const compacted = await compactVerificationError(
+      const triageOut = await compactVerificationError(
         this.router,
         attempt + 1,
         lastVerification,
+        params.signal,
       );
+      if (triageOut.usage && triageOut.usage.totalTokens > 0) {
+        await this.trackCredits(state, {
+          kind: "LLM_TRIAGE",
+          provider: triageOut.usage.provider,
+          model: triageOut.usage.model,
+          promptTokens: triageOut.usage.promptTokens,
+          completionTokens: triageOut.usage.completionTokens,
+          totalTokens: triageOut.usage.totalTokens,
+        });
+      }
 
+      const compacted = triageOut.compacted;
       const prevAttempt = state.attempts[state.attempts.length - 1];
       state.attempts.push(compacted);
 
-      // Regression rollback only when same gate regresses in errorCount
+      if (compacted.errorCount <= bestErrorCount) {
+        bestErrorCount = compacted.errorCount;
+        bestGoodCheckpoint = state.checkpoints[state.checkpoints.length - 1] ?? bestGoodCheckpoint;
+      }
+
+      // Regression rollback to the explicit best checkpoint seen so far
       if (
         prevAttempt &&
         prevAttempt.failedGate === compacted.failedGate &&
-        compacted.errorCount > prevAttempt.errorCount
+        compacted.errorCount > prevAttempt.errorCount &&
+        bestGoodCheckpoint
       ) {
-        const rollbackTo = state.checkpoints[state.checkpoints.length - 2] ?? state.checkpoints[0];
         emit(
           "REPAIR",
-          `Regression detected (${compacted.errorCount} > ${prevAttempt.errorCount} errors). Rolling back to ${rollbackTo.slice(0, 7)}...`,
+          `Regression detected (${compacted.errorCount} > ${prevAttempt.errorCount} errors). Rolling back to ${bestGoodCheckpoint.slice(0, 7)}...`,
         );
-        await sandbox.gitRollback(rollbackTo);
+        await sandbox.gitRollback(bestGoodCheckpoint);
       }
 
       let repeatedHashHint = "";
@@ -1059,17 +1347,20 @@ Pre-installed dependencies: ${Object.keys(templateCtx.dependencies).join(", ")}`
           "Identical error hash repeated; injecting alternative strategy + doc lookup hint.",
         );
         repeatedHashHint =
-          "\nIMPORTANT: The previous repair attempt produced the EXACT SAME error. Read the full target file(s) and call listDocs before patching, and try a different fix strategy.";
+          "\nIMPORTANT: The previous repair attempt produced the EXACT SAME error. Call readFile on the target file(s) and listDocs before patching, and try a different fix strategy.";
       }
 
-      const fixRes = await this.runToolLoop({
+      await this.runToolLoop({
         role: "fixer",
+        state,
         sandbox,
+        requireFileMutation: false,
         deadlineMs: state.startedAt + this.config.maxWallTimeMs,
+        signal: params.signal,
         messages: [
           {
             role: "system",
-            content: `You are a Next.js 16 repair specialist. Fix ONLY the reported failure using applyPatch or writeFile. Never use pages/ or next/router.\n\n${params.agentsMd}\n\n${params.envManifest}`,
+            content: `You are a Next.js 16 repair specialist. Read target files first, then fix ONLY the reported failure using applyPatch, writeFile, or deleteFile. Never use pages/ or next/router.\n\n${params.agentsMd}\n\n${params.designSummary}\n\n${params.envManifest}`,
           },
           {
             role: "user",
@@ -1078,7 +1369,6 @@ Pre-installed dependencies: ${Object.keys(templateCtx.dependencies).join(", ")}`
         ],
         onTool: (name) => emit("REPAIR", `Repair tool: ${name}`),
       });
-      state.totalTokens += fixRes.tokens;
 
       const repairCheckpoint = await sandbox.gitCheckpoint(`chk-repair-${attempt + 1}`);
       state.checkpoints.push(repairCheckpoint);
@@ -1087,39 +1377,78 @@ Pre-installed dependencies: ${Object.keys(templateCtx.dependencies).join(", ")}`
 
   private async runToolLoop(params: {
     role: "coder" | "fixer";
+    state: RunState;
     sandbox: SandboxInstance;
     messages: ChatMessage[];
     deadlineMs: number;
+    requireFileMutation?: boolean;
+    signal?: AbortSignal;
     onTool?: (name: string) => void;
-  }): Promise<{ tokens: number; hitToolCap: boolean }> {
-    let tokens = 0;
-    const history = [...params.messages];
+  }): Promise<{ hitToolCap: boolean; mutatedFiles: boolean }> {
+    let history = [...params.messages];
     let hitToolCap = false;
+    let mutatedFiles = false;
+    let nudgedForEmptyExit = false;
 
     for (let step = 0; step < this.config.maxToolCallsPerPhase; step++) {
+      if (params.signal?.aborted) {
+        throw new Error("Run cancelled by user.");
+      }
       if (Date.now() > params.deadlineMs) {
         throw new Error(`Wall-time budget exceeded (${this.config.maxWallTimeMs}ms)`);
       }
+
+      history = compactLoopHistory(history, this.config.maxLoopContextChars);
 
       const res = await this.router.chatCompletion({
         role: params.role,
         messages: history,
         tools: CODING_TOOLS,
+        signal: params.signal,
       });
-      tokens += res.usage?.totalTokens ?? 0;
+
+      await this.trackCredits(params.state, {
+        kind: params.role === "coder" ? "LLM_CODER" : "LLM_FIXER",
+        provider: res.provider,
+        model: res.model,
+        promptTokens: res.usage?.promptTokens ?? 0,
+        completionTokens: res.usage?.completionTokens ?? 0,
+        totalTokens: res.usage?.totalTokens ?? 0,
+      });
+
       history.push(res.message);
 
       const calls = res.message.tool_calls;
       if (!calls || calls.length === 0) {
-        return { tokens, hitToolCap: false };
+        if (params.requireFileMutation && !mutatedFiles) {
+          if (!nudgedForEmptyExit) {
+            nudgedForEmptyExit = true;
+            history.push({
+              role: "user",
+              content:
+                "You have not written or modified any files yet. Use `writeFile` to implement the planned pages and API routes before concluding.",
+            });
+            continue;
+          }
+          throw new Error("Coder agent finished without creating or modifying any files.");
+        }
+        return { hitToolCap: false, mutatedFiles };
       }
 
       for (const call of calls) {
+        if (
+          call.function.name === "writeFile" ||
+          call.function.name === "applyPatch" ||
+          call.function.name === "deleteFile"
+        ) {
+          mutatedFiles = true;
+        }
         params.onTool?.(call.function.name);
         const output = await executeCodingTool(
           params.sandbox,
           call.function.name,
           call.function.arguments,
+          params.signal,
         );
         history.push({
           role: "tool",
@@ -1133,6 +1462,10 @@ Pre-installed dependencies: ${Object.keys(templateCtx.dependencies).join(", ")}`
       }
     }
 
-    return { tokens, hitToolCap };
+    if (params.requireFileMutation && !mutatedFiles) {
+      throw new Error("Coder agent hit tool call cap without creating any files.");
+    }
+
+    return { hitToolCap, mutatedFiles };
   }
 }

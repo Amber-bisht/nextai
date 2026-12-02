@@ -1,7 +1,17 @@
-import { cpSync, mkdirSync, rmSync, existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer } from "node:net";
+import { dirname, join, resolve } from "node:path";
 import { assertSafePath, sanitizeEnvVars } from "../harness/guardrails";
+
+export const MAX_FIRECRACKER_RAM_MIB = 2048;
 
 export interface ExecResult {
   exitCode: number;
@@ -17,38 +27,59 @@ export interface RunningServer {
   stop: () => Promise<void>;
 }
 
+export interface GrepMatch {
+  file: string;
+  line: number;
+  text: string;
+}
+
+export interface RuntimeVerifyResult {
+  passed: boolean;
+  logs: string;
+  durationMs: number;
+  checkedRoutes?: string[];
+}
+
 export interface SandboxInstance {
   id: string;
-  provider: "local" | "vercel";
+  provider: "local" | "firecracker";
   workDir: string;
+  lastActivityAt: number;
+  touch(): void;
   exec(
     cmd: string,
-    opts?: { timeoutMs?: number; env?: Record<string, string> },
+    opts?: { timeoutMs?: number; env?: Record<string, string>; signal?: AbortSignal },
+  ): Promise<ExecResult>;
+  execArgv(
+    argv: string[],
+    opts?: { timeoutMs?: number; env?: Record<string, string>; signal?: AbortSignal },
   ): Promise<ExecResult>;
   readFile(relPath: string): Promise<string>;
   readFileBuffer(relPath: string): Promise<Buffer>;
   writeFile(relPath: string, content: string): Promise<void>;
   writeFileBuffer(relPath: string, data: Buffer): Promise<void>;
+  deleteFile(relPath: string): Promise<void>;
   writeEnvFiles(envVars: Record<string, string>): Promise<void>;
   listFiles(relDir?: string): Promise<string[]>;
+  listDocs(filter?: string): Promise<string[]>;
+  grep(pattern: string, relDir?: string): Promise<GrepMatch[]>;
   gitCheckpoint(message: string): Promise<string>;
   gitRollback(commitHash: string): Promise<void>;
   startServer(port?: number): Promise<RunningServer>;
+  verifyRuntime?(routes: string[], apiRoutes?: string[]): Promise<RuntimeVerifyResult>;
   destroy(): Promise<void>;
 }
 
 export interface SandboxProvider {
-  readonly name: "local" | "vercel";
+  readonly name: "local" | "firecracker";
   boot(runId: string, envVars?: Record<string, string>): Promise<SandboxInstance>;
   rehydrate?(runId: string, workDir: string): SandboxInstance | null;
 }
 
 const SAFE_HOST_ENV_KEYS = [
   "PATH",
-  "HOME",
   "USER",
   "LOGNAME",
-  "SHELL",
   "TMPDIR",
   "TEMP",
   "TMP",
@@ -61,6 +92,8 @@ const SAFE_HOST_ENV_KEYS = [
   "SSL_CERT_DIR",
   "BUN_INSTALL",
 ] as const;
+
+const BINARY_EXT_RE = /\.(png|jpe?g|webp|gif|ico|woff2?|ttf|eot|pdf|zip|mp4|mp3)$/i;
 
 function parseEnvFile(content: string): Record<string, string> {
   const out: Record<string, string> = {};
@@ -128,6 +161,7 @@ async function getFreePort(): Promise<number> {
 }
 
 function walkFiles(root: string, base: string, out: string[]): void {
+  if (!existsSync(base)) return;
   for (const entry of readdirSync(base, { withFileTypes: true })) {
     if (
       entry.name === "node_modules" ||
@@ -146,10 +180,48 @@ function walkFiles(root: string, base: string, out: string[]): void {
   }
 }
 
+function walkDocPaths(rootDir: string, currentDir: string, out: string[]): void {
+  if (!existsSync(currentDir)) return;
+  for (const entry of readdirSync(currentDir, { withFileTypes: true })) {
+    const full = join(currentDir, entry.name);
+    if (entry.isDirectory()) {
+      walkDocPaths(rootDir, full, out);
+    } else if (/\.(md|mdx)$/i.test(entry.name)) {
+      out.push(full.slice(rootDir.length + 1).replace(/\\/g, "/"));
+    }
+  }
+}
+
+function copyTemplateFast(templateDir: string, workDir: string): void {
+  cpSync(templateDir, workDir, {
+    recursive: true,
+    verbatimSymlinks: true,
+    filter: (src) => {
+      const name = src.split("/").pop();
+      return name !== ".next" && name !== ".git" && name !== "node_modules";
+    },
+  });
+
+  const srcModules = join(templateDir, "node_modules");
+  const dstModules = join(workDir, "node_modules");
+  if (!existsSync(srcModules)) return;
+
+  // Use APFS/Btrfs copy-on-write clone when supported so 749 MB node_modules clones in <200ms
+  // without sharing writable state across sandboxes.
+  if (process.platform === "darwin") {
+    const res = Bun.spawnSync(["cp", "-Rc", srcModules, dstModules]);
+    if (res.exitCode === 0) return;
+  } else if (process.platform === "linux") {
+    const res = Bun.spawnSync(["cp", "-a", "--reflink=auto", srcModules, dstModules]);
+    if (res.exitCode === 0) return;
+  }
+
+  cpSync(srcModules, dstModules, { recursive: true, verbatimSymlinks: true });
+}
+
 /**
  * $0 Local Sandbox Provider for development and benchmark evals.
- * Clones the pre-warmed template (symlinking node_modules for <200ms boot)
- * and initializes git for deterministic checkpoints & rollbacks.
+ * Uses CoW clones when supported and avoids login-shell profile loading.
  */
 export class LocalSandboxProvider implements SandboxProvider {
   readonly name = "local" as const;
@@ -171,21 +243,16 @@ export class LocalSandboxProvider implements SandboxProvider {
     const workDir = join(this.sandboxesRoot, `${runId}-${Date.now()}`);
     mkdirSync(workDir, { recursive: true });
 
-    cpSync(this.templateDir, workDir, {
-      recursive: true,
-      verbatimSymlinks: true,
-      filter: (src) => {
-        const name = src.split("/").pop();
-        return name !== ".next" && name !== ".git";
-      },
-    });
+    copyTemplateFast(this.templateDir, workDir);
 
     const instance = new LocalSandboxInstance(runId, workDir);
     if (Object.keys(envVars).length > 0) {
       await instance.writeEnvFiles(envVars);
     }
 
-    await instance.exec('git init && git config user.email "harness@next-amber.local" && git config user.name "next-amber"');
+    await instance.execArgv(["git", "init"]);
+    await instance.execArgv(["git", "config", "user.email", "harness@next-amber.local"]);
+    await instance.execArgv(["git", "config", "user.name", "next-amber"]);
     await instance.gitCheckpoint("chk-0: base template");
     return instance;
   }
@@ -198,20 +265,33 @@ export class LocalSandboxProvider implements SandboxProvider {
 
 class LocalSandboxInstance implements SandboxInstance {
   readonly provider = "local" as const;
+  lastActivityAt = Date.now();
 
   constructor(
     readonly id: string,
     readonly workDir: string,
   ) {}
 
+  touch(): void {
+    this.lastActivityAt = Date.now();
+  }
+
   async exec(
     cmd: string,
-    opts?: { timeoutMs?: number; env?: Record<string, string> },
+    opts?: { timeoutMs?: number; env?: Record<string, string>; signal?: AbortSignal },
   ): Promise<ExecResult> {
+    return this.execArgv(["/bin/sh", "-c", cmd], opts);
+  }
+
+  async execArgv(
+    argv: string[],
+    opts?: { timeoutMs?: number; env?: Record<string, string>; signal?: AbortSignal },
+  ): Promise<ExecResult> {
+    this.touch();
     const timeoutMs = opts?.timeoutMs ?? 60_000;
     const start = Date.now();
 
-    const proc = Bun.spawn(["zsh", "-lc", cmd], {
+    const proc = Bun.spawn(argv, {
       cwd: this.workDir,
       env: buildSafeSandboxEnv(this.workDir, opts?.env),
       stdout: "pipe",
@@ -219,6 +299,16 @@ class LocalSandboxInstance implements SandboxInstance {
     });
 
     let timedOut = false;
+    const onAbort = () => {
+      timedOut = true;
+      proc.kill("SIGKILL");
+    };
+    if (opts?.signal?.aborted) {
+      onAbort();
+    } else {
+      opts?.signal?.addEventListener("abort", onAbort, { once: true });
+    }
+
     const timer = setTimeout(() => {
       timedOut = true;
       proc.kill("SIGKILL");
@@ -230,6 +320,7 @@ class LocalSandboxInstance implements SandboxInstance {
       proc.exited,
     ]);
     clearTimeout(timer);
+    opts?.signal?.removeEventListener("abort", onAbort);
 
     return {
       exitCode,
@@ -241,28 +332,45 @@ class LocalSandboxInstance implements SandboxInstance {
   }
 
   async readFile(relPath: string): Promise<string> {
-    const abs = assertSafePath(this.workDir, relPath, { allowProtected: true, allowEnvFiles: false });
+    this.touch();
+    const abs = assertSafePath(this.workDir, relPath, {
+      allowProtected: true,
+      allowEnvFiles: false,
+    });
     return readFileSync(abs, "utf8");
   }
 
   async readFileBuffer(relPath: string): Promise<Buffer> {
-    const abs = assertSafePath(this.workDir, relPath, { allowProtected: true, allowEnvFiles: false });
+    this.touch();
+    const abs = assertSafePath(this.workDir, relPath, {
+      allowProtected: true,
+      allowEnvFiles: false,
+    });
     return readFileSync(abs);
   }
 
   async writeFile(relPath: string, content: string): Promise<void> {
+    this.touch();
     const abs = assertSafePath(this.workDir, relPath, { allowEnvFiles: false });
     mkdirSync(dirname(abs), { recursive: true });
     writeFileSync(abs, content, "utf8");
   }
 
   async writeFileBuffer(relPath: string, data: Buffer): Promise<void> {
+    this.touch();
     const abs = assertSafePath(this.workDir, relPath, { allowEnvFiles: false });
     mkdirSync(dirname(abs), { recursive: true });
     writeFileSync(abs, data);
   }
 
+  async deleteFile(relPath: string): Promise<void> {
+    this.touch();
+    const abs = assertSafePath(this.workDir, relPath, { allowEnvFiles: false });
+    rmSync(abs, { force: true });
+  }
+
   async writeEnvFiles(envVars: Record<string, string>): Promise<void> {
+    this.touch();
     const clean = sanitizeEnvVars(envVars);
     const localPath = join(this.workDir, ".env.local");
     const existing = existsSync(localPath) ? parseEnvFile(readFileSync(localPath, "utf8")) : {};
@@ -275,7 +383,6 @@ class LocalSandboxInstance implements SandboxInstance {
       writeFileSync(localPath, `${envContent}\n`, "utf8");
     }
 
-    // Keep .env.example updated with key names only (no secret values) for GitHub/Vercel deploy
     const examplePath = join(this.workDir, ".env.example");
     const exampleExisting = existsSync(examplePath)
       ? parseEnvFile(readFileSync(examplePath, "utf8"))
@@ -293,6 +400,7 @@ class LocalSandboxInstance implements SandboxInstance {
   }
 
   async listFiles(relDir = "."): Promise<string[]> {
+    this.touch();
     const abs =
       relDir === "." ? this.workDir : assertSafePath(this.workDir, relDir, { allowProtected: true });
     const out: string[] = [];
@@ -300,23 +408,64 @@ class LocalSandboxInstance implements SandboxInstance {
     return out.sort();
   }
 
+  async listDocs(filter?: string): Promise<string[]> {
+    this.touch();
+    const allDocs: string[] = [];
+    walkDocPaths(this.workDir, join(this.workDir, "docs"), allDocs);
+    walkDocPaths(this.workDir, join(this.workDir, "node_modules/next/dist/docs"), allDocs);
+    const q = (filter ?? "").trim().toLowerCase();
+    const filtered = q ? allDocs.filter((p) => p.toLowerCase().includes(q)) : allDocs;
+    return filtered.sort().slice(0, 120);
+  }
+
+  async grep(pattern: string, relDir = "."): Promise<GrepMatch[]> {
+    this.touch();
+    const files = await this.listFiles(relDir);
+    const lower = pattern.toLowerCase();
+    const matches: GrepMatch[] = [];
+    for (const f of files) {
+      if (BINARY_EXT_RE.test(f)) continue;
+      const abs = assertSafePath(this.workDir, f, { allowProtected: true });
+      const lines = readFileSync(abs, "utf8").split("\n");
+      for (let i = 0; i < lines.length; i++) {
+        if (lines[i]!.toLowerCase().includes(lower)) {
+          matches.push({ file: f, line: i + 1, text: lines[i]!.slice(0, 200) });
+          if (matches.length >= 60) return matches;
+        }
+      }
+    }
+    return matches;
+  }
+
   async gitCheckpoint(message: string): Promise<string> {
-    await this.exec("git add -A");
-    await this.exec(`git commit --allow-empty -m ${JSON.stringify(message)}`);
-    const res = await this.exec("git rev-parse HEAD");
+    this.touch();
+    await this.execArgv(["git", "add", "-A"]);
+    await this.execArgv(["git", "commit", "--allow-empty", "-m", message]);
+    const res = await this.execArgv(["git", "rev-parse", "HEAD"]);
     return res.stdout.trim();
   }
 
   async gitRollback(commitHash: string): Promise<void> {
-    const res = await this.exec(`git reset --hard ${JSON.stringify(commitHash)} && git clean -fd`);
-    if (res.exitCode !== 0) {
-      throw new Error(`gitRollback failed: ${res.stderr}`);
+    this.touch();
+    const res1 = await this.execArgv(["git", "reset", "--hard", commitHash]);
+    if (res1.exitCode !== 0) {
+      throw new Error(`gitRollback reset failed: ${res1.stderr}`);
+    }
+    const res2 = await this.execArgv(["git", "clean", "-fd"]);
+    if (res2.exitCode !== 0) {
+      throw new Error(`gitRollback clean failed: ${res2.stderr}`);
     }
   }
 
   async startServer(requestedPort?: number): Promise<RunningServer> {
+    this.touch();
     const port = requestedPort ?? (await getFreePort());
-    const proc = Bun.spawn(["npx", "next", "start", "-p", String(port)], {
+    const nextBin = join(this.workDir, "node_modules/.bin/next");
+    const spawnCmd = existsSync(nextBin)
+      ? [nextBin, "start", "-p", String(port), "-H", "127.0.0.1"]
+      : ["npx", "next", "start", "-p", String(port), "-H", "127.0.0.1"];
+
+    const proc = Bun.spawn(spawnCmd, {
       cwd: this.workDir,
       env: buildSafeSandboxEnv(this.workDir, { PORT: String(port) }),
       stdout: "pipe",
@@ -329,7 +478,9 @@ class LocalSandboxInstance implements SandboxInstance {
 
     while (Date.now() < deadline) {
       try {
-        const res = await fetch(`${previewUrl}/api/health`);
+        const res = await fetch(`${previewUrl}/api/health`, {
+          signal: AbortSignal.timeout(1_500),
+        });
         if (res.ok) {
           ready = true;
           break;
@@ -341,8 +492,15 @@ class LocalSandboxInstance implements SandboxInstance {
     }
 
     if (!ready) {
-      proc.kill("SIGKILL");
-      const errOut = await new Response(proc.stderr).text();
+      try {
+        process.kill(-proc.pid, "SIGKILL");
+      } catch {
+        proc.kill("SIGKILL");
+      }
+      const errOut = await Promise.race([
+        new Response(proc.stderr).text(),
+        Bun.sleep(1_000).then(() => "Timed out waiting for stderr"),
+      ]);
       throw new Error(`Sandbox server failed to start on port ${port}: ${errOut}`);
     }
 
@@ -350,12 +508,20 @@ class LocalSandboxInstance implements SandboxInstance {
       port,
       previewUrl,
       stop: async () => {
-        proc.kill("SIGTERM");
+        try {
+          process.kill(-proc.pid, "SIGTERM");
+        } catch {
+          proc.kill("SIGTERM");
+        }
         await Bun.sleep(200);
         try {
-          proc.kill("SIGKILL");
+          process.kill(-proc.pid, "SIGKILL");
         } catch {
-          // Already exited
+          try {
+            proc.kill("SIGKILL");
+          } catch {
+            // Already exited
+          }
         }
       },
     };
@@ -367,22 +533,227 @@ class LocalSandboxInstance implements SandboxInstance {
 }
 
 /**
- * Placeholder adapter for Vercel Sandbox API (@vercel/sandbox) for production live previews.
+ * Remote KVM VPS Firecracker provider:
+ * - Hard-capped at 2048 MiB (2 GB) RAM per microVM
+ * - Runs Gate 2 via the single pooled Playwright instance on the same VPS
+ * - Works with VpsIdleReaper + WorkspaceSnapshot so idle VMs preserve/push code before destroy
  */
-export class VercelSandboxProvider implements SandboxProvider {
-  readonly name = "vercel" as const;
+export class FirecrackerSandboxProvider implements SandboxProvider {
+  readonly name = "firecracker" as const;
 
-  async boot(_runId: string): Promise<SandboxInstance> {
-    if (!process.env.VERCEL_SANDBOX_TOKEN) {
-      throw new Error("VERCEL_SANDBOX_TOKEN is required when SANDBOX_PROVIDER=vercel");
+  constructor(
+    private readonly vpsUrl = process.env.FIRECRACKER_VPS_URL ?? "",
+    private readonly vpsSecret = process.env.SANDBOX_VPS_SECRET ?? "",
+    private readonly maxMemoryMib = Math.min(
+      MAX_FIRECRACKER_RAM_MIB,
+      Number(process.env.SANDBOX_MAX_RAM_MIB ?? MAX_FIRECRACKER_RAM_MIB),
+    ),
+  ) {}
+
+  private async rpc<T>(path: string, method: "GET" | "POST" | "DELETE", body?: unknown): Promise<T> {
+    if (!this.vpsUrl || !this.vpsSecret) {
+      throw new Error(
+        "FIRECRACKER_VPS_URL and SANDBOX_VPS_SECRET are required when SANDBOX_PROVIDER=firecracker",
+      );
     }
-    throw new Error(
-      "VercelSandboxProvider: install @vercel/sandbox and wire Sandbox.create() when deploying to prod.",
+    const res = await fetch(`${this.vpsUrl.replace(/\/$/, "")}${path}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${this.vpsSecret}`,
+        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(130_000),
+    });
+    const json = (await res.json().catch(() => ({}))) as T & { error?: string };
+    if (!res.ok) {
+      throw new Error(json.error ?? `Firecracker VPS RPC ${path} failed (${res.status})`);
+    }
+    return json;
+  }
+
+  async boot(runId: string, envVars: Record<string, string> = {}): Promise<SandboxInstance> {
+    const clean = sanitizeEnvVars(envVars);
+    const booted = await this.rpc<{ vmId: string; previewUrl: string }>("/vms", "POST", {
+      runId,
+      memoryMib: this.maxMemoryMib,
+      envVars: clean,
+    });
+    return new FirecrackerSandboxInstance(booted.vmId, booted.previewUrl, this.rpc.bind(this));
+  }
+
+  rehydrate(runId: string, workDir: string): SandboxInstance | null {
+    if (!workDir.startsWith("fc:")) return null;
+    const vmId = workDir.slice(3);
+    const previewDomain = process.env.FIRECRACKER_PREVIEW_DOMAIN ?? "preview.localhost";
+    return new FirecrackerSandboxInstance(
+      vmId,
+      `https://${runId}.${previewDomain}`,
+      this.rpc.bind(this),
     );
+  }
+}
+
+class FirecrackerSandboxInstance implements SandboxInstance {
+  readonly provider = "firecracker" as const;
+  readonly workDir: string;
+  lastActivityAt = Date.now();
+
+  constructor(
+    readonly id: string,
+    private readonly defaultPreviewUrl: string,
+    private readonly rpc: <T>(
+      path: string,
+      method: "GET" | "POST" | "DELETE",
+      body?: unknown,
+    ) => Promise<T>,
+  ) {
+    this.workDir = `fc:${id}`;
+  }
+
+  touch(): void {
+    this.lastActivityAt = Date.now();
+  }
+
+  exec(
+    cmd: string,
+    opts?: { timeoutMs?: number; env?: Record<string, string>; signal?: AbortSignal },
+  ): Promise<ExecResult> {
+    this.touch();
+    return this.rpc<ExecResult>(`/vms/${this.id}/exec`, "POST", {
+      cmd,
+      timeoutMs: opts?.timeoutMs,
+    });
+  }
+
+  execArgv(
+    argv: string[],
+    opts?: { timeoutMs?: number; env?: Record<string, string>; signal?: AbortSignal },
+  ): Promise<ExecResult> {
+    this.touch();
+    return this.rpc<ExecResult>(`/vms/${this.id}/exec`, "POST", {
+      argv,
+      timeoutMs: opts?.timeoutMs,
+    });
+  }
+
+  async readFile(relPath: string): Promise<string> {
+    this.touch();
+    assertSafePath("/workspace", relPath, { allowProtected: true, allowEnvFiles: false });
+    const res = await this.rpc<{ content: string }>(`/vms/${this.id}/files/read`, "POST", {
+      path: relPath,
+    });
+    return res.content;
+  }
+
+  async readFileBuffer(relPath: string): Promise<Buffer> {
+    this.touch();
+    assertSafePath("/workspace", relPath, { allowProtected: true, allowEnvFiles: false });
+    const res = await this.rpc<{ base64: string }>(`/vms/${this.id}/files/read`, "POST", {
+      path: relPath,
+      base64: true,
+    });
+    return Buffer.from(res.base64, "base64");
+  }
+
+  async writeFile(relPath: string, content: string): Promise<void> {
+    this.touch();
+    assertSafePath("/workspace", relPath, { allowEnvFiles: false });
+    await this.rpc(`/vms/${this.id}/files/write`, "POST", { path: relPath, content });
+  }
+
+  async writeFileBuffer(relPath: string, data: Buffer): Promise<void> {
+    this.touch();
+    assertSafePath("/workspace", relPath, { allowEnvFiles: false });
+    await this.rpc(`/vms/${this.id}/files/write`, "POST", {
+      path: relPath,
+      base64: data.toString("base64"),
+    });
+  }
+
+  async deleteFile(relPath: string): Promise<void> {
+    this.touch();
+    assertSafePath("/workspace", relPath, { allowEnvFiles: false });
+    await this.rpc(`/vms/${this.id}/files/delete`, "POST", { path: relPath });
+  }
+
+  async writeEnvFiles(envVars: Record<string, string>): Promise<void> {
+    this.touch();
+    const clean = sanitizeEnvVars(envVars);
+    await this.rpc(`/vms/${this.id}/env`, "POST", { envVars: clean });
+  }
+
+  async listFiles(relDir = "."): Promise<string[]> {
+    this.touch();
+    const res = await this.rpc<{ files: string[] }>(`/vms/${this.id}/files/list`, "POST", {
+      relDir,
+    });
+    return res.files;
+  }
+
+  async listDocs(filter?: string): Promise<string[]> {
+    this.touch();
+    const res = await this.rpc<{ docs: string[] }>(`/vms/${this.id}/docs/list`, "POST", {
+      filter,
+    });
+    return res.docs;
+  }
+
+  async grep(pattern: string, relDir = "."): Promise<GrepMatch[]> {
+    this.touch();
+    const res = await this.rpc<{ matches: GrepMatch[] }>(`/vms/${this.id}/files/grep`, "POST", {
+      pattern,
+      relDir,
+    });
+    return res.matches;
+  }
+
+  async gitCheckpoint(message: string): Promise<string> {
+    this.touch();
+    const res = await this.rpc<{ hash: string }>(`/vms/${this.id}/git/checkpoint`, "POST", {
+      message,
+    });
+    return res.hash;
+  }
+
+  async gitRollback(commitHash: string): Promise<void> {
+    this.touch();
+    await this.rpc(`/vms/${this.id}/git/rollback`, "POST", { commitHash });
+  }
+
+  async startServer(): Promise<RunningServer> {
+    this.touch();
+    const res = await this.rpc<{ port: number; previewUrl?: string }>(
+      `/vms/${this.id}/server/start`,
+      "POST",
+      {},
+    );
+    return {
+      port: res.port,
+      previewUrl: res.previewUrl ?? this.defaultPreviewUrl,
+      stop: async () => {
+        await this.rpc(`/vms/${this.id}/server/stop`, "POST", {}).catch(() => {});
+      },
+    };
+  }
+
+  async verifyRuntime(routes: string[], apiRoutes?: string[]): Promise<RuntimeVerifyResult> {
+    this.touch();
+    return this.rpc<RuntimeVerifyResult>(`/vms/${this.id}/verify-runtime`, "POST", {
+      routes,
+      apiRoutes,
+    });
+  }
+
+  async destroy(): Promise<void> {
+    await this.rpc(`/vms/${this.id}`, "DELETE");
   }
 }
 
 export function createSandboxProvider(): SandboxProvider {
   const mode = process.env.SANDBOX_PROVIDER ?? "local";
-  return mode === "vercel" ? new VercelSandboxProvider() : new LocalSandboxProvider();
+  if (mode === "firecracker") {
+    return new FirecrackerSandboxProvider();
+  }
+  return new LocalSandboxProvider();
 }

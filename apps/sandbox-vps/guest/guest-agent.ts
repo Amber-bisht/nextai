@@ -1,0 +1,235 @@
+import { Hono } from "hono";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
+
+/**
+ * Lightweight agent running INSIDE each Firecracker microVM at :9090.
+ * Executes bounded workspace operations inside /workspace.
+ */
+const WORKSPACE = process.env.GUEST_WORKSPACE ?? "/workspace";
+const BINARY_EXT_RE = /\.(png|jpe?g|webp|gif|ico|woff2?|ttf|eot|pdf|zip|mp4|mp3)$/i;
+const ENV_FILE_RE = /^\.env(?:\.(?!example$)[\w.-]+)?$/i;
+
+let previewProc: ReturnType<typeof Bun.spawn> | null = null;
+
+function safePath(relPath: string, allowEnv = false): string {
+  if (!relPath || relPath.startsWith("/") || relPath.includes("\0")) {
+    throw new Error(`Invalid path: ${relPath}`);
+  }
+  const norm = relPath.replace(/\\/g, "/").replace(/^\.\//, "");
+  if (norm === ".git" || norm.startsWith(".git/")) {
+    throw new Error("Cannot access .git");
+  }
+  const base = norm.split("/").pop() ?? norm;
+  if (!allowEnv && (ENV_FILE_RE.test(norm) || ENV_FILE_RE.test(base))) {
+    throw new Error(`Blocked env file: ${norm}`);
+  }
+  const root = resolve(WORKSPACE);
+  const abs = resolve(root, norm);
+  const rel = relative(root, abs).replace(/\\/g, "/");
+  if (!rel || rel.startsWith("..")) {
+    throw new Error(`Path traversal blocked: ${relPath}`);
+  }
+  return abs;
+}
+
+function walkFiles(root: string, dir: string, out: string[]): void {
+  if (!existsSync(dir)) return;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (
+      entry.name === "node_modules" ||
+      entry.name === ".next" ||
+      entry.name === ".git" ||
+      (entry.name.startsWith(".env") && entry.name !== ".env.example")
+    ) {
+      continue;
+    }
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) walkFiles(root, full, out);
+    else out.push(full.slice(root.length + 1).replace(/\\/g, "/"));
+  }
+}
+
+function walkDocs(root: string, dir: string, out: string[]): void {
+  if (!existsSync(dir)) return;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) walkDocs(root, full, out);
+    else if (/\.(md|mdx)$/i.test(entry.name)) out.push(full.slice(root.length + 1).replace(/\\/g, "/"));
+  }
+}
+
+const app = new Hono();
+
+app.get("/health", (c) => c.json({ ok: true }));
+
+app.post("/exec", async (c) => {
+  const body = (await c.req.json()) as { argv?: string[]; cmd?: string; timeoutMs?: number };
+  const timeoutMs = body.timeoutMs ?? 60_000;
+  const cmdArgv = body.argv?.length ? body.argv : ["/bin/sh", "-c", body.cmd ?? "true"];
+  const start = Date.now();
+  const proc = Bun.spawn(cmdArgv, {
+    cwd: WORKSPACE,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    proc.kill("SIGKILL");
+  }, timeoutMs);
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  clearTimeout(timer);
+  return c.json({ exitCode, stdout, stderr, durationMs: Date.now() - start, timedOut });
+});
+
+app.post("/files/read", async (c) => {
+  const { path, base64 } = (await c.req.json()) as { path: string; base64?: boolean };
+  const abs = safePath(path);
+  if (base64) {
+    return c.json({ base64: readFileSync(abs).toString("base64") });
+  }
+  return c.json({ content: readFileSync(abs, "utf8") });
+});
+
+app.post("/files/write", async (c) => {
+  const { path, content, base64 } = (await c.req.json()) as {
+    path: string;
+    content?: string;
+    base64?: string;
+  };
+  const abs = safePath(path);
+  mkdirSync(dirname(abs), { recursive: true });
+  if (base64) writeFileSync(abs, Buffer.from(base64, "base64"));
+  else writeFileSync(abs, content ?? "", "utf8");
+  return c.json({ ok: true });
+});
+
+app.post("/files/delete", async (c) => {
+  const { path } = (await c.req.json()) as { path: string };
+  const abs = safePath(path);
+  rmSync(abs, { force: true });
+  return c.json({ ok: true });
+});
+
+app.post("/files/list", async (c) => {
+  const { relDir } = (await c.req.json()) as { relDir?: string };
+  const base = !relDir || relDir === "." ? WORKSPACE : safePath(relDir);
+  const out: string[] = [];
+  walkFiles(WORKSPACE, base, out);
+  return c.json({ files: out.sort() });
+});
+
+app.post("/files/grep", async (c) => {
+  const { pattern, relDir } = (await c.req.json()) as { pattern: string; relDir?: string };
+  const base = !relDir || relDir === "." ? WORKSPACE : safePath(relDir);
+  const files: string[] = [];
+  walkFiles(WORKSPACE, base, files);
+  const matches: Array<{ file: string; line: number; text: string }> = [];
+  const lower = pattern.toLowerCase();
+  for (const f of files.sort()) {
+    if (BINARY_EXT_RE.test(f)) continue;
+    const lines = readFileSync(join(WORKSPACE, f), "utf8").split("\n");
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i]!.toLowerCase().includes(lower)) {
+        matches.push({ file: f, line: i + 1, text: lines[i]!.slice(0, 200) });
+        if (matches.length >= 60) return c.json({ matches });
+      }
+    }
+  }
+  return c.json({ matches });
+});
+
+app.post("/docs/list", async (c) => {
+  const { filter } = (await c.req.json()) as { filter?: string };
+  const docs: string[] = [];
+  walkDocs(WORKSPACE, join(WORKSPACE, "docs"), docs);
+  walkDocs(WORKSPACE, join(WORKSPACE, "node_modules/next/dist/docs"), docs);
+  const q = (filter ?? "").trim().toLowerCase();
+  const filtered = q ? docs.filter((d) => d.toLowerCase().includes(q)) : docs;
+  return c.json({ docs: filtered.sort().slice(0, 120) });
+});
+
+app.post("/env", async (c) => {
+  const { envVars } = (await c.req.json()) as { envVars: Record<string, string> };
+  const localContent = Object.entries(envVars)
+    .map(([k, v]) => `${k}=${/[\s#"']/.test(v) ? JSON.stringify(v) : v}`)
+    .join("\n");
+  writeFileSync(join(WORKSPACE, ".env.local"), localContent ? `${localContent}\n` : "", "utf8");
+  const exampleContent = Object.keys(envVars).map((k) => `${k}=`).join("\n");
+  writeFileSync(join(WORKSPACE, ".env.example"), exampleContent ? `${exampleContent}\n` : "", "utf8");
+  return c.json({ ok: true });
+});
+
+app.post("/git/checkpoint", async (c) => {
+  const { message } = (await c.req.json()) as { message: string };
+  Bun.spawnSync(["git", "add", "-A"], { cwd: WORKSPACE });
+  Bun.spawnSync(["git", "commit", "--allow-empty", "-m", message], { cwd: WORKSPACE });
+  const rev = Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: WORKSPACE });
+  return c.json({ hash: rev.stdout.toString().trim() });
+});
+
+app.post("/git/rollback", async (c) => {
+  const { commitHash } = (await c.req.json()) as { commitHash: string };
+  Bun.spawnSync(["git", "reset", "--hard", commitHash], { cwd: WORKSPACE });
+  Bun.spawnSync(["git", "clean", "-fd"], { cwd: WORKSPACE });
+  return c.json({ ok: true });
+});
+
+app.post("/server/start", async (c) => {
+  const { port } = (await c.req.json()) as { port?: number };
+  if (previewProc) return c.json({ ok: true });
+  const targetPort = String(port ?? 3000);
+  previewProc = Bun.spawn(["./node_modules/.bin/next", "start", "-p", targetPort, "-H", "0.0.0.0"], {
+    cwd: WORKSPACE,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  for (let i = 0; i < 60; i++) {
+    const res = await fetch(`http://127.0.0.1:${targetPort}/api/health`).catch(() => null);
+    if (res?.ok) return c.json({ ok: true });
+    await Bun.sleep(300);
+  }
+  previewProc.kill("SIGKILL");
+  previewProc = null;
+  return c.json({ error: "Next.js server inside Firecracker VM failed to start." }, 500);
+});
+
+app.post("/server/stop", (c) => {
+  if (previewProc) {
+    previewProc.kill("SIGTERM");
+    previewProc = null;
+  }
+  return c.json({ ok: true });
+});
+
+app.get("/snapshot", (c) => {
+  const filesList: string[] = [];
+  walkFiles(WORKSPACE, WORKSPACE, filesList);
+  const files = filesList.map((path) => {
+    const abs = join(WORKSPACE, path);
+    if (BINARY_EXT_RE.test(path)) {
+      return { path, encoding: "base64", content: readFileSync(abs).toString("base64") };
+    }
+    return { path, encoding: "utf-8", content: readFileSync(abs, "utf8") };
+  });
+  const rev = Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: WORKSPACE });
+  return c.json({ commitHash: rev.stdout.toString().trim(), files });
+});
+
+export default {
+  port: Number(process.env.GUEST_AGENT_PORT ?? 9090),
+  hostname: "0.0.0.0",
+  fetch: app.fetch,
+};

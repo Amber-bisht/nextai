@@ -33,11 +33,17 @@ export interface ToolCall {
   };
 }
 
+export interface TokenUsage {
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+}
+
 export interface RouterCompletionResult {
   message: ChatMessage;
   provider: ProviderId;
   model: string;
-  usage?: { promptTokens: number; completionTokens: number; totalTokens: number };
+  usage?: TokenUsage;
 }
 
 const PROVIDER_ENDPOINTS: Record<ProviderId, string> = {
@@ -135,6 +141,23 @@ export function getRoleTargets(role: AgentRole): ModelTarget[] {
   return defaults[role];
 }
 
+function extractJsonObject(raw: string): string {
+  const trimmed = raw.trim();
+  const withoutThink = trimmed.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+  const unfenced = withoutThink
+    .replace(/^```json\s*/i, "")
+    .replace(/^```\s*/i, "")
+    .replace(/\s*```$/, "")
+    .trim();
+
+  const firstBrace = unfenced.indexOf("{");
+  const lastBrace = unfenced.lastIndexOf("}");
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    return unfenced.slice(firstBrace, lastBrace + 1);
+  }
+  return unfenced;
+}
+
 export class MultiModelRouter {
   async chatCompletion(params: {
     role: AgentRole;
@@ -144,7 +167,12 @@ export class MultiModelRouter {
     maxTokens?: number;
     responseFormatJson?: boolean;
     timeoutMs?: number;
+    signal?: AbortSignal;
   }): Promise<RouterCompletionResult> {
+    if (params.signal?.aborted) {
+      throw new Error("Run cancelled by user.");
+    }
+
     const targets = getRoleTargets(params.role);
     const available = targets.filter((t) => getProviderApiKeys(t.provider).length > 0);
 
@@ -161,6 +189,10 @@ export class MultiModelRouter {
       const url = PROVIDER_ENDPOINTS[target.provider];
 
       for (let keyIdx = 0; keyIdx < keys.length; keyIdx++) {
+        if (params.signal?.aborted) {
+          throw new Error("Run cancelled by user.");
+        }
+
         const apiKey = keys[keyIdx]!;
         const headers: Record<string, string> = {
           "Content-Type": "application/json",
@@ -176,7 +208,7 @@ export class MultiModelRouter {
             model: target.model,
             messages: params.messages,
             temperature: params.temperature ?? 0.2,
-            max_tokens: params.maxTokens ?? 4096,
+            max_tokens: params.maxTokens ?? 8192,
           };
           if (params.tools && params.tools.length > 0) {
             body.tools = params.tools;
@@ -185,11 +217,16 @@ export class MultiModelRouter {
           if (useResponseFormat) {
             body.response_format = { type: "json_object" };
           }
+          const timeoutSignal = AbortSignal.timeout(params.timeoutMs ?? 45_000);
+          const signal = params.signal
+            ? AbortSignal.any([timeoutSignal, params.signal])
+            : timeoutSignal;
+
           return fetch(url, {
             method: "POST",
             headers,
             body: JSON.stringify(body),
-            signal: AbortSignal.timeout(params.timeoutMs ?? 45_000),
+            signal,
           });
         };
 
@@ -204,6 +241,13 @@ export class MultiModelRouter {
             errors.push(
               `${target.provider}/${target.model} (key #${keyIdx + 1}) HTTP ${res.status}: ${errText.slice(0, 200)}`,
             );
+            if (res.status === 429 || res.status >= 500) {
+              const retryAfter = Number(res.headers.get("retry-after"));
+              const delayMs = Number.isFinite(retryAfter) && retryAfter > 0
+                ? Math.min(retryAfter * 1000, 3_000)
+                : Math.min(400 * 2 ** keyIdx + Math.floor(Math.random() * 150), 2_500);
+              await Bun.sleep(delayMs);
+            }
             if (res.status === 404 || res.status === 410) {
               break;
             }
@@ -233,6 +277,9 @@ export class MultiModelRouter {
               : undefined,
           };
         } catch (err) {
+          if (params.signal?.aborted) {
+            throw new Error("Run cancelled by user.");
+          }
           errors.push(
             `${target.provider}/${target.model} (key #${keyIdx + 1}): ${
               err instanceof Error ? err.message : String(err)
@@ -248,40 +295,67 @@ export class MultiModelRouter {
   async generateJSON<T>(params: {
     role: AgentRole;
     messages: ChatMessage[];
-    schema: z.ZodType<T, z.ZodTypeDef, unknown>;
+    schema: z.ZodType<T>;
     timeoutMs?: number;
-  }): Promise<{ data: T; provider: ProviderId; model: string; totalTokens: number }> {
-    const res = await this.chatCompletion({
-      role: params.role,
-      messages: params.messages,
-      responseFormatJson: true,
-      temperature: 0.1,
-      timeoutMs: params.timeoutMs,
-    });
+    maxTokens?: number;
+    signal?: AbortSignal;
+  }): Promise<{
+    data: T;
+    provider: ProviderId;
+    model: string;
+    promptTokens?: number;
+    completionTokens?: number;
+    totalTokens: number;
+  }> {
+    let promptTokens = 0;
+    let completionTokens = 0;
+    let totalTokens = 0;
+    let attemptMessages = [...params.messages];
+    let lastError: unknown;
 
-    const raw = (res.message.content ?? "").trim();
-    const withoutThink = raw.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
-    const unfenced = withoutThink
-      .replace(/^```json\s*/i, "")
-      .replace(/^```\s*/i, "")
-      .replace(/\s*```$/, "")
-      .trim();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const res = await this.chatCompletion({
+        role: params.role,
+        messages: attemptMessages,
+        responseFormatJson: true,
+        temperature: 0.1,
+        maxTokens: params.maxTokens ?? 8192,
+        timeoutMs: params.timeoutMs,
+        signal: params.signal,
+      });
 
-    let jsonText = unfenced;
-    const firstBrace = unfenced.indexOf("{");
-    const lastBrace = unfenced.lastIndexOf("}");
-    if (firstBrace !== -1 && lastBrace > firstBrace) {
-      jsonText = unfenced.slice(firstBrace, lastBrace + 1);
+      promptTokens += res.usage?.promptTokens ?? 0;
+      completionTokens += res.usage?.completionTokens ?? 0;
+      totalTokens += res.usage?.totalTokens ?? 0;
+
+      const raw = res.message.content ?? "";
+      try {
+        const jsonText = extractJsonObject(raw);
+        const parsed = JSON.parse(jsonText);
+        const validated = params.schema.parse(parsed);
+        return {
+          data: validated,
+          provider: res.provider,
+          model: res.model,
+          promptTokens,
+          completionTokens,
+          totalTokens,
+        };
+      } catch (err) {
+        lastError = err;
+        attemptMessages = [
+          ...params.messages,
+          { role: "assistant", content: raw.slice(0, 3000) },
+          {
+            role: "user",
+            content: `Your previous response failed JSON/schema validation: ${
+              err instanceof Error ? err.message : String(err)
+            }. Return ONLY valid JSON matching the required schema.`,
+          },
+        ];
+      }
     }
 
-    const parsed = JSON.parse(jsonText);
-    const validated = params.schema.parse(parsed);
-
-    return {
-      data: validated,
-      provider: res.provider,
-      model: res.model,
-      totalTokens: res.usage?.totalTokens ?? 0,
-    };
+    throw lastError instanceof Error ? lastError : new Error(String(lastError));
   }
 }

@@ -1,11 +1,12 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 
 function deriveAesKeyBuffer(): Buffer {
-  const secret = process.env.SESSION_SECRET;
-  if (process.env.NODE_ENV === "production" && (!secret || secret.length < 16)) {
-    throw new Error("SESSION_SECRET (>= 16 chars) is required in production.");
+  const secret = process.env.SESSION_SECRET?.trim();
+  if (process.env.NODE_ENV === "production" && (!secret || secret.length < 32)) {
+    throw new Error("SESSION_SECRET (>= 32 chars) is required in production.");
   }
-  const effective = secret ?? "dev-only-insecure-secret-change-me";
+  const effective =
+    secret && secret.length > 0 ? secret : "dev-only-insecure-secret-change-me";
   return createHash("sha256").update(effective, "utf8").digest();
 }
 

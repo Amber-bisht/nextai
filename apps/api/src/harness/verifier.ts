@@ -11,22 +11,27 @@ export interface VerificationResult {
   violations?: GuardViolation[];
   logs: string;
   durationMs: number;
+  usedPlaywright?: boolean;
 }
 
 const SCRIPT_SRC_RE = /<script[^>]+src=["']([^"']*\/_next\/static\/[^"']+)["']/gi;
 
 /**
- * Runs Gate 0.5 (Anti-Legacy & Secret Guard), Gate 1 (tsc + next build),
- * and Gate 2 (Runtime HTTP + Next.js static chunk health check).
+ * Runs Gate 0.5 (Anti-Legacy & Secret Guard), Gate 1 (prisma + tsc + next build),
+ * and Gate 2 (Single-VPS Playwright when remote Firecracker, or strict HTTP + chunk verification locally).
  */
 export async function verifySandbox(
   sandbox: SandboxInstance,
   routes: string[] = ["/"],
-  opts: { allowDestructiveSql?: boolean } = {},
+  opts: {
+    allowDestructiveSql?: boolean;
+    apiRoutes?: string[];
+    signal?: AbortSignal;
+  } = {},
 ): Promise<VerificationResult> {
   const start = Date.now();
 
-  // Gate 0.5: Anti-legacy, destructive SQL & secret leak scan (<50ms)
+  // Gate 0.5: Anti-legacy, destructive SQL, client/server secret leak scan
   const allFiles = await sandbox.listFiles();
   const sourcePaths = allFiles.filter(
     (p) =>
@@ -61,49 +66,89 @@ export async function verifySandbox(
 
   // Gate 1: Prisma validate/generate + TypeScript + Next.js production build
   if (allFiles.includes("prisma/schema.prisma")) {
-    const prismaRes = await sandbox.exec("npx prisma validate && npx prisma generate", {
+    const prismaValidate = await sandbox.execArgv(["npx", "prisma", "validate"], {
       timeoutMs: 60_000,
+      signal: opts.signal,
     });
-    if (prismaRes.exitCode !== 0) {
+    if (prismaValidate.exitCode !== 0) {
       return {
         passed: false,
         failedGate: "GATE_1_STATIC",
         logs: redactConnectionSecrets(
-          `prisma validate/generate failed:\n${prismaRes.stdout}\n${prismaRes.stderr}`,
+          `prisma validate failed:\n${prismaValidate.stdout}\n${prismaValidate.stderr}`,
+        ),
+        durationMs: Date.now() - start,
+      };
+    }
+
+    const prismaGen = await sandbox.execArgv(["npx", "prisma", "generate"], {
+      timeoutMs: 60_000,
+      signal: opts.signal,
+    });
+    if (prismaGen.exitCode !== 0) {
+      return {
+        passed: false,
+        failedGate: "GATE_1_STATIC",
+        logs: redactConnectionSecrets(
+          `prisma generate failed:\n${prismaGen.stdout}\n${prismaGen.stderr}`,
         ),
         durationMs: Date.now() - start,
       };
     }
   }
 
-  const tscRes = await sandbox.exec("npx tsc --noEmit", { timeoutMs: 60_000 });
+  const tscRes = await sandbox.execArgv(["npx", "tsc", "--noEmit"], {
+    timeoutMs: 60_000,
+    signal: opts.signal,
+  });
   if (tscRes.exitCode !== 0) {
     return {
       passed: false,
       failedGate: "GATE_1_STATIC",
-      logs: redactConnectionSecrets(
-        `tsc --noEmit failed:\n${tscRes.stdout}\n${tscRes.stderr}`,
-      ),
+      logs: redactConnectionSecrets(`tsc --noEmit failed:\n${tscRes.stdout}\n${tscRes.stderr}`),
       durationMs: Date.now() - start,
     };
   }
 
-  const buildRes = await sandbox.exec("npm run build", { timeoutMs: 120_000 });
+  const buildRes = await sandbox.execArgv(["npm", "run", "build"], {
+    timeoutMs: 120_000,
+    signal: opts.signal,
+  });
   if (buildRes.exitCode !== 0) {
     return {
       passed: false,
       failedGate: "GATE_1_STATIC",
-      logs: redactConnectionSecrets(
-        `npm run build failed:\n${buildRes.stdout}\n${buildRes.stderr}`,
-      ),
+      logs: redactConnectionSecrets(`npm run build failed:\n${buildRes.stdout}\n${buildRes.stderr}`),
       durationMs: Date.now() - start,
     };
   }
 
-  // Gate 2: Runtime smoke test + scripts-dead check
+  // Gate 2 (Remote VPS Single Pooled Playwright when available)
+  if (sandbox.verifyRuntime) {
+    const pwRes = await sandbox.verifyRuntime(routes, opts.apiRoutes);
+    if (!pwRes.passed) {
+      return {
+        passed: false,
+        failedGate: "GATE_2_RUNTIME",
+        logs: redactConnectionSecrets(pwRes.logs),
+        durationMs: Date.now() - start,
+        usedPlaywright: true,
+      };
+    }
+    return {
+      passed: true,
+      logs: pwRes.logs,
+      durationMs: Date.now() - start,
+      usedPlaywright: true,
+    };
+  }
+
+  // Gate 2 (Local HTTP smoke test + strict 404/chunk checks)
   const server = await sandbox.startServer();
   try {
-    const healthRes = await fetch(`${server.previewUrl}/api/health`);
+    const healthRes = await fetch(`${server.previewUrl}/api/health`, {
+      signal: AbortSignal.timeout(8_000),
+    });
     if (!healthRes.ok) {
       return {
         passed: false,
@@ -113,16 +158,29 @@ export async function verifySandbox(
       };
     }
 
-    for (const route of routes) {
-      const url = `${server.previewUrl}${route.startsWith("/") ? route : `/${route}`}`;
-      const pageRes = await fetch(url);
-      if (pageRes.status >= 500) {
+    let verifiedCount = 0;
+    for (const rawRoute of routes) {
+      const route = rawRoute.startsWith("/") ? rawRoute : `/${rawRoute}`;
+      if (route.includes("[")) continue;
+
+      const url = `${server.previewUrl}${route}`;
+      const pageRes = await fetch(url, {
+        redirect: "manual",
+        signal: AbortSignal.timeout(10_000),
+      });
+      // Fail on 404/4xx as well as 5xx (allow 3xx redirects e.g. auth guard)
+      if (pageRes.status >= 400) {
         return {
           passed: false,
           failedGate: "GATE_2_RUNTIME",
           logs: `Route ${route} returned HTTP ${pageRes.status}`,
           durationMs: Date.now() - start,
         };
+      }
+
+      if (pageRes.status >= 300 && pageRes.status < 400) {
+        verifiedCount++;
+        continue;
       }
 
       const html = await pageRes.text();
@@ -135,10 +193,11 @@ export async function verifySandbox(
         };
       }
 
-      // Verify /_next/static/** JS chunks actually load (prevents scripts-dead SSR-only pages)
       const chunkUrls = Array.from(html.matchAll(SCRIPT_SRC_RE), (m) => m[1]);
       for (const chunkPath of chunkUrls.slice(0, 6)) {
-        const chunkRes = await fetch(`${server.previewUrl}${chunkPath}`);
+        const chunkRes = await fetch(`${server.previewUrl}${chunkPath}`, {
+          signal: AbortSignal.timeout(8_000),
+        });
         if (!chunkRes.ok) {
           return {
             passed: false,
@@ -148,12 +207,30 @@ export async function verifySandbox(
           };
         }
       }
+      verifiedCount++;
+    }
+
+    for (const rawApi of opts.apiRoutes ?? []) {
+      const apiRoute = rawApi.startsWith("/") ? rawApi : `/${rawApi}`;
+      if (apiRoute.includes("[") || apiRoute === "/api/health") continue;
+      const apiRes = await fetch(`${server.previewUrl}${apiRoute}`, {
+        signal: AbortSignal.timeout(5_000),
+      }).catch(() => null);
+      if (apiRes && (apiRes.status === 404 || apiRes.status >= 500)) {
+        return {
+          passed: false,
+          failedGate: "GATE_2_RUNTIME",
+          logs: `API route ${apiRoute} returned HTTP ${apiRes.status}`,
+          durationMs: Date.now() - start,
+        };
+      }
     }
 
     return {
       passed: true,
-      logs: `All gates passed (${routes.length} route(s) verified, static chunks OK).`,
+      logs: `All gates passed (${verifiedCount} route(s) verified, static chunks OK).`,
       durationMs: Date.now() - start,
+      usedPlaywright: false,
     };
   } finally {
     await server.stop();

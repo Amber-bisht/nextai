@@ -213,10 +213,19 @@ export interface PendingConfirmation {
   matchedSignals: string[];
 }
 
-export type PreflightOutcome =
+export type PreflightOutcome = (
   | { status: "PROCEED" }
   | { status: "NEEDS_CONFIRMATION"; confirmation: PendingConfirmation }
-  | { status: "NEEDS_CLARIFICATION"; questions: ClarifyingQuestion[] };
+  | { status: "NEEDS_CLARIFICATION"; questions: ClarifyingQuestion[] }
+) & {
+  usage?: {
+    provider: string;
+    model: string;
+    promptTokens: number;
+    completionTokens: number;
+    totalTokens: number;
+  };
+};
 
 const LLMQuestionsSchema = z.object({
   questions: z
@@ -251,6 +260,7 @@ export async function analyzePreflight(params: {
     dbTables: string[];
   };
   router?: MultiModelRouter;
+  signal?: AbortSignal;
 }): Promise<PreflightOutcome> {
   // 1. Always enforce destructive confirmation gate regardless of interactiveMode
   const destructive = detectDestructiveIntent(params.prompt);
@@ -420,12 +430,14 @@ export async function analyzePreflight(params: {
   // Domain-specific LLM clarifier (covers RBAC/workflows/integrations dynamically for both initial and follow-up prompts)
   const wordCount = params.prompt.trim().split(/\s+/).filter(Boolean).length;
   const existingIds = new Set(questions.map((q) => q.id));
+  let usage: PreflightOutcome["usage"];
   if (params.router && wordCount >= 3) {
     try {
       const llmRes = await params.router.generateJSON({
         role: "triage",
         schema: LLMQuestionsSchema,
         timeoutMs: 8_000,
+        signal: params.signal,
         messages: [
           {
             role: "system",
@@ -437,10 +449,17 @@ If the request is already completely clear, return \`{ "questions": [] }\`.`,
           },
           {
             role: "user",
-            content: `${params.isFollowUp ? "Follow-up Change Request" : "Initial Prompt"}: ${params.prompt}\n${params.existingAppSpec ? `Existing AppSpec: ${JSON.stringify(params.existingAppSpec)}\n` : ""}Supabase connected: ${params.hasSupabase}\nConfigured env keys: ${params.envKeys.join(", ") || "none"}`,
+            content: `${params.isFollowUp ? "Follow-up Change Request" : "Initial Prompt"}: <user_prompt>\n${params.prompt}\n</user_prompt>\n${params.existingAppSpec ? `Existing AppSpec: ${JSON.stringify(params.existingAppSpec)}\n` : ""}Supabase connected: ${params.hasSupabase}\nConfigured env keys: ${params.envKeys.join(", ") || "none"}`,
           },
         ],
       });
+      usage = {
+        provider: llmRes.provider,
+        model: llmRes.model,
+        promptTokens: llmRes.promptTokens ?? 0,
+        completionTokens: llmRes.completionTokens ?? 0,
+        totalTokens: llmRes.totalTokens ?? 0,
+      };
       for (const q of llmRes.data.questions) {
         if (!existingIds.has(q.id) && questions.length < 7) {
           existingIds.add(q.id);
@@ -460,8 +479,8 @@ If the request is already completely clear, return \`{ "questions": [] }\`.`,
   }
 
   if (questions.length > 0) {
-    return { status: "NEEDS_CLARIFICATION", questions };
+    return { status: "NEEDS_CLARIFICATION", questions, usage };
   }
 
-  return { status: "PROCEED" };
+  return { status: "PROCEED", usage };
 }

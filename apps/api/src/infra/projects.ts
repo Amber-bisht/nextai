@@ -1,5 +1,6 @@
 import type { DesignPreferences } from "../harness/preflight";
 import { Prisma } from "../generated/prisma/client";
+import { MAX_PROJECTS_PER_ACCOUNT } from "./credits";
 import { getPrisma } from "./db";
 
 export interface ProjectRecord {
@@ -18,7 +19,9 @@ export interface ProjectRecord {
   repoUrl?: string;
   vercelDeployUrl?: string;
   status: string;
+  creditsUsed?: number;
   createdAt: string;
+  updatedAt?: string;
 }
 
 function toJsonInput(val: unknown): Prisma.InputJsonValue | undefined {
@@ -42,7 +45,9 @@ function mapRow(row: {
   repoUrl: string | null;
   vercelDeployUrl: string | null;
   status: string;
+  creditsUsed: number;
   createdAt: Date;
+  updatedAt: Date;
 }): ProjectRecord {
   return {
     id: row.id,
@@ -56,12 +61,27 @@ function mapRow(row: {
     supabaseProjectId: row.supabaseProjectId ?? undefined,
     supabaseProjectName: row.supabaseProjectName ?? undefined,
     githubRepoName: row.githubRepoName ?? undefined,
-    githubVisibility: (row.githubVisibility === "private" ? "private" : "public"),
+    githubVisibility: row.githubVisibility === "private" ? "private" : "public",
     repoUrl: row.repoUrl ?? undefined,
     vercelDeployUrl: row.vercelDeployUrl ?? undefined,
     status: row.status,
+    creditsUsed: Math.round((row.creditsUsed ?? 0) * 1000) / 1000,
     createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
   };
+}
+
+export class ProjectQuotaExceededError extends Error {
+  constructor(limit = MAX_PROJECTS_PER_ACCOUNT) {
+    super(
+      `Project limit reached (${limit} max active projects per account). Delete an existing project to create a new one.`,
+    );
+    this.name = "ProjectQuotaExceededError";
+  }
+}
+
+export async function countProjectsForUser(ownerEmail: string): Promise<number> {
+  return getPrisma().project.count({ where: { ownerEmail } });
 }
 
 export async function listProjectsForUser(ownerEmail: string): Promise<ProjectRecord[]> {
@@ -75,6 +95,46 @@ export async function listProjectsForUser(ownerEmail: string): Promise<ProjectRe
 export async function getProjectById(id: string): Promise<ProjectRecord | undefined> {
   const row = await getPrisma().project.findUnique({ where: { id } });
   return row ? mapRow(row) : undefined;
+}
+
+export async function getProjectByRunId(runId: string): Promise<ProjectRecord | undefined> {
+  const row = await getPrisma().project.findUnique({ where: { runId } });
+  return row ? mapRow(row) : undefined;
+}
+
+/**
+ * Atomically checks the hardcoded 5-projects-per-account limit using a per-user
+ * Postgres advisory transaction lock before creating the Project record.
+ */
+export async function createProjectWithQuota(record: ProjectRecord): Promise<void> {
+  await getPrisma().$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${record.ownerEmail}))`;
+    const count = await tx.project.count({ where: { ownerEmail: record.ownerEmail } });
+    if (count >= MAX_PROJECTS_PER_ACCOUNT) {
+      throw new ProjectQuotaExceededError(MAX_PROJECTS_PER_ACCOUNT);
+    }
+    await tx.project.create({
+      data: {
+        id: record.id,
+        ownerEmail: record.ownerEmail,
+        name: record.name,
+        prompt: record.prompt,
+        runId: record.runId,
+        design: toJsonInput(record.design),
+        envKeys: record.envKeys ?? [],
+        assets: record.assets ?? [],
+        supabaseProjectId: record.supabaseProjectId ?? null,
+        supabaseProjectName: record.supabaseProjectName ?? null,
+        githubRepoName: record.githubRepoName ?? null,
+        githubVisibility: record.githubVisibility ?? "public",
+        repoUrl: record.repoUrl ?? null,
+        vercelDeployUrl: record.vercelDeployUrl ?? null,
+        status: record.status,
+        creditsUsed: record.creditsUsed ?? 0,
+        createdAt: record.createdAt ? new Date(record.createdAt) : undefined,
+      },
+    });
+  });
 }
 
 export async function saveProject(record: ProjectRecord): Promise<void> {
@@ -131,6 +191,16 @@ export async function updateProjectByRunId(
       ...(patch.githubRepoName !== undefined
         ? { githubRepoName: patch.githubRepoName }
         : {}),
+      ...(patch.githubVisibility !== undefined
+        ? { githubVisibility: patch.githubVisibility }
+        : {}),
     },
   });
+}
+
+export async function deleteProjectForUser(id: string, ownerEmail: string): Promise<ProjectRecord | null> {
+  const existing = await getPrisma().project.findUnique({ where: { id } });
+  if (!existing || existing.ownerEmail !== ownerEmail) return null;
+  await getPrisma().project.delete({ where: { id } });
+  return mapRow(existing);
 }
