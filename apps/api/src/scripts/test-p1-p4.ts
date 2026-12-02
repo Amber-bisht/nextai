@@ -259,7 +259,10 @@ async function main() {
   assert((await decryptJson(tampered)) === null, "Tampered ciphertext must fail authentication tag verification");
 
   const autoTitle = suggestSiteName("Build an invoicing SaaS portal for dental clinics");
-  assert(autoTitle.length >= 3, `Expected suggested site name, got: ${autoTitle}`);
+  assert(
+    autoTitle.toLowerCase().startsWith("invoicing saas portal"),
+    `Expected clean suggested site name, got: ${autoTitle}`,
+  );
 
   const dbPopupRunner = new HarnessRunner(new CapturingMockRouter(), provider);
   const pausedDb = await dbPopupRunner.run({
@@ -271,7 +274,6 @@ async function main() {
     interactiveMode: true,
     keepServerAlive: false,
   });
-  console.log("   2d-step1:", pausedDb.state.phase);
   assert(
     pausedDb.state.phase === "AWAITING_DB_SETUP",
     `Expected AWAITING_DB_SETUP, got ${pausedDb.state.phase}`,
@@ -288,7 +290,6 @@ async function main() {
     interactiveMode: true,
     keepServerAlive: false,
   });
-  console.log("   2d-step2:", resumedBrandClarify.state.phase);
   assert(
     resumedBrandClarify.state.phase === "AWAITING_CLARIFICATION",
     `Expected AWAITING_CLARIFICATION after DB setup, got ${resumedBrandClarify.state.phase}`,

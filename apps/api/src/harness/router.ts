@@ -46,15 +46,58 @@ const PROVIDER_ENDPOINTS: Record<ProviderId, string> = {
   groq: "https://api.groq.com/openai/v1/chat/completions",
 };
 
-function getApiKey(provider: ProviderId): string | undefined {
-  switch (provider) {
-    case "openrouter":
-      return process.env.OPENROUTER_API_KEY;
-    case "nvidia":
-      return process.env.NVIDIA_API_KEY;
-    case "groq":
-      return process.env.GROQ_API_KEY;
+const PROVIDER_ENV_PREFIX: Record<ProviderId, string> = {
+  openrouter: "OPENROUTER_API_KEY",
+  nvidia: "NVIDIA_API_KEY",
+  groq: "GROQ_API_KEY",
+};
+
+const keyCursor: Record<ProviderId, number> = {
+  openrouter: 0,
+  nvidia: 0,
+  groq: 0,
+};
+
+/**
+ * Dynamically collects any number of API keys for a provider from env:
+ * - <PREFIX> (e.g. GROQ_API_KEY)
+ * - <PREFIX>_1, <PREFIX>_2, ... <PREFIX>_N (sorted numerically)
+ * - <PREFIX>S (comma/whitespace-separated list, e.g. GROQ_API_KEYS)
+ */
+export function getProviderApiKeys(provider: ProviderId): string[] {
+  const prefix = PROVIDER_ENV_PREFIX[provider];
+  const numberedKeys = Object.keys(process.env)
+    .filter((k) => new RegExp(`^${prefix}_\\d+$`).test(k))
+    .sort((a, b) => Number(a.slice(prefix.length + 1)) - Number(b.slice(prefix.length + 1)));
+
+  const rawValues: string[] = [];
+  if (process.env[prefix]) rawValues.push(process.env[prefix]!);
+  for (const envName of numberedKeys) {
+    if (process.env[envName]) rawValues.push(process.env[envName]!);
   }
+  const plural = process.env[`${prefix}S`];
+  if (plural) {
+    rawValues.push(...plural.split(/[\s,]+/));
+  }
+
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of rawValues) {
+    const trimmed = raw.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      unique.push(trimmed);
+    }
+  }
+  return unique;
+}
+
+function getRotatedProviderKeys(provider: ProviderId): string[] {
+  const keys = getProviderApiKeys(provider);
+  if (keys.length <= 1) return keys;
+  const start = keyCursor[provider] % keys.length;
+  keyCursor[provider] = (start + 1) % keys.length;
+  return [...keys.slice(start), ...keys.slice(0, start)];
 }
 
 /**
@@ -64,24 +107,28 @@ function getApiKey(provider: ProviderId): string | undefined {
 export function getRoleTargets(role: AgentRole): ModelTarget[] {
   const defaults: Record<AgentRole, ModelTarget[]> = {
     planner: [
-      { provider: "nvidia", model: process.env.MODEL_PLANNER ?? "qwen/qwen3-235b-a22b" },
-      { provider: "openrouter", model: "qwen/qwen3-coder:free" },
-      { provider: "groq", model: "llama-3.3-70b-versatile" },
+      { provider: "nvidia", model: process.env.MODEL_PLANNER ?? "nvidia/nemotron-3-ultra-550b-a55b" },
+      { provider: "nvidia", model: "mistralai/mistral-large-4-1t-a52b" },
+      { provider: "openrouter", model: "nvidia/nemotron-3-ultra-550b-a55b:free" },
+      { provider: "groq", model: "openai/gpt-oss-120b" },
     ],
     coder: [
-      { provider: "openrouter", model: process.env.MODEL_CODER ?? "qwen/qwen3-coder:free" },
-      { provider: "nvidia", model: "qwen/qwen2.5-coder-32b-instruct" },
-      { provider: "groq", model: "llama-3.3-70b-versatile" },
+      { provider: "nvidia", model: process.env.MODEL_CODER ?? "poolside/laguna-xs-2.1" },
+      { provider: "nvidia", model: "nvidia/nemotron-3-ultra-550b-a55b" },
+      { provider: "openrouter", model: "nvidia/nemotron-3-ultra-550b-a55b:free" },
+      { provider: "groq", model: "qwen/qwen3.8-27b" },
     ],
     triage: [
-      { provider: "groq", model: process.env.MODEL_TRIAGE ?? "llama-3.1-8b-instant" },
-      { provider: "openrouter", model: "meta-llama/llama-3.3-70b-instruct:free" },
-      { provider: "nvidia", model: "meta/llama-3.1-8b-instruct" },
+      { provider: "groq", model: process.env.MODEL_TRIAGE ?? "qwen/qwen3.8-27b" },
+      { provider: "nvidia", model: "nvidia/nemotron-3.5-bolt-e4b" },
+      { provider: "groq", model: "openai/gpt-oss-20b" },
+      { provider: "openrouter", model: "nvidia/nemotron-3.5-lightning:free" },
     ],
     fixer: [
-      { provider: "openrouter", model: process.env.MODEL_FIXER ?? "qwen/qwen3-coder:free" },
-      { provider: "groq", model: "llama-3.3-70b-versatile" },
-      { provider: "nvidia", model: "qwen/qwen2.5-coder-32b-instruct" },
+      { provider: "nvidia", model: process.env.MODEL_FIXER ?? "nvidia/nemotron-3.5-lightning-30b-a3b" },
+      { provider: "groq", model: "qwen/qwen3.8-27b" },
+      { provider: "nvidia", model: "poolside/laguna-xs-2.1" },
+      { provider: "openrouter", model: "nvidia/nemotron-3.5-lightning:free" },
     ],
   };
 
@@ -99,7 +146,7 @@ export class MultiModelRouter {
     timeoutMs?: number;
   }): Promise<RouterCompletionResult> {
     const targets = getRoleTargets(params.role);
-    const available = targets.filter((t) => Boolean(getApiKey(t.provider)));
+    const available = targets.filter((t) => getProviderApiKeys(t.provider).length > 0);
 
     if (available.length === 0) {
       throw new Error(
@@ -110,78 +157,88 @@ export class MultiModelRouter {
     const errors: string[] = [];
 
     for (const target of available) {
-      const apiKey = getApiKey(target.provider)!;
+      const keys = getRotatedProviderKeys(target.provider);
       const url = PROVIDER_ENDPOINTS[target.provider];
 
-      const headers: Record<string, string> = {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`,
-      };
-      if (target.provider === "openrouter") {
-        headers["HTTP-Referer"] = process.env.WEB_ORIGIN ?? "http://localhost:3000";
-        headers["X-Title"] = "next-amber";
-      }
-
-      const sendRequest = async (useResponseFormat: boolean) => {
-        const body: Record<string, unknown> = {
-          model: target.model,
-          messages: params.messages,
-          temperature: params.temperature ?? 0.2,
-          max_tokens: params.maxTokens ?? 4096,
+      for (let keyIdx = 0; keyIdx < keys.length; keyIdx++) {
+        const apiKey = keys[keyIdx]!;
+        const headers: Record<string, string> = {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
         };
-        if (params.tools && params.tools.length > 0) {
-          body.tools = params.tools;
-          body.tool_choice = "auto";
-        }
-        if (useResponseFormat) {
-          body.response_format = { type: "json_object" };
-        }
-        return fetch(url, {
-          method: "POST",
-          headers,
-          body: JSON.stringify(body),
-          signal: AbortSignal.timeout(params.timeoutMs ?? 45_000),
-        });
-      };
-
-      try {
-        let res = await sendRequest(Boolean(params.responseFormatJson));
-        if (!res.ok && res.status === 400 && params.responseFormatJson) {
-          res = await sendRequest(false);
+        if (target.provider === "openrouter") {
+          headers["HTTP-Referer"] = process.env.WEB_ORIGIN ?? "http://localhost:3000";
+          headers["X-Title"] = "next-amber";
         }
 
-        if (!res.ok) {
-          const errText = await res.text().catch(() => "");
-          errors.push(`${target.provider}/${target.model} HTTP ${res.status}: ${errText.slice(0, 200)}`);
-          continue;
-        }
-
-        const data = (await res.json()) as {
-          choices?: Array<{ message?: ChatMessage }>;
-          usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+        const sendRequest = async (useResponseFormat: boolean) => {
+          const body: Record<string, unknown> = {
+            model: target.model,
+            messages: params.messages,
+            temperature: params.temperature ?? 0.2,
+            max_tokens: params.maxTokens ?? 4096,
+          };
+          if (params.tools && params.tools.length > 0) {
+            body.tools = params.tools;
+            body.tool_choice = "auto";
+          }
+          if (useResponseFormat) {
+            body.response_format = { type: "json_object" };
+          }
+          return fetch(url, {
+            method: "POST",
+            headers,
+            body: JSON.stringify(body),
+            signal: AbortSignal.timeout(params.timeoutMs ?? 45_000),
+          });
         };
-        const msg = data.choices?.[0]?.message;
-        if (!msg) {
-          errors.push(`${target.provider}/${target.model}: empty choices`);
-          continue;
-        }
 
-        return {
-          message: msg,
-          provider: target.provider,
-          model: target.model,
-          usage: data.usage
-            ? {
-                promptTokens: data.usage.prompt_tokens ?? 0,
-                completionTokens: data.usage.completion_tokens ?? 0,
-                totalTokens: data.usage.total_tokens ?? 0,
-              }
-            : undefined,
-        };
-      } catch (err) {
-        errors.push(
-          `${target.provider}/${target.model}: ${err instanceof Error ? err.message : String(err)}`,
-        );
+        try {
+          let res = await sendRequest(Boolean(params.responseFormatJson));
+          if (!res.ok && res.status === 400 && params.responseFormatJson) {
+            res = await sendRequest(false);
+          }
+
+          if (!res.ok) {
+            const errText = await res.text().catch(() => "");
+            errors.push(
+              `${target.provider}/${target.model} (key #${keyIdx + 1}) HTTP ${res.status}: ${errText.slice(0, 200)}`,
+            );
+            if (res.status === 404 || res.status === 410) {
+              break;
+            }
+            continue;
+          }
+
+          const data = (await res.json()) as {
+            choices?: Array<{ message?: ChatMessage }>;
+            usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+          };
+          const msg = data.choices?.[0]?.message;
+          if (!msg) {
+            errors.push(`${target.provider}/${target.model}: empty choices`);
+            continue;
+          }
+
+          return {
+            message: msg,
+            provider: target.provider,
+            model: target.model,
+            usage: data.usage
+              ? {
+                  promptTokens: data.usage.prompt_tokens ?? 0,
+                  completionTokens: data.usage.completion_tokens ?? 0,
+                  totalTokens: data.usage.total_tokens ?? 0,
+                }
+              : undefined,
+          };
+        } catch (err) {
+          errors.push(
+            `${target.provider}/${target.model} (key #${keyIdx + 1}): ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          );
+        }
       }
     }
 
