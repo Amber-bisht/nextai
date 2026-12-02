@@ -3,9 +3,9 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { countErrors } from "../harness/compaction";
-import { executeCodingTool } from "../harness/tools";
+import { executeCodingTool, installValidatedPackage } from "../harness/tools";
 import { calculateLlmCredits, recordUsageEvent } from "../infra/credits";
-import { LocalSandboxProvider } from "../infra/sandbox";
+import { LocalSandboxProvider, type SandboxInstance } from "../infra/sandbox";
 
 describe("Credits & ACI Tools suite", () => {
   test("calculateLlmCredits computes weighted token credits cleanly", () => {
@@ -100,11 +100,68 @@ describe("Credits & ACI Tools suite", () => {
         JSON.stringify({ pattern: "greeting" }),
       );
       expect(grepAfter).toBe("No matches found.");
+
+      // Immediate UI guardrail feedback during writeFile/applyPatch
+      const blockedEmojiWrite = await executeCodingTool(
+        sandbox,
+        "writeFile",
+        JSON.stringify({
+          path: "src/app/emoji.tsx",
+          content: "export default function E() { return <div>✨ Hello</div>; }\n",
+        }),
+        undefined,
+        { allowPurple: false, allowGradients: false },
+      );
+      expect(blockedEmojiWrite).toContain("no-emoji-in-code");
+
+      const blockedPurpleWrite = await executeCodingTool(
+        sandbox,
+        "writeFile",
+        JSON.stringify({
+          path: "src/app/purple.tsx",
+          content: 'export default function P() { return <div className="from-purple-600 bg-gradient-to-r" />; }\n',
+        }),
+        undefined,
+        { allowPurple: false, allowGradients: false },
+      );
+      expect(blockedPurpleWrite).toContain("no-unrequested-purple");
     } finally {
       await sandbox.destroy();
       rmSync(tempTpl, { recursive: true, force: true });
       rmSync(tempSbx, { recursive: true, force: true });
     }
+  });
+
+  test("installValidatedPackage retries ERESOLVE with --legacy-peer-deps while preserving --ignore-scripts", async () => {
+    const calls: string[][] = [];
+    const fakeSandbox = {
+      execArgv: async (argv: string[]) => {
+        calls.push(argv);
+        if (calls.length === 1) {
+          return {
+            exitCode: 1,
+            stdout: "",
+            stderr: "npm error code ERESOLVE\nnpm error unable to resolve dependency tree for react",
+            durationMs: 10,
+            timedOut: false,
+          };
+        }
+        return { exitCode: 0, stdout: "added 1 package", stderr: "", durationMs: 12, timedOut: false };
+      },
+    } as unknown as SandboxInstance;
+
+    const res = await installValidatedPackage(fakeSandbox, "@radix-ui/react-dialog");
+    expect(res.ok).toBe(true);
+    expect(res.usedLegacyPeerDeps).toBe(true);
+    expect(calls[0]).toEqual(["npm", "install", "--ignore-scripts", "--", "@radix-ui/react-dialog"]);
+    expect(calls[1]).toEqual([
+      "npm",
+      "install",
+      "--ignore-scripts",
+      "--legacy-peer-deps",
+      "--",
+      "@radix-ui/react-dialog",
+    ]);
   });
 
   test("countErrors detects Next.js build and Gate 2 Playwright failures", () => {

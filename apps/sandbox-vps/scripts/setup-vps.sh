@@ -40,4 +40,4 @@ OUT_IFACE=$(ip route get 1.1.1.1 | awk '{print $5; exit}')
 iptables -t nat -C POSTROUTING -s 172.22.0.0/16 -o "$OUT_IFACE" -j MASQUERADE 2>/dev/null || \
   iptables -t nat -A POSTROUTING -s 172.22.0.0/16 -o "$OUT_IFACE" -j MASQUERADE
 
-echo "Done. Build your ext4 rootfs from templates/nextjs-supabase-base + guest/guest-agent.ts at $DATA_DIR/nextjs16-base.ext4 and start with: bun run start"
+echo "Done. Build your ext4 rootfs from templates/nextjs-supabase-base + guest/guest-agent.ts at $DATA_DIR/nextjs16-base.ext4 (set ENSURE_VM_DNS=1 and pre-warm with zod@^4.6.7 + lucide-react) and start with: bun run start"

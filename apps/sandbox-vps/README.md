@@ -16,3 +16,5 @@ FIRECRACKER_BIN=/usr/local/bin/firecracker
 FIRECRACKER_KERNEL=/var/lib/next-amber/vmlinux.bin
 FIRECRACKER_ROOTFS=/var/lib/next-amber/nextjs16-base.ext4
 ```
+
+Inside the Firecracker rootfs (`nextjs16-base.ext4`), start `guest/guest-agent.ts` on port `9090` with `ENSURE_VM_DNS=1` so `/etc/resolv.conf` (`1.1.1.1` / `8.8.8.8`) is ensured for runtime `npm install` calls.

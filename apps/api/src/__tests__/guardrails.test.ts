@@ -6,21 +6,27 @@ import {
   assertSafeExternalPostgresUrl,
   assertSafePackage,
   assertSafePath,
+  detectUiPolicyFromContext,
+  isPurpleHexColor,
   redactConnectionSecrets,
   sanitizeAssetFilename,
   scanAntiLegacyAndSecrets,
 } from "../harness/guardrails";
 
 describe("Guardrails security suite", () => {
-  test("assertSafePackage blocks CLI flag injection and pinned packages", () => {
+  test("assertSafePackage blocks CLI flag injection, pinned template packages, and native hooks", () => {
     expect(() => assertSafePackage("--no-ignore-scripts")).toThrow("Guardrail:");
     expect(() => assertSafePackage("-g")).toThrow("Guardrail:");
     expect(() => assertSafePackage("--force")).toThrow("Guardrail:");
     expect(() => assertSafePackage("~malicious")).toThrow("Guardrail:");
     expect(() => assertSafePackage("next@12.0.0")).toThrow("Guardrail:");
+    expect(() => assertSafePackage("zod")).toThrow("Guardrail:");
+    expect(() => assertSafePackage("lucide-react")).toThrow("Guardrail:");
+    expect(() => assertSafePackage("sharp")).toThrow("native postinstall");
+    expect(() => assertSafePackage("better-sqlite3")).toThrow("native postinstall");
     expect(() => assertSafePackage("lodash; rm -rf /")).toThrow("Guardrail:");
 
-    expect(assertSafePackage("zod")).toBe("zod");
+    expect(assertSafePackage("@radix-ui/react-dialog")).toBe("@radix-ui/react-dialog");
     expect(assertSafePackage("@tanstack/react-query@5.0.0")).toBe("@tanstack/react-query@5.0.0");
   });
 
@@ -100,5 +106,56 @@ export async function GET() {
     ]);
     expect(violations.some((v) => v.rule === "no-env-file-read")).toBe(true);
     expect(violations.some((v) => v.rule === "no-bulk-env-serialization")).toBe(true);
+  });
+
+  test("UI guardrails ban emojis and unrequested purple gradients while exempting Prisma generated files and explicit user opt-ins", () => {
+    expect(isPurpleHexColor("#7c3aed")).toBe(true);
+    expect(isPurpleHexColor("#8b5cf6")).toBe(true);
+    expect(isPurpleHexColor("#4f46e5")).toBe(true);
+    expect(isPurpleHexColor("#2563eb")).toBe(false);
+    expect(isPurpleHexColor("#0f172a")).toBe(false);
+    expect(isPurpleHexColor("#e11d48")).toBe(false);
+
+    const defaultViolations = scanAntiLegacyAndSecrets([
+      {
+        path: "src/app/page.tsx",
+        content:
+          'export default function Home() { return <div className="bg-gradient-to-r from-purple-600 to-indigo-600 text-[#7c3aed]">Hello 🚀</div>; }\n',
+      },
+      {
+        path: "src/generated/prisma/client.ts",
+        content: "// 🟢 Prisma generated marker should never trigger emoji guardrail\n",
+      },
+    ]);
+    expect(defaultViolations.some((v) => v.file === "src/app/page.tsx" && v.rule === "no-emoji-in-code")).toBe(true);
+    expect(defaultViolations.some((v) => v.file === "src/app/page.tsx" && v.rule === "no-unrequested-purple")).toBe(true);
+    expect(defaultViolations.some((v) => v.file === "src/app/page.tsx" && v.rule === "no-unrequested-gradient")).toBe(true);
+    expect(defaultViolations.some((v) => v.file.includes("src/generated/"))).toBe(false);
+
+    const cleanArrows = scanAntiLegacyAndSecrets([
+      {
+        path: "src/app/page.tsx",
+        content:
+          'import { ArrowRight } from "lucide-react";\nexport default function Home() { return <button className="bg-[var(--app-primary)] text-white">Continue → $20 — Pro</button>; }\n',
+      },
+    ]);
+    expect(cleanArrows).toEqual([]);
+
+    const optInPolicy = detectUiPolicyFromContext({
+      prompt: "Build a purple SaaS homepage with hero gradients",
+    });
+    expect(optInPolicy.allowPurple).toBe(true);
+    expect(optInPolicy.allowGradients).toBe(true);
+    const allowedPurple = scanAntiLegacyAndSecrets(
+      [
+        {
+          path: "src/app/page.tsx",
+          content:
+            'export default function Home() { return <div className="bg-gradient-to-r from-purple-600 to-indigo-600">Purple Hero</div>; }\n',
+        },
+      ],
+      optInPolicy,
+    );
+    expect(allowedPurple).toEqual([]);
   });
 });

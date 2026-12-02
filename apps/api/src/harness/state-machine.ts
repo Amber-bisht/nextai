@@ -22,13 +22,14 @@ import {
 } from "../infra/supabase";
 import { compactVerificationError, type CompactedAttempt } from "./compaction";
 import {
-  assertSafePackage,
   detectDestructiveIntent,
+  detectUiPolicyFromContext,
   PROTECTED_PACKAGES,
   redactConnectionSecrets,
   sanitizeAssetFilename,
   sanitizeEnvVars,
   sanitizePromptInput,
+  type UiGuardPolicy,
 } from "./guardrails";
 import {
   analyzePreflight,
@@ -39,7 +40,7 @@ import {
   type PendingConfirmation,
 } from "./preflight";
 import type { AgentRole, ChatMessage, MultiModelRouter, StreamTokenChunk } from "./router";
-import { CODING_TOOLS, executeCodingTool } from "./tools";
+import { CODING_TOOLS, executeCodingTool, installValidatedPackage } from "./tools";
 import { verifySandbox, type VerificationResult } from "./verifier";
 
 export const AppSpecSchema = z.object({
@@ -218,14 +219,26 @@ body {
 `;
 }
 
-function buildDesignPromptSummary(design?: DesignPreferences): string {
+function buildDesignPromptSummary(design?: DesignPreferences, uiPolicy?: UiGuardPolicy): string {
   const tokens = resolvePaletteTokens(design);
-  return [
+  const rules = [
     `Theme Mode: ${tokens.themeMode}`,
     `Palette Preset: ${tokens.preset} | Style Mood: ${tokens.styleMood} | Font Style: ${tokens.fontStyle}`,
     `CSS Tokens already wired in src/app/globals.css: --app-bg=${tokens.background}, --app-surface=${tokens.surface}, --app-fg=${tokens.foreground}, --app-muted=${tokens.muted}, --app-primary=${tokens.primary}, --app-accent=${tokens.accent}, --app-border=${tokens.border}`,
     `Use these CSS variables (or Tailwind classes bg-[var(--app-bg)], bg-[var(--app-surface)], text-[var(--app-fg)], text-[var(--app-muted)], bg-[var(--app-primary)], text-[var(--app-accent)], border-[var(--app-border)]) consistently across pages.`,
-  ].join("\n");
+    `Icon & Emoji Guardrail: NEVER emit Unicode emojis anywhere in JSX, headings, buttons, placeholders, or comments. Always use icons from pre-installed \`lucide-react\`.`,
+  ];
+  if (!uiPolicy?.allowPurple) {
+    rules.push(
+      `Color Guardrail: No purple/violet palette was requested — strictly stay inside the CSS tokens above and clean neutral slate/zinc colors. NEVER use \`purple-*\`, \`violet-*\`, \`indigo-*\`, \`fuchsia-*\` classes or purple hex values.`,
+    );
+  }
+  if (!uiPolicy?.allowGradients) {
+    rules.push(
+      `Surface Guardrail: Build crisp solid surfaces with 1px \`border-[var(--app-border)]\` borders; avoid unrequested CSS/Tailwind hero gradients (\`bg-gradient-to-*\`, \`linear-gradient\`).`,
+    );
+  }
+  return rules.join("\n");
 }
 
 function buildEnvManifestPrompt(envKeys: string[]): string {
@@ -260,7 +273,7 @@ ${dbRules}
   - prismaSchema (Prisma 7 schema string or "")
   - storageBuckets (array of Supabase Storage bucket names if app needs uploads, else [])
   - sqlMigration (optional extra Postgres DDL/extensions if needed, else "")
-  - packages (extra npm packages ONLY if needed; NEVER include pinned template packages: ${protectedList}).
+  - packages (extra npm packages ONLY if needed; \`zod\` and \`lucide-react\` are ALREADY pre-installed — NEVER include pinned template packages: ${protectedList}. If UI primitives are needed, use exact npm names like \`@radix-ui/react-dialog\`, \`clsx\`, \`tailwind-merge\` — never \`shadcn\` CLI or native binary packages like \`sharp\`).
 
 Pre-installed template rules:
 ${agentsMd}
@@ -409,8 +422,9 @@ export class HarnessRunner {
     emit: (phase: RunPhase, msg: string) => void;
     phase: "BOOT_SANDBOX" | "GENERATE_CODE";
     signal?: AbortSignal;
-  }): Promise<void> {
+  }): Promise<string[]> {
     const { sandbox, state, appSpec, effectiveEnv, emit, phase } = params;
+    const failedPackages: string[] = [];
 
     await sandbox.writeFile("src/app/globals.css", buildDesignCssBlock(state.design));
     if (state.design?.themeMode === "dark") {
@@ -474,21 +488,44 @@ export class HarnessRunner {
         ? `@${pkg.slice(1).split("@")[0]}`
         : pkg.split("@")[0];
       if (baseName && !params.templateDependencies[baseName]) {
+        const pkgStart = Date.now();
         try {
-          const safePkg = assertSafePackage(pkg);
-          emit(phase, `Installing planned package: ${safePkg}...`);
-          await sandbox.execArgv(["npm", "install", "--ignore-scripts", "--", safePkg], {
-            timeoutMs: 60_000,
-            signal: params.signal,
-          });
-        } catch (pkgErr) {
-          emit(
+          emit(phase, `Installing planned package: ${pkg}...`);
+          const outcome = await installValidatedPackage(sandbox, pkg, params.signal);
+          await this.recordSpan(state, {
+            kind: "TOOL_CALL",
+            name: `installPackage:${outcome.packageName}`,
             phase,
-            `Skipped package ${pkg}: ${pkgErr instanceof Error ? pkgErr.message : String(pkgErr)}`,
-          );
+            status: outcome.ok ? "OK" : "ERROR",
+            durationMs: Date.now() - pkgStart,
+            startedAtMs: pkgStart,
+            error: outcome.ok ? undefined : outcome.message.slice(0, 300),
+            attributes: { usedLegacyPeerDeps: outcome.usedLegacyPeerDeps },
+          });
+          if (!outcome.ok) {
+            failedPackages.push(`${pkg}: ${outcome.message}`);
+            emit(phase, `Package install failed (${pkg}): ${outcome.message.slice(0, 220)}`);
+          } else if (outcome.usedLegacyPeerDeps) {
+            emit(phase, outcome.message);
+          }
+        } catch (pkgErr) {
+          const msg = pkgErr instanceof Error ? pkgErr.message : String(pkgErr);
+          failedPackages.push(`${pkg}: ${msg}`);
+          await this.recordSpan(state, {
+            kind: "TOOL_CALL",
+            name: `installPackage:${pkg}`,
+            phase,
+            status: "ERROR",
+            durationMs: Date.now() - pkgStart,
+            startedAtMs: pkgStart,
+            error: msg.slice(0, 300),
+          });
+          emit(phase, `Skipped package ${pkg}: ${msg}`);
         }
       }
     }
+
+    return failedPackages;
   }
 
   async run(params: {
@@ -662,7 +699,12 @@ export class HarnessRunner {
 
       const templateCtx = loadTemplateContext();
       const envManifest = buildEnvManifestPrompt(state.envKeys);
-      const designSummary = buildDesignPromptSummary(state.design);
+      const uiPolicy = detectUiPolicyFromContext({
+        prompt: cleanPrompt,
+        clarificationAnswers: state.clarificationAnswers,
+        design: state.design,
+      });
+      const designSummary = buildDesignPromptSummary(state.design, uiPolicy);
       const hasDatabase = Boolean(
         params.supabaseProjectId ||
           state.supabaseProjectId ||
@@ -954,7 +996,7 @@ export class HarnessRunner {
         );
       }
 
-      await this.provisionWorkspaceResources({
+      const failedPackages = await this.provisionWorkspaceResources({
         sandbox,
         state,
         appSpec,
@@ -974,6 +1016,10 @@ export class HarnessRunner {
       const agentsMd = await sandbox.readFile("AGENTS.md").catch(() => templateCtx.agentsMd);
       const fileTree = (await sandbox.listFiles()).join("\n");
       const updatedEnvManifest = buildEnvManifestPrompt(state.envKeys);
+      const pkgWarningBlock =
+        failedPackages.length > 0
+          ? `\n\n<package_install_warnings>\nThe following planned npm packages failed to install and MUST NOT be imported unless you install a valid replacement with \`installPackage\`:\n${failedPackages.map((p) => `- ${p}`).join("\n")}\n</package_install_warnings>`
+          : "";
 
       const genRes = await this.runToolLoop({
         role: "coder",
@@ -984,6 +1030,7 @@ export class HarnessRunner {
         requireFileMutation: true,
         deadlineMs: state.startedAt + this.config.maxWallTimeMs,
         signal: params.signal,
+        uiPolicy,
         onStreamChunk: params.onStreamChunk,
         messages: [
           {
@@ -998,13 +1045,14 @@ ${updatedEnvManifest}
 
 Tools & Budget Rules:
 - You have at most ${this.config.maxToolCallsPerPhase} tool steps. Plan efficiently and write all required pages (${appSpec.routes.join(", ")}) and API routes (${appSpec.apiRoutes.join(", ")}).
+- \`zod\` (^4.6.7) and \`lucide-react\` are ALREADY pre-installed in the workspace — use them directly; never put Unicode emojis in UI/code.
 - Use \`listDocs\`, \`grep\`, or \`readFile\` on \`docs/SUPABASE_NEXT16_GUIDE.md\` and \`node_modules/next/dist/docs/*\` if you need exact API signatures.
 - Run \`runTypecheck\` before finishing if you have steps remaining.
 - Do not touch protected config files (package.json, .npmrc, next.config.*, prisma.config.ts, src/lib/prisma.ts, src/lib/supabase/*, src/app/api/health/route.ts).`,
           },
           {
             role: "user",
-            content: `<user_prompt>\n${cleanPrompt}\n</user_prompt>${answersBlock}${assetsBlock}${formatConversationMemoryBlock(state.conversationTurns)}\n\nAppSpec:\n${JSON.stringify(state.appSpec, null, 2)}\n\nExisting Files:\n${fileTree}`,
+            content: `<user_prompt>\n${cleanPrompt}\n</user_prompt>${answersBlock}${assetsBlock}${formatConversationMemoryBlock(state.conversationTurns)}${pkgWarningBlock}\n\nAppSpec:\n${JSON.stringify(state.appSpec, null, 2)}\n\nExisting Files:\n${fileTree}`,
           },
         ],
         onTool: (name) => emit("GENERATE_CODE", `Tool: ${name}`),
@@ -1027,6 +1075,7 @@ Tools & Budget Rules:
         emit,
         checkBudget,
         signal: params.signal,
+        uiPolicy,
         onStreamChunk: params.onStreamChunk,
       });
 
@@ -1120,7 +1169,12 @@ Tools & Budget Rules:
     try {
       const templateCtx = loadTemplateContext();
       const envManifest = buildEnvManifestPrompt(state.envKeys);
-      const designSummary = buildDesignPromptSummary(state.design);
+      const uiPolicy = detectUiPolicyFromContext({
+        prompt: `${state.prompt} ${state.pendingFollowUpPrompt ?? ""} ${cleanFeedback}`,
+        clarificationAnswers: state.clarificationAnswers,
+        design: state.design,
+      });
+      const designSummary = buildDesignPromptSummary(state.design, uiPolicy);
       const memoryBlock = formatConversationMemoryBlock(state.conversationTurns);
       const hasDatabase = Boolean(
         state.supabaseProjectId ||
@@ -1298,7 +1352,12 @@ Tools & Budget Rules:
       const agentsMd = await sandbox.readFile("AGENTS.md").catch(() => templateCtx.agentsMd);
       const fileTree = (await sandbox.listFiles()).join("\n");
       const envManifest = buildEnvManifestPrompt(state.envKeys);
-      const designSummary = buildDesignPromptSummary(state.design);
+      const uiPolicy = detectUiPolicyFromContext({
+        prompt: `${state.prompt} ${cleanFollowUp}`,
+        clarificationAnswers: state.clarificationAnswers,
+        design: state.design,
+      });
+      const designSummary = buildDesignPromptSummary(state.design, uiPolicy);
       const hasDatabase = Boolean(
         state.supabaseProjectId ||
           state.envKeys.includes("DATABASE_URL") ||
@@ -1470,7 +1529,7 @@ Tools & Budget Rules:
           routes: ["/"],
         });
 
-      await this.provisionWorkspaceResources({
+      const failedIterPackages = await this.provisionWorkspaceResources({
         sandbox,
         state,
         appSpec: activeSpec,
@@ -1498,6 +1557,10 @@ Tools & Budget Rules:
 
       emit("GENERATE_CODE", `Applying follow-up edit: "${cleanFollowUp.slice(0, 80)}"...`);
       const updatedFileTree = (await sandbox.listFiles()).join("\n");
+      const iterPkgWarning =
+        failedIterPackages.length > 0
+          ? `\n\n<package_install_warnings>\nThese planned packages failed to install and must NOT be imported unless fixed via \`installPackage\`:\n${failedIterPackages.map((p) => `- ${p}`).join("\n")}\n</package_install_warnings>`
+          : "";
 
       await this.runToolLoop({
         role: "coder",
@@ -1508,15 +1571,16 @@ Tools & Budget Rules:
         requireFileMutation: false,
         deadlineMs: state.startedAt + this.config.maxWallTimeMs,
         signal: params.signal,
+        uiPolicy,
         onStreamChunk: params.onStreamChunk,
         messages: [
           {
             role: "system",
-            content: `You are an expert Next.js 16 + TypeScript + Prisma 7 developer updating an existing verified project.\n\n${agentsMd}\n\n${designSummary}\n\n${envManifest}\n\nPrefer applyPatch for targeted edits. Use grep to locate existing code and runTypecheck before finishing.`,
+            content: `You are an expert Next.js 16 + TypeScript + Prisma 7 developer updating an existing verified project. \`zod\` (^4.6.7) and \`lucide-react\` are already pre-installed. Never emit Unicode emojis in code/UI.\n\n${agentsMd}\n\n${designSummary}\n\n${envManifest}\n\nPrefer applyPatch for targeted edits. Use grep to locate existing code and runTypecheck before finishing.`,
           },
           {
             role: "user",
-            content: `Follow-up Request: <user_prompt>\n${cleanFollowUp}\n</user_prompt>${params.clarificationAnswers ? `\nClarification Answers:\n${JSON.stringify(params.clarificationAnswers, null, 2)}` : ""}${memoryBlock}\n\nApproved Updated AppSpec:\n${JSON.stringify(activeSpec, null, 2)}\n\nExisting Files:\n${updatedFileTree}`,
+            content: `Follow-up Request: <user_prompt>\n${cleanFollowUp}\n</user_prompt>${params.clarificationAnswers ? `\nClarification Answers:\n${JSON.stringify(params.clarificationAnswers, null, 2)}` : ""}${memoryBlock}${iterPkgWarning}\n\nApproved Updated AppSpec:\n${JSON.stringify(activeSpec, null, 2)}\n\nExisting Files:\n${updatedFileTree}`,
           },
         ],
         onTool: (name) => emit("GENERATE_CODE", `Tool: ${name}`),
@@ -1534,6 +1598,7 @@ Tools & Budget Rules:
         checkBudget,
         allowDestructiveSql: params.confirmDestructive,
         signal: params.signal,
+        uiPolicy,
         onStreamChunk: params.onStreamChunk,
       });
 
@@ -1602,6 +1667,7 @@ Tools & Budget Rules:
     checkBudget: () => void;
     allowDestructiveSql?: boolean;
     signal?: AbortSignal;
+    uiPolicy?: UiGuardPolicy;
     onStreamChunk?: (chunk: StreamChunkEvent) => void;
   }): Promise<void> {
     const { sandbox, state, appSpec, emit, checkBudget } = params;
@@ -1617,6 +1683,7 @@ Tools & Budget Rules:
         allowDestructiveSql: params.allowDestructiveSql ?? state.confirmDestructive,
         apiRoutes: appSpec.apiRoutes,
         signal: params.signal,
+        uiPolicy: params.uiPolicy,
       });
 
       const gateCredits = lastVerification.usedPlaywright
@@ -1735,11 +1802,12 @@ Tools & Budget Rules:
         requireFileMutation: false,
         deadlineMs: state.startedAt + this.config.maxWallTimeMs,
         signal: params.signal,
+        uiPolicy: params.uiPolicy,
         onStreamChunk: params.onStreamChunk,
         messages: [
           {
             role: "system",
-            content: `You are a Next.js 16 repair specialist. Read target files first, then fix ONLY the reported failure using applyPatch, writeFile, or deleteFile. Never use pages/ or next/router.\n\n${params.agentsMd}\n\n${params.designSummary}\n\n${params.envManifest}`,
+            content: `You are a Next.js 16 repair specialist. Read target files first, then fix ONLY the reported failure using applyPatch, writeFile, or deleteFile. Never use pages/, next/router, Unicode emojis, or unrequested purple gradients.\n\n${params.agentsMd}\n\n${params.designSummary}\n\n${params.envManifest}`,
           },
           {
             role: "user",
@@ -1764,6 +1832,7 @@ Tools & Budget Rules:
     deadlineMs: number;
     requireFileMutation?: boolean;
     signal?: AbortSignal;
+    uiPolicy?: UiGuardPolicy;
     onTool?: (name: string) => void;
     onStreamChunk?: (chunk: StreamChunkEvent) => void;
   }): Promise<{ hitToolCap: boolean; mutatedFiles: boolean }> {
@@ -1855,16 +1924,18 @@ Tools & Budget Rules:
           call.function.name,
           call.function.arguments,
           params.signal,
+          params.uiPolicy,
         );
+        const toolFailed = /^error:/i.test(output);
         await this.recordSpan(params.state, {
           parentSpanId: params.parentSpanId,
           kind: "TOOL_CALL",
           name: call.function.name,
           phase: params.phase,
-          status: output.startsWith("ERROR") ? "ERROR" : "OK",
+          status: toolFailed ? "ERROR" : "OK",
           durationMs: Date.now() - toolStartMs,
           startedAtMs: toolStartMs,
-          error: output.startsWith("ERROR") ? output.slice(0, 300) : undefined,
+          error: toolFailed ? output.slice(0, 300) : undefined,
         });
         history.push({
           role: "tool",

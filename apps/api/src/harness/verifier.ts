@@ -3,6 +3,7 @@ import {
   redactConnectionSecrets,
   scanAntiLegacyAndSecrets,
   type GuardViolation,
+  type UiGuardPolicy,
 } from "./guardrails";
 
 export interface VerificationResult {
@@ -17,7 +18,7 @@ export interface VerificationResult {
 const SCRIPT_SRC_RE = /<script[^>]+src=["']([^"']*\/_next\/static\/[^"']+)["']/gi;
 
 /**
- * Runs Gate 0.5 (Anti-Legacy & Secret Guard), Gate 1 (prisma + tsc + next build),
+ * Runs Gate 0.5 (Anti-Legacy, UI Policy & Secret Guard), Gate 1 (prisma + tsc + next build),
  * and Gate 2 (Single-VPS Playwright when remote Firecracker, or strict HTTP + chunk verification locally).
  */
 export async function verifySandbox(
@@ -27,15 +28,17 @@ export async function verifySandbox(
     allowDestructiveSql?: boolean;
     apiRoutes?: string[];
     signal?: AbortSignal;
+    uiPolicy?: UiGuardPolicy;
   } = {},
 ): Promise<VerificationResult> {
   const start = Date.now();
 
-  // Gate 0.5: Anti-legacy, destructive SQL, client/server secret leak scan
+  // Gate 0.5: Anti-legacy, destructive SQL, client/server secret & UI policy scan
   const allFiles = await sandbox.listFiles();
   const sourcePaths = allFiles.filter(
     (p) =>
-      ((p.startsWith("src/") || p.startsWith("pages/")) &&
+      (!p.startsWith("src/generated/") &&
+        (p.startsWith("src/") || p.startsWith("pages/")) &&
         /\.(ts|tsx|js|jsx|css)$/.test(p)) ||
       (p.startsWith("supabase/") && p.endsWith(".sql")) ||
       (p.startsWith("prisma/") && p.endsWith(".prisma")),
@@ -50,6 +53,7 @@ export async function verifySandbox(
 
   const violations = scanAntiLegacyAndSecrets(loaded, {
     allowDestructiveSql: opts.allowDestructiveSql,
+    ...(opts.uiPolicy ?? {}),
   });
   if (violations.length > 0) {
     const summary = violations

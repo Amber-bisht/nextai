@@ -4,6 +4,7 @@ import { timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import {
   assertSafeExternalPostgresUrl,
+  detectUiPolicyFromContext,
   redactConnectionSecrets,
   sanitizeAssetFilename,
   sanitizeEnvVars,
@@ -1999,8 +2000,14 @@ runsRoute.post("/:id/publish", async (c) => {
     });
   }
 
+  const uiPolicy = detectUiPolicyFromContext({
+    prompt: entry.state.pendingFollowUpPrompt || entry.state.prompt,
+    clarificationAnswers: entry.state.clarificationAnswers,
+    design: entry.state.design,
+  });
   const violations = scanAntiLegacyAndSecrets(textFilesForScan, {
     allowDestructiveSql: entry.state.confirmDestructive,
+    ...uiPolicy,
   });
   if (violations.length > 0) {
     return c.json({ error: "Pre-push guardrail failed", violations }, 400);

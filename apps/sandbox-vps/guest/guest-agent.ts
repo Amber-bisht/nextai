@@ -17,6 +17,18 @@ const WORKSPACE = process.env.GUEST_WORKSPACE ?? "/workspace";
 const BINARY_EXT_RE = /\.(png|jpe?g|webp|gif|ico|woff2?|ttf|eot|pdf|zip|mp4|mp3)$/i;
 const ENV_FILE_RE = /^\.env(?:\.(?!example$)[\w.-]+)?$/i;
 
+if (process.env.ENSURE_VM_DNS === "1") {
+  try {
+    const resolvPath = "/etc/resolv.conf";
+    const current = existsSync(resolvPath) ? readFileSync(resolvPath, "utf8") : "";
+    if (!/\bnameserver\b/.test(current)) {
+      writeFileSync(resolvPath, "nameserver 1.1.1.1\nnameserver 8.8.8.8\n", "utf8");
+    }
+  } catch {
+    // Best-effort DNS init inside Firecracker guest rootfs
+  }
+}
+
 let previewProc: ReturnType<typeof Bun.spawn> | null = null;
 
 function safePath(relPath: string, allowEnv = false): string {

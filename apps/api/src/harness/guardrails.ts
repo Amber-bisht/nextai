@@ -49,7 +49,31 @@ export const PROTECTED_PACKAGES = new Set([
   "@types/react",
   "@types/react-dom",
   "lucide-react",
+  "zod",
 ]);
+
+const UNSUPPORTED_NATIVE_PACKAGES: Record<string, string> = {
+  sharp:
+    "Use standard <img> / next/image unoptimized or Supabase Image Transformations instead of sharp native binaries.",
+  puppeteer:
+    "Browser binaries cannot run inside user app sandboxes; use standard HTTP fetches instead.",
+  playwright:
+    "Playwright browser binaries cannot be bundled inside user app packages; use standard HTTP fetches instead.",
+  "playwright-core": "Browser binaries cannot run inside user app packages.",
+  sqlite3:
+    "Use the configured Postgres + Prisma 7 database (`getPrisma()`) instead of native sqlite3.",
+  "better-sqlite3":
+    "Use the configured Postgres + Prisma 7 database (`getPrisma()`) instead of better-sqlite3.",
+  canvas: "Use SVG, browser <canvas>, or pure JS charting libraries instead of native Cairo canvas.",
+  cypress: "Cypress Electron binaries cannot be installed inside the sandbox.",
+  electron: "Desktop Electron binaries cannot be installed inside the sandbox.",
+};
+
+export interface UiGuardPolicy {
+  allowEmojis?: boolean;
+  allowPurple?: boolean;
+  allowGradients?: boolean;
+}
 
 // Strictly require alphanumeric start (no leading '-' CLI flags or '~' shell expansion)
 const NPM_NAME_RE =
@@ -293,6 +317,12 @@ export function assertSafePackage(pkgSpec: string): string {
     );
   }
 
+  if (UNSUPPORTED_NATIVE_PACKAGES[baseName]) {
+    throw new Error(
+      `Guardrail: "${baseName}" requires native postinstall binaries which are blocked in the sandbox. ${UNSUPPORTED_NATIVE_PACKAGES[baseName]}`,
+    );
+  }
+
   return trimmed;
 }
 
@@ -310,6 +340,115 @@ const SECRET_PATTERNS: Array<{ name: string; re: RegExp }> = [
 
 const DESTRUCTIVE_SQL_RE = /\b(DROP\s+(?:DATABASE|SCHEMA|TABLE)\b|TRUNCATE\s+(?:TABLE\s+)?[A-Za-z0-9_."]+|DELETE\s+FROM\s+[A-Za-z0-9_."]+\s*(?:;|$))/i;
 const PROCESS_ENV_RE = /\bprocess\.env\.([A-Z0-9_]+)\b/g;
+const EMOJI_RE = /\p{Extended_Pictographic}|[\u2600-\u27BF]\uFE0F/u;
+const TAILWIND_PURPLE_RE =
+  /\b(?:bg|text|from|via|to|border|ring|shadow|fill|stroke)-(?:purple|violet|indigo|fuchsia)-(?:50|[1-9]00|950)\b/;
+const HEX_COLOR_RE = /#([0-9a-fA-F]{6})\b/g;
+const TAILWIND_GRADIENT_RE =
+  /\b(?:bg-gradient-to-(?:r|l|t|b|tr|tl|br|bl)|bg-linear-to-|bg-radial-|bg-conic-)\b/;
+const CSS_GRADIENT_RE = /\blinear-gradient\s*\(/i;
+
+export function isPurpleHexColor(hex: string): boolean {
+  const clean = hex.trim().replace(/^#/, "");
+  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return false;
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  return b >= 120 && b - g >= 35 && r - g >= 8 && b >= r - 25;
+}
+
+export function detectUiPolicyFromContext(params: {
+  prompt?: string;
+  clarificationAnswers?: Record<string, string>;
+  design?: {
+    primaryColor?: string;
+    accentColor?: string;
+    backgroundColor?: string;
+    surfaceColor?: string;
+  };
+}): Required<UiGuardPolicy> {
+  const combinedText = [
+    params.prompt ?? "",
+    ...Object.values(params.clarificationAnswers ?? {}),
+  ].join(" ");
+
+  const promptAsksPurple =
+    /\b(purple|violet|indigo|lavender|plum|lilac|amethyst|fuchsia|magenta)\b/i.test(combinedText);
+  const designAsksPurple = Boolean(
+    (params.design?.primaryColor && isPurpleHexColor(params.design.primaryColor)) ||
+      (params.design?.accentColor && isPurpleHexColor(params.design.accentColor)) ||
+      (params.design?.backgroundColor && isPurpleHexColor(params.design.backgroundColor)) ||
+      (params.design?.surfaceColor && isPurpleHexColor(params.design.surfaceColor)),
+  );
+  const promptAsksGradient = /\b(gradient|gradients|mesh\s+bg|aurora)\b/i.test(combinedText);
+
+  return {
+    allowEmojis: false,
+    allowPurple: promptAsksPurple || designAsksPurple,
+    allowGradients: promptAsksGradient,
+  };
+}
+
+export function validateSourceFileUiPolicy(
+  relPath: string,
+  content: string,
+  policy: UiGuardPolicy = {},
+): GuardViolation[] {
+  const norm = relPath.replace(/\\/g, "/").replace(/^\.\//, "");
+  if (norm.startsWith("src/generated/") || norm.includes("/src/generated/")) {
+    return [];
+  }
+  const isSourceUiFile =
+    (norm.startsWith("src/") || norm.startsWith("pages/")) &&
+    /\.(ts|tsx|js|jsx|css)$/.test(norm);
+  if (!isSourceUiFile) {
+    return [];
+  }
+
+  const out: GuardViolation[] = [];
+  if (!policy.allowEmojis && EMOJI_RE.test(content)) {
+    out.push({
+      file: norm,
+      rule: "no-emoji-in-code",
+      message:
+        "Do not write Unicode emojis in generated code or UI. Import crisp icons from pre-installed `lucide-react` (or use clean inline SVG / plain text) instead.",
+    });
+  }
+
+  if (!policy.allowPurple) {
+    let hasPurple = TAILWIND_PURPLE_RE.test(content);
+    if (!hasPurple) {
+      for (const m of content.matchAll(HEX_COLOR_RE)) {
+        if (m[1] && isPurpleHexColor(m[1])) {
+          hasPurple = true;
+          break;
+        }
+      }
+    }
+    if (hasPurple) {
+      out.push({
+        file: norm,
+        rule: "no-unrequested-purple",
+        message:
+          "Do not default to purple/violet/indigo/fuchsia colors when no purple palette was requested. Use theme CSS tokens (var(--app-bg), var(--app-surface), var(--app-primary), var(--app-accent)) or neutral slate/zinc classes.",
+      });
+    }
+  }
+
+  if (
+    !policy.allowGradients &&
+    (TAILWIND_GRADIENT_RE.test(content) || CSS_GRADIENT_RE.test(content))
+  ) {
+    out.push({
+      file: norm,
+      rule: "no-unrequested-gradient",
+      message:
+        "Do not add unrequested CSS/Tailwind gradients. Use clean solid surfaces (bg-[var(--app-surface)], bg-[var(--app-bg)]) with subtle 1px borders (border-[var(--app-border)]) instead.",
+    });
+  }
+
+  return out;
+}
 
 function stripLeadingComments(content: string): string {
   return content.replace(/^(?:\s|\/\/[^\n]*\n|\/\*[\s\S]*?\*\/)+/, "");
@@ -320,12 +459,17 @@ function stripLeadingComments(content: string): string {
  */
 export function scanAntiLegacyAndSecrets(
   files: Array<{ path: string; content: string }>,
-  opts: { allowDestructiveSql?: boolean } = {},
+  opts: { allowDestructiveSql?: boolean } & UiGuardPolicy = {},
 ): GuardViolation[] {
   const violations: GuardViolation[] = [];
 
   for (const { path, content } of files) {
     const norm = path.replace(/\\/g, "/");
+    if (norm.startsWith("src/generated/") || norm.includes("/src/generated/")) {
+      continue;
+    }
+
+    violations.push(...validateSourceFileUiPolicy(norm, content, opts));
 
     if (norm === "middleware.ts" || norm === "src/middleware.ts") {
       violations.push({

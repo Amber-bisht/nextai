@@ -1,7 +1,69 @@
 import { z } from "zod";
 import type { SandboxInstance } from "../infra/sandbox";
-import { assertSafePackage } from "./guardrails";
+import {
+  assertSafePackage,
+  validateSourceFileUiPolicy,
+  type UiGuardPolicy,
+} from "./guardrails";
 import type { ToolDefinition } from "./router";
+
+export interface PackageInstallOutcome {
+  ok: boolean;
+  packageName: string;
+  usedLegacyPeerDeps: boolean;
+  message: string;
+}
+
+/**
+ * Installs an npm package inside the sandbox with `--ignore-scripts` and strict name guardrails.
+ * Retries automatically with `--legacy-peer-deps` only on React 19 peer dependency (`ERESOLVE`) conflicts.
+ */
+export async function installValidatedPackage(
+  sandbox: SandboxInstance,
+  rawPkg: string,
+  signal?: AbortSignal,
+): Promise<PackageInstallOutcome> {
+  const pkg = assertSafePackage(rawPkg);
+  const first = await sandbox.execArgv(["npm", "install", "--ignore-scripts", "--", pkg], {
+    timeoutMs: 60_000,
+    signal,
+  });
+  if (first.exitCode === 0) {
+    return { ok: true, packageName: pkg, usedLegacyPeerDeps: false, message: `Installed ${pkg}` };
+  }
+
+  const combinedErr = `${first.stdout}\n${first.stderr}`;
+  const isPeerConflict = /\bERESOLVE\b|unable to resolve dependency tree|peer\s+react/i.test(
+    combinedErr,
+  );
+  if (isPeerConflict) {
+    const retry = await sandbox.execArgv(
+      ["npm", "install", "--ignore-scripts", "--legacy-peer-deps", "--", pkg],
+      { timeoutMs: 60_000, signal },
+    );
+    if (retry.exitCode === 0) {
+      return {
+        ok: true,
+        packageName: pkg,
+        usedLegacyPeerDeps: true,
+        message: `Installed ${pkg} (with --legacy-peer-deps for React 19 peer compatibility)`,
+      };
+    }
+    return {
+      ok: false,
+      packageName: pkg,
+      usedLegacyPeerDeps: true,
+      message: `npm install ${pkg} failed even with --legacy-peer-deps:\n${retry.stderr.slice(0, 800) || retry.stdout.slice(0, 800)}`,
+    };
+  }
+
+  return {
+    ok: false,
+    packageName: pkg,
+    usedLegacyPeerDeps: false,
+    message: `npm install ${pkg} failed:\n${first.stderr.slice(0, 800) || first.stdout.slice(0, 800)}`,
+  };
+}
 
 const MAX_READ_CHARS = 24_000;
 
@@ -184,6 +246,7 @@ export async function executeCodingTool(
   name: string,
   rawArgs: string,
   signal?: AbortSignal,
+  uiPolicy?: UiGuardPolicy,
 ): Promise<string> {
   let rawParsed: unknown;
   try {
@@ -237,6 +300,10 @@ export async function executeCodingTool(
 
       case "writeFile": {
         const parsed = WriteFileArgsSchema.parse(rawParsed);
+        const uiViolations = validateSourceFileUiPolicy(parsed.path, parsed.content, uiPolicy);
+        if (uiViolations.length > 0) {
+          return `Error: Guardrail blocked writing ${parsed.path}:\n${uiViolations.map((v) => `- [${v.rule}] ${v.message}`).join("\n")}`;
+        }
         await sandbox.writeFile(parsed.path, parsed.content);
         return `Wrote ${parsed.path} (${parsed.content.length} chars)`;
       }
@@ -253,6 +320,10 @@ export async function executeCodingTool(
           return `Error: search block matched multiple locations in ${parsed.path}. Include more surrounding context so the match is unique.`;
         }
         const updated = current.replace(parsed.search, () => parsed.replace);
+        const uiViolations = validateSourceFileUiPolicy(parsed.path, updated, uiPolicy);
+        if (uiViolations.length > 0) {
+          return `Error: Guardrail blocked patching ${parsed.path}:\n${uiViolations.map((v) => `- [${v.rule}] ${v.message}`).join("\n")}`;
+        }
         await sandbox.writeFile(parsed.path, updated);
         return `Patched ${parsed.path}`;
       }
@@ -274,15 +345,8 @@ export async function executeCodingTool(
 
       case "installPackage": {
         const parsed = InstallPackageArgsSchema.parse(rawParsed);
-        const pkg = assertSafePackage(parsed.packageName);
-        const res = await sandbox.execArgv(["npm", "install", "--ignore-scripts", "--", pkg], {
-          timeoutMs: 60_000,
-          signal,
-        });
-        if (res.exitCode !== 0) {
-          return `npm install ${pkg} failed:\n${res.stderr.slice(0, 1000)}`;
-        }
-        return `Installed ${pkg}`;
+        const res = await installValidatedPackage(sandbox, parsed.packageName, signal);
+        return res.ok ? res.message : `Error: ${res.message}`;
       }
 
       default:
