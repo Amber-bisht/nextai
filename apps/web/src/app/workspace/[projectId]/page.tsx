@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import {
+  Activity,
   AlertTriangle,
   ArrowLeft,
   Check,
@@ -13,6 +14,7 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  FileDiff,
   Github,
   HelpCircle,
   ImagePlus,
@@ -22,6 +24,7 @@ import {
   Plus,
   RefreshCw,
   Rocket,
+  RotateCcw,
   Send,
   ShieldCheck,
   Sparkles,
@@ -31,6 +34,16 @@ import {
   X,
   XCircle,
 } from "lucide-react";
+import {
+  ConversationMemoryCard,
+  DiffAndCheckpointsPanel,
+  LiveTokenStreamCard,
+  TracesAndTelemetryPanel,
+  type ConversationTurnRecord,
+  type GitCheckpointItem,
+  type RunDiffResponse,
+  type RunTracesResponse,
+} from "@/components/WorkspacePhase4Panels";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4000";
 
@@ -139,6 +152,7 @@ interface AppSpec {
 
 interface RunStateSnapshot {
   id: string;
+  traceId?: string;
   phase: string;
   sandboxState?: string;
   envKeys?: string[];
@@ -153,6 +167,7 @@ interface RunStateSnapshot {
   appSpec?: AppSpec;
   clarifyingQuestions?: ClarifyingQuestion[];
   pendingConfirmation?: PendingConfirmation;
+  conversationTurns?: ConversationTurnRecord[];
   previewUrl?: string;
   error?: string;
   creditsUsed?: number;
@@ -164,6 +179,15 @@ interface RunStateSnapshot {
     githubRepoUrl?: string;
   };
 }
+
+type WorkspaceTabId = "preview" | "code" | "diff" | "traces";
+
+const WORKSPACE_TABS: Array<{ id: WorkspaceTabId; label: string }> = [
+  { id: "preview", label: "Live Preview" },
+  { id: "code", label: "Generated Code" },
+  { id: "diff", label: "Diff & Checkpoints" },
+  { id: "traces", label: "Traces & Credits" },
+];
 
 const PALETTE_PRESETS = [
   { id: "modern-slate", label: "Modern Slate", swatches: ["#FFFFFF", "#0F172A", "#2563EB"] },
@@ -228,11 +252,25 @@ export default function WorkspacePage() {
   const [currentPhase, setCurrentPhase] = useState("QUEUED");
   const [events, setEvents] = useState<RunEvent[]>([]);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
-  const [tab, setTab] = useState<"preview" | "code">("preview");
+  const [tab, setTab] = useState<WorkspaceTabId>("preview");
   const [files, setFiles] = useState<string[]>([]);
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
   const [fileContent, setFileContent] = useState<string>("");
   const [actionError, setActionError] = useState<string | null>(null);
+
+  // Phase 4: Token streaming, Diff Viewer, Checkpoint Rollback, and Trace Telemetry
+  const [streamBuffer, setStreamBuffer] = useState("");
+  const [streamRole, setStreamRole] = useState("");
+  const [checkpoints, setCheckpoints] = useState<GitCheckpointItem[]>([]);
+  const [currentCheckpointHash, setCurrentCheckpointHash] = useState<string | undefined>(undefined);
+  const [diffFromHash, setDiffFromHash] = useState("");
+  const [diffToHash, setDiffToHash] = useState("");
+  const [diffData, setDiffData] = useState<RunDiffResponse | null>(null);
+  const [loadingDiff, setLoadingDiff] = useState(false);
+  const [rollbackCandidate, setRollbackCandidate] = useState<GitCheckpointItem | null>(null);
+  const [rollingBack, setRollingBack] = useState(false);
+  const [traceData, setTraceData] = useState<RunTracesResponse | null>(null);
+  const [loadingTraces, setLoadingTraces] = useState(false);
 
   // DB Setup Popup state
   const [showDbModal, setShowDbModal] = useState(false);
@@ -287,7 +325,66 @@ export default function WorkspacePage() {
 
   const dbDialogRef = useRef<HTMLDialogElement>(null);
   const exportDialogRef = useRef<HTMLDialogElement>(null);
+  const rollbackDialogRef = useRef<HTMLDialogElement>(null);
+  const tabRefs = useRef<Record<WorkspaceTabId, HTMLButtonElement | null>>({
+    preview: null,
+    code: null,
+    diff: null,
+    traces: null,
+  });
   const sseRef = useRef<EventSource | null>(null);
+
+  const loadCheckpointsAndDiff = useCallback(
+    async (runId: string, fromOverride?: string, toOverride?: string) => {
+      setLoadingDiff(true);
+      try {
+        const from = fromOverride ?? diffFromHash;
+        const to = toOverride ?? diffToHash;
+        const q = new URLSearchParams();
+        if (from) q.set("from", from);
+        if (to) q.set("to", to);
+        const querySuffix = q.toString() ? `?${q.toString()}` : "";
+
+        const [cpRes, diffRes] = await Promise.all([
+          fetch(`${API_URL}/api/runs/${runId}/checkpoints`, { credentials: "include" }),
+          fetch(`${API_URL}/api/runs/${runId}/diff${querySuffix}`, { credentials: "include" }),
+        ]);
+
+        if (cpRes.ok) {
+          const cpJson = (await cpRes.json()) as {
+            checkpoints?: GitCheckpointItem[];
+            currentHash?: string;
+          };
+          setCheckpoints(cpJson.checkpoints ?? []);
+          setCurrentCheckpointHash(cpJson.currentHash);
+        }
+        if (diffRes.ok) {
+          const dJson = (await diffRes.json()) as RunDiffResponse;
+          setDiffData(dJson);
+        }
+      } catch {
+        // Non-blocking inspector fetch
+      } finally {
+        setLoadingDiff(false);
+      }
+    },
+    [diffFromHash, diffToHash],
+  );
+
+  const loadTraces = useCallback(async (runId: string) => {
+    setLoadingTraces(true);
+    try {
+      const res = await fetch(`${API_URL}/api/runs/${runId}/traces`, { credentials: "include" });
+      if (res.ok) {
+        const data = (await res.json()) as RunTracesResponse;
+        setTraceData(data);
+      }
+    } catch {
+      // Non-blocking telemetry fetch
+    } finally {
+      setLoadingTraces(false);
+    }
+  }, []);
 
   const refreshProjectMeta = useCallback(async (projectId: string) => {
     const res = await fetch(`${API_URL}/api/projects/${projectId}`, { credentials: "include" });
@@ -343,8 +440,12 @@ export default function WorkspacePage() {
         .then((r) => (r.ok ? r.json() : { files: [] }))
         .then((fRes: { files?: string[] }) => setFiles(fRes.files ?? []))
         .catch(() => {});
+      void loadCheckpointsAndDiff(runId);
     }
-  }, []);
+    if (snap.phase === "READY" || snap.phase === "FAILED") {
+      void loadTraces(runId);
+    }
+  }, [loadCheckpointsAndDiff, loadTraces]);
 
   const openRunEventStream = useCallback(
     (runId: string) => {
@@ -356,12 +457,35 @@ export default function WorkspacePage() {
 
       const onEvt = (e: MessageEvent) => {
         const parsed = JSON.parse(e.data) as RunEvent;
-        setCurrentPhase(parsed.phase);
+        setCurrentPhase((prevPhase) => {
+          if (prevPhase !== parsed.phase && ["PLAN", "GENERATE_CODE", "REPAIR"].includes(parsed.phase)) {
+            setStreamBuffer("");
+          }
+          return parsed.phase;
+        });
         setEvents((prev) => mergeEventsDedup(prev, [parsed]));
         if (PAUSE_PHASES.has(parsed.phase)) {
           void syncRunState(runId);
         }
       };
+
+      es.addEventListener("TOKEN", (e) => {
+        try {
+          const chunk = JSON.parse((e as MessageEvent).data) as {
+            role?: string;
+            delta?: string;
+          };
+          if (chunk.role) setStreamRole(chunk.role);
+          if (chunk.delta) {
+            setStreamBuffer((prev) => {
+              const combined = prev + chunk.delta;
+              return combined.length > 8000 ? combined.slice(-8000) : combined;
+            });
+          }
+        } catch {
+          // Ignore malformed token chunk
+        }
+      });
 
       for (const p of [
         ...PHASES,
@@ -484,6 +608,49 @@ export default function WorkspacePage() {
     if (showExportModal && !dialog.open) dialog.showModal();
     if (!showExportModal && dialog.open) dialog.close();
   }, [showExportModal]);
+
+  useEffect(() => {
+    const dialog = rollbackDialogRef.current;
+    if (!dialog) return;
+    if (rollbackCandidate && !dialog.open) dialog.showModal();
+    if (!rollbackCandidate && dialog.open) dialog.close();
+  }, [rollbackCandidate]);
+
+  async function handleConfirmRollback() {
+    if (!project || !rollbackCandidate) return;
+    setActionError(null);
+    setRollingBack(true);
+    try {
+      const res = await fetch(`${API_URL}/api/runs/${project.runId}/rollback`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ commitHash: rollbackCandidate.hash }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        previewUrl?: string;
+        rebuilt?: boolean;
+      };
+      if (!res.ok) {
+        setActionError(data.error ?? "Checkpoint rollback failed");
+        return;
+      }
+      if (data.previewUrl) setPreviewUrl(data.previewUrl);
+      setRollbackCandidate(null);
+      setDiffFromHash("");
+      setDiffToHash("");
+      await Promise.all([
+        syncRunState(project.runId),
+        loadCheckpointsAndDiff(project.runId, "", ""),
+        loadTraces(project.runId),
+      ]);
+    } catch {
+      setActionError("Network error while rolling back workspace.");
+    } finally {
+      setRollingBack(false);
+    }
+  }
 
   async function openFile(path: string) {
     if (!project) return;
@@ -792,6 +959,8 @@ export default function WorkspacePage() {
         return;
       }
       setFollowUpPrompt("");
+      setStreamBuffer("");
+      setStreamRole("");
       setPreviewUrl(null);
       setAnswers({});
       setClarifyEnvVars({});
@@ -1052,6 +1221,9 @@ export default function WorkspacePage() {
               })}
             </div>
           </div>
+
+          {/* Conversation Turn Memory */}
+          <ConversationMemoryCard turns={runState?.conversationTurns ?? []} />
 
           {actionError && (
             <div
@@ -1615,6 +1787,15 @@ export default function WorkspacePage() {
               </div>
             )}
 
+            {/* Live Token / Diff Output Stream */}
+            <LiveTokenStreamCard
+              streamText={streamBuffer}
+              streamRole={streamRole}
+              activePhase={currentPhase}
+              isBuilding={isActiveBuild}
+              onClear={() => setStreamBuffer("")}
+            />
+
             {/* Live Stream Logs */}
             {events.map((evt, idx) => (
               <div key={idx} className="leading-relaxed">
@@ -1680,34 +1861,69 @@ export default function WorkspacePage() {
           </form>
         </aside>
 
-        {/* Right: Live Preview / Code Explorer */}
+        {/* Right: Live Preview / Code Explorer / Diff Viewer / Traces */}
         <section className="lg:col-span-8 flex flex-col min-h-0">
-          <div className="border-b border-[#1B1E24] px-4 py-2 flex items-center justify-between bg-[#0F1115]/50">
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setTab("preview")}
-                className={`text-xs px-3 py-1.5 rounded-md flex items-center gap-1.5 transition ${
-                  tab === "preview"
-                    ? "bg-[#1B1E24] text-[#F5F3EF] font-medium"
-                    : "text-neutral-400 hover:text-[#F5F3EF]"
-                }`}
-              >
-                <Eye className="w-3.5 h-3.5" />
-                Live Preview
-              </button>
-              <button
-                type="button"
-                onClick={() => setTab("code")}
-                className={`text-xs px-3 py-1.5 rounded-md flex items-center gap-1.5 transition ${
-                  tab === "code"
-                    ? "bg-[#1B1E24] text-[#F5F3EF] font-medium"
-                    : "text-neutral-400 hover:text-[#F5F3EF]"
-                }`}
-              >
-                <Code2 className="w-3.5 h-3.5" />
-                Generated Code ({files.length})
-              </button>
+          <div className="border-b border-[#1B1E24] px-4 py-1.5 flex items-center justify-between gap-3 bg-[#0F1115]/50">
+            <div
+              role="tablist"
+              aria-label="Workspace Output Views"
+              className="flex items-center gap-1 overflow-x-auto flex-nowrap"
+            >
+              {WORKSPACE_TABS.map((t, idx) => {
+                const selected = tab === t.id;
+                const activateTab = (nextId: WorkspaceTabId) => {
+                  setTab(nextId);
+                  if (project?.runId && nextId === "diff") {
+                    void loadCheckpointsAndDiff(project.runId);
+                  } else if (project?.runId && nextId === "traces") {
+                    void loadTraces(project.runId);
+                  }
+                };
+                return (
+                  <button
+                    key={t.id}
+                    ref={(el) => {
+                      tabRefs.current[t.id] = el;
+                    }}
+                    id={`ws-tab-${t.id}`}
+                    type="button"
+                    role="tab"
+                    aria-selected={selected}
+                    tabIndex={selected ? 0 : -1}
+                    onClick={() => activateTab(t.id)}
+                    onKeyDown={(e) => {
+                      let nextIdx = -1;
+                      if (e.key === "ArrowRight") nextIdx = (idx + 1) % WORKSPACE_TABS.length;
+                      else if (e.key === "ArrowLeft")
+                        nextIdx = (idx - 1 + WORKSPACE_TABS.length) % WORKSPACE_TABS.length;
+                      else if (e.key === "Home") nextIdx = 0;
+                      else if (e.key === "End") nextIdx = WORKSPACE_TABS.length - 1;
+                      if (nextIdx >= 0) {
+                        e.preventDefault();
+                        const nextTab = WORKSPACE_TABS[nextIdx]!;
+                        activateTab(nextTab.id);
+                        tabRefs.current[nextTab.id]?.focus();
+                      }
+                    }}
+                    className={`relative shrink-0 text-xs px-3 py-2 rounded-md flex items-center gap-1.5 transition whitespace-nowrap ${
+                      selected
+                        ? "bg-[#1B1E24] text-[#F5F3EF] after:content-[''] after:absolute after:inset-x-1 after:bottom-0 after:border-b-2 after:border-[#FFC900]"
+                        : "text-neutral-400 hover:text-[#F5F3EF]"
+                    }`}
+                  >
+                    {t.id === "preview" && <Eye className="w-3.5 h-3.5" />}
+                    {t.id === "code" && <Code2 className="w-3.5 h-3.5" />}
+                    {t.id === "diff" && <FileDiff className="w-3.5 h-3.5" />}
+                    {t.id === "traces" && <Activity className="w-3.5 h-3.5" />}
+                    <span>
+                      {t.label}
+                      {t.id === "code" ? ` (${files.length})` : ""}
+                      {t.id === "diff" && diffData ? ` (${diffData.files.length})` : ""}
+                      {t.id === "traces" && traceData ? ` (${traceData.summary.spanCount})` : ""}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
 
             {previewUrl && (
@@ -1715,7 +1931,7 @@ export default function WorkspacePage() {
                 href={previewUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="text-xs text-neutral-400 hover:text-[#FFC900] flex items-center gap-1"
+                className="text-xs text-neutral-400 hover:text-[#FFC900] flex items-center gap-1 shrink-0"
               >
                 Open Tab
                 <ExternalLink className="w-3 h-3" />
@@ -1759,7 +1975,12 @@ export default function WorkspacePage() {
             </div>
           )}
 
-          {tab === "preview" && !project?.repoUrl && (
+          <div
+            role="tabpanel"
+            aria-labelledby="ws-tab-preview"
+            hidden={tab !== "preview" || Boolean(project?.repoUrl)}
+            className={tab === "preview" && !project?.repoUrl ? "flex-1 flex flex-col min-h-0" : ""}
+          >
             <div className="flex-1 bg-black relative min-h-[540px]">
               {previewUrl ? (
                 <iframe
@@ -1802,9 +2023,14 @@ export default function WorkspacePage() {
                 </div>
               )}
             </div>
-          )}
+          </div>
 
-          {tab === "code" && (
+          <div
+            role="tabpanel"
+            aria-labelledby="ws-tab-code"
+            hidden={tab !== "code"}
+            className={tab === "code" ? "flex-1 flex flex-col min-h-0" : ""}
+          >
             <div className="flex-1 grid grid-cols-12 min-h-[540px]">
               <div className="col-span-4 border-r border-[#1B1E24] overflow-y-auto p-2 space-y-0.5 bg-[#08090B]">
                 {files.map((f) => (
@@ -1826,7 +2052,57 @@ export default function WorkspacePage() {
                 {fileContent || "// Select a file from the left tree to inspect generated code"}
               </pre>
             </div>
-          )}
+          </div>
+
+          <div
+            role="tabpanel"
+            aria-labelledby="ws-tab-diff"
+            hidden={tab !== "diff"}
+            className={tab === "diff" ? "flex-1 flex flex-col min-h-0" : ""}
+          >
+            <DiffAndCheckpointsPanel
+              checkpoints={checkpoints}
+              currentHash={currentCheckpointHash}
+              diff={diffData}
+              fromHash={diffFromHash}
+              toHash={diffToHash}
+              loading={loadingDiff}
+              rollingBack={rollingBack}
+              sandboxLive={runState?.sandboxState === "RUNNING"}
+              onChangeFrom={(val) => {
+                setDiffFromHash(val);
+                if (project?.runId) void loadCheckpointsAndDiff(project.runId, val, diffToHash);
+              }}
+              onChangeTo={(val) => {
+                setDiffToHash(val);
+                if (project?.runId) void loadCheckpointsAndDiff(project.runId, diffFromHash, val);
+              }}
+              onRefresh={() => {
+                if (project?.runId) void loadCheckpointsAndDiff(project.runId);
+              }}
+              onSelectCompare={(from, to) => {
+                setDiffFromHash(from);
+                setDiffToHash(to);
+                if (project?.runId) void loadCheckpointsAndDiff(project.runId, from, to);
+              }}
+              onRequestRollback={(cp) => setRollbackCandidate(cp)}
+            />
+          </div>
+
+          <div
+            role="tabpanel"
+            aria-labelledby="ws-tab-traces"
+            hidden={tab !== "traces"}
+            className={tab === "traces" ? "flex-1 flex flex-col min-h-0" : ""}
+          >
+            <TracesAndTelemetryPanel
+              data={traceData}
+              loading={loadingTraces}
+              onRefresh={() => {
+                if (project?.runId) void loadTraces(project.runId);
+              }}
+            />
+          </div>
         </section>
       </div>
 
@@ -2323,6 +2599,62 @@ export default function WorkspacePage() {
               </div>
             </div>
           )}
+        </div>
+      </dialog>
+      {/* Native Checkpoint Rollback Confirmation Modal (<dialog>) */}
+      <dialog
+        ref={rollbackDialogRef}
+        aria-labelledby="rollback-modal-title"
+        onCancel={() => {
+          if (!rollingBack) setRollbackCandidate(null);
+        }}
+      >
+        <div className="w-[min(92vw,28rem)] rounded-2xl border border-[#1B1E24] bg-[#0F1115] p-6 space-y-5 shadow-2xl">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <RotateCcw className="w-4 h-4 text-[#FFC900]" />
+              <h1 id="rollback-modal-title" className="text-base font-semibold text-[#F5F3EF]">
+                Rollback Workspace Checkpoint?
+              </h1>
+            </div>
+            <button
+              type="button"
+              disabled={rollingBack}
+              onClick={() => setRollbackCandidate(null)}
+              aria-label="Close rollback confirmation"
+              className="text-neutral-500 hover:text-[#F5F3EF] p-1"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <p className="text-xs text-neutral-300 leading-relaxed">
+            This resets workspace files back to commit{" "}
+            <code className="text-[#FFC900]">{rollbackCandidate?.shortHash}</code> (
+            <span className="text-neutral-200">{rollbackCandidate?.message}</span>) and rebuilds the
+            preview server. Uncommitted edits after that checkpoint will be discarded.
+          </p>
+
+          <div className="flex justify-end gap-2 pt-1">
+            <button
+              type="button"
+              autoFocus
+              disabled={rollingBack}
+              onClick={() => setRollbackCandidate(null)}
+              className="px-3.5 py-2 rounded-lg border border-[#1B1E24] bg-[#08090B] text-xs text-neutral-200 hover:text-white"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={rollingBack}
+              onClick={() => void handleConfirmRollback()}
+              className="px-4 py-2 rounded-lg bg-[#FFC900] text-[#08090B] text-xs font-semibold hover:brightness-110 disabled:opacity-50 flex items-center gap-1.5 transition"
+            >
+              {rollingBack && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              {rollingBack ? "Rebuilding & Restarting..." : "Confirm Rollback"}
+            </button>
+          </div>
         </div>
       </dialog>
     </div>

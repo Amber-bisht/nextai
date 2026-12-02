@@ -172,6 +172,9 @@ app.post("/env", async (c) => {
   return c.json({ ok: true });
 });
 
+const SAFE_HASH_RE = /^[a-f0-9]{4,40}$/i;
+const EMPTY_TREE_HASH = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
 app.post("/git/checkpoint", async (c) => {
   const { message } = (await c.req.json()) as { message: string };
   Bun.spawnSync(["git", "add", "-A"], { cwd: WORKSPACE });
@@ -180,10 +183,111 @@ app.post("/git/checkpoint", async (c) => {
   return c.json({ hash: rev.stdout.toString().trim() });
 });
 
+app.get("/git/checkpoints", (c) => {
+  const res = Bun.spawnSync(["git", "log", "--format=%H%x09%h%x09%s%x09%aI", "-n", "40"], {
+    cwd: WORKSPACE,
+  });
+  const checkpoints: Array<{ hash: string; shortHash: string; message: string; timestamp: string }> = [];
+  if (res.exitCode === 0) {
+    for (const line of res.stdout.toString().split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      const [hash, shortHash, message, timestamp] = line.split("\t");
+      if (hash && shortHash) {
+        checkpoints.push({
+          hash,
+          shortHash,
+          message: message ?? "",
+          timestamp: timestamp ?? new Date().toISOString(),
+        });
+      }
+    }
+  }
+  return c.json({ checkpoints: checkpoints.reverse() });
+});
+
+app.post("/git/diff", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { fromHash?: string; toHash?: string };
+  const head = Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: WORKSPACE }).stdout.toString().trim();
+  const toHash = body.toHash && SAFE_HASH_RE.test(body.toHash) ? body.toHash : head || "HEAD";
+  let fromHash = body.fromHash && SAFE_GIT_HASH(body.fromHash) ? body.fromHash : "";
+  if (!fromHash) {
+    const log = Bun.spawnSync(["git", "log", "--format=%H", "-n", "20"], { cwd: WORKSPACE })
+      .stdout.toString()
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    fromHash = log.length >= 2 ? log[log.length - 1]! : EMPTY_TREE_HASH;
+  }
+
+  const args = [
+    fromHash,
+    toHash,
+    "--",
+    ".",
+    ":(exclude).env",
+    ":(exclude).env.local",
+    ":(exclude)node_modules",
+    ":(exclude).next",
+  ];
+  const nameStatus = Bun.spawnSync(["git", "diff", "--name-status", ...args], { cwd: WORKSPACE })
+    .stdout.toString();
+  const rawPatch = Bun.spawnSync(["git", "diff", "--unified=3", ...args], { cwd: WORKSPACE })
+    .stdout.toString()
+    .slice(0, 120_000);
+
+  const statusMap = new Map<string, "added" | "modified" | "deleted">();
+  for (const line of nameStatus.split(/\r?\n/)) {
+    const parts = line.trim().split(/\t+/);
+    const code = parts[0]?.[0]?.toUpperCase();
+    const path = parts[parts.length - 1];
+    if (!path) continue;
+    statusMap.set(path, code === "A" ? "added" : code === "D" ? "deleted" : "modified");
+  }
+
+  const files: Array<{
+    path: string;
+    status: "added" | "modified" | "deleted";
+    additions: number;
+    deletions: number;
+    patch: string;
+  }> = [];
+  for (const chunk of rawPatch.split(/^diff --git /m).filter(Boolean)) {
+    const patch = `diff --git ${chunk}`;
+    const header = chunk.split("\n", 1)[0] ?? "";
+    const match = /^a\/(.+?)\s+b\/(.+)$/.exec(header.trim());
+    const path = match?.[2] ?? match?.[1];
+    if (!path || (path.startsWith(".env") && path !== ".env.example")) continue;
+    let additions = 0;
+    let deletions = 0;
+    for (const line of chunk.split(/\r?\n/)) {
+      if (line.startsWith("+") && !line.startsWith("+++")) additions += 1;
+      else if (line.startsWith("-") && !line.startsWith("---")) deletions += 1;
+    }
+    files.push({
+      path,
+      status: statusMap.get(path) ?? "modified",
+      additions,
+      deletions,
+      patch: patch.slice(0, 24_000),
+    });
+  }
+  return c.json({ fromHash, toHash, files, rawPatch });
+});
+
+function SAFE_GIT_HASH(v: string): boolean {
+  return SAFE_HASH_RE.test(v);
+}
+
 app.post("/git/rollback", async (c) => {
   const { commitHash } = (await c.req.json()) as { commitHash: string };
+  if (!SAFE_HASH_RE.test(commitHash)) {
+    return c.json({ error: "Invalid commitHash" }, 400);
+  }
   Bun.spawnSync(["git", "reset", "--hard", commitHash], { cwd: WORKSPACE });
-  Bun.spawnSync(["git", "clean", "-fd"], { cwd: WORKSPACE });
+  Bun.spawnSync(
+    ["git", "clean", "-fd", "--exclude=.env", "--exclude=.env.local", "--exclude=node_modules"],
+    { cwd: WORKSPACE },
+  );
   return c.json({ ok: true });
 });
 

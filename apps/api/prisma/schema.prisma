@@ -37,6 +37,7 @@ model HarnessRun {
   checkpoints           String[] @default([])
   attempts              Json     @default("[]")
   events                Json     @default("[]")
+  conversationTurns     Json     @default("[]")
   previewUrl            String?
   error                 String?
   promptTokens          Int      @default(0)
@@ -51,9 +52,40 @@ model HarnessRun {
   project     Project?
   snapshot    WorkspaceSnapshot?
   usageEvents UsageEvent[]
+  traceEvents RunTraceEvent[]
 
   @@index([ownerEmail, createdAt(sort: Desc)])
   @@index([sandboxState, lastActivityAt])
+}
+
+model RunTraceEvent {
+  id               String     @id @default(cuid())
+  runId            String
+  ownerEmail       String?
+  traceId          String
+  spanId           String
+  parentSpanId     String?
+  kind             String
+  name             String
+  phase            String?
+  status           String     @default("OK")
+  provider         String?
+  model            String?
+  promptTokens     Int        @default(0)
+  completionTokens Int        @default(0)
+  totalTokens      Int        @default(0)
+  credits          Float      @default(0)
+  durationMs       Int        @default(0)
+  attributes       Json?
+  error            String?
+  startedAt        DateTime   @default(now())
+  finishedAt       DateTime?
+
+  run HarnessRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  @@index([runId, startedAt])
+  @@index([ownerEmail, startedAt(sort: Desc)])
+  @@index([traceId])
 }
 
 model Project {

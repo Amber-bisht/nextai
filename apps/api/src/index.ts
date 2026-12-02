@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { closePrisma, getPrisma, isDatabaseConfigured } from "./infra/db";
+import { logStructured, runEventBus } from "./infra/observability";
 import { reconcileStaleActiveRuns } from "./infra/runs-store";
 import { authRoute } from "./routes/auth";
 import { projectsRoute } from "./routes/projects";
@@ -63,6 +64,8 @@ app.route("/api/runs", runsRoute);
 void reconcileStaleActiveRuns().catch(() => {});
 
 async function gracefulShutdown() {
+  logStructured("info", "api.shutdown");
+  runEventBus.close();
   await shutdownAllActiveSandboxes().catch(() => {});
   await closePrisma().catch(() => {});
   process.exit(0);
@@ -72,7 +75,11 @@ process.on("SIGINT", () => void gracefulShutdown());
 process.on("SIGTERM", () => void gracefulShutdown());
 
 const port = Number(process.env.PORT ?? 4000);
-console.log(`[next-amber-api] listening on http://localhost:${port}`);
+logStructured("info", "api.listening", {
+  port,
+  sandboxProvider: process.env.SANDBOX_PROVIDER ?? "local",
+  redisFanout: Boolean(process.env.REDIS_URL),
+});
 
 export default {
   port,

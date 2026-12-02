@@ -40,6 +40,28 @@ export interface RuntimeVerifyResult {
   checkedRoutes?: string[];
 }
 
+export interface DiffFileEntry {
+  path: string;
+  status: "added" | "modified" | "deleted";
+  additions: number;
+  deletions: number;
+  patch: string;
+}
+
+export interface GitDiffResult {
+  fromHash: string;
+  toHash: string;
+  files: DiffFileEntry[];
+  rawPatch: string;
+}
+
+export interface GitCheckpointInfo {
+  hash: string;
+  shortHash: string;
+  message: string;
+  timestamp: string;
+}
+
 export interface SandboxInstance {
   id: string;
   provider: "local" | "firecracker";
@@ -64,6 +86,8 @@ export interface SandboxInstance {
   listDocs(filter?: string): Promise<string[]>;
   grep(pattern: string, relDir?: string): Promise<GrepMatch[]>;
   gitCheckpoint(message: string): Promise<string>;
+  gitCheckpoints(): Promise<GitCheckpointInfo[]>;
+  gitDiff(fromHash?: string, toHash?: string): Promise<GitDiffResult>;
   gitRollback(commitHash: string): Promise<void>;
   startServer(port?: number): Promise<RunningServer>;
   verifyRuntime?(routes: string[], apiRoutes?: string[]): Promise<RuntimeVerifyResult>;
@@ -217,6 +241,72 @@ function copyTemplateFast(templateDir: string, workDir: string): void {
   }
 
   cpSync(srcModules, dstModules, { recursive: true, verbatimSymlinks: true });
+}
+
+const SAFE_GIT_HASH_RE = /^[a-f0-9]{4,40}$/i;
+const EMPTY_TREE_HASH = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+export function parseUnifiedGitDiff(params: {
+  fromHash: string;
+  toHash: string;
+  nameStatusStdout: string;
+  rawPatch: string;
+}): GitDiffResult {
+  const statusMap = new Map<string, "added" | "modified" | "deleted">();
+  for (const line of params.nameStatusStdout.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const parts = trimmed.split(/\t+/);
+    const code = parts[0]?.[0]?.toUpperCase();
+    const path = parts[parts.length - 1];
+    if (!path) continue;
+    if (code === "A") statusMap.set(path, "added");
+    else if (code === "D") statusMap.set(path, "deleted");
+    else statusMap.set(path, "modified");
+  }
+
+  const cappedRaw = params.rawPatch.slice(0, 120_000);
+  const chunks = cappedRaw.split(/^diff --git /m).filter(Boolean);
+  const files: DiffFileEntry[] = [];
+
+  for (const rawChunk of chunks) {
+    const patch = `diff --git ${rawChunk}`;
+    const firstLineEnd = rawChunk.indexOf("\n");
+    const header = firstLineEnd === -1 ? rawChunk : rawChunk.slice(0, firstLineEnd);
+    const match = /^a\/(.+?)\s+b\/(.+)$/.exec(header.trim());
+    const path = match?.[2] ?? match?.[1];
+    if (!path || (path.startsWith(".env") && path !== ".env.example")) continue;
+
+    let additions = 0;
+    let deletions = 0;
+    for (const line of rawChunk.split(/\r?\n/)) {
+      if (line.startsWith("+") && !line.startsWith("+++")) additions += 1;
+      else if (line.startsWith("-") && !line.startsWith("---")) deletions += 1;
+    }
+
+    const status =
+      statusMap.get(path) ??
+      (rawChunk.includes("new file mode")
+        ? "added"
+        : rawChunk.includes("deleted file mode")
+          ? "deleted"
+          : "modified");
+
+    files.push({
+      path,
+      status,
+      additions,
+      deletions,
+      patch: patch.slice(0, 24_000),
+    });
+  }
+
+  return {
+    fromHash: params.fromHash,
+    toHash: params.toHash,
+    files,
+    rawPatch: cappedRaw,
+  };
 }
 
 /**
@@ -445,13 +535,90 @@ class LocalSandboxInstance implements SandboxInstance {
     return res.stdout.trim();
   }
 
+  async gitCheckpoints(): Promise<GitCheckpointInfo[]> {
+    this.touch();
+    const res = await this.execArgv([
+      "git",
+      "log",
+      "--format=%H%x09%h%x09%s%x09%aI",
+      "-n",
+      "40",
+    ]);
+    if (res.exitCode !== 0) return [];
+    const items: GitCheckpointInfo[] = [];
+    for (const line of res.stdout.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      const [hash, shortHash, message, timestamp] = line.split("\t");
+      if (hash && shortHash) {
+        items.push({
+          hash,
+          shortHash,
+          message: message ?? "",
+          timestamp: timestamp ?? new Date().toISOString(),
+        });
+      }
+    }
+    return items.reverse();
+  }
+
+  async gitDiff(fromHash?: string, toHash?: string): Promise<GitDiffResult> {
+    this.touch();
+    const headRes = await this.execArgv(["git", "rev-parse", "HEAD"]);
+    const resolvedTo =
+      toHash && SAFE_GIT_HASH_RE.test(toHash) ? toHash : headRes.stdout.trim() || "HEAD";
+
+    let resolvedFrom = fromHash && SAFE_GIT_HASH_RE.test(fromHash) ? fromHash : "";
+    if (!resolvedFrom) {
+      const logRes = await this.execArgv(["git", "log", "--format=%H", "-n", "20"]);
+      const hashes = logRes.stdout
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      // Compare oldest checkpoint vs target if multiple commits exist, else parent/empty tree
+      resolvedFrom =
+        hashes.length >= 2 ? hashes[hashes.length - 1]! : EMPTY_TREE_HASH;
+    }
+
+    const diffArgs = [
+      resolvedFrom,
+      resolvedTo,
+      "--",
+      ".",
+      ":(exclude).env",
+      ":(exclude).env.local",
+      ":(exclude)node_modules",
+      ":(exclude).next",
+    ];
+    const [statusRes, patchRes] = await Promise.all([
+      this.execArgv(["git", "diff", "--name-status", ...diffArgs]),
+      this.execArgv(["git", "diff", "--unified=3", ...diffArgs]),
+    ]);
+
+    return parseUnifiedGitDiff({
+      fromHash: resolvedFrom,
+      toHash: resolvedTo,
+      nameStatusStdout: statusRes.stdout,
+      rawPatch: patchRes.stdout,
+    });
+  }
+
   async gitRollback(commitHash: string): Promise<void> {
     this.touch();
+    if (!SAFE_GIT_HASH_RE.test(commitHash)) {
+      throw new Error(`Invalid git commit hash: ${commitHash}`);
+    }
     const res1 = await this.execArgv(["git", "reset", "--hard", commitHash]);
     if (res1.exitCode !== 0) {
       throw new Error(`gitRollback reset failed: ${res1.stderr}`);
     }
-    const res2 = await this.execArgv(["git", "clean", "-fd"]);
+    const res2 = await this.execArgv([
+      "git",
+      "clean",
+      "-fd",
+      "--exclude=.env",
+      "--exclude=.env.local",
+      "--exclude=node_modules",
+    ]);
     if (res2.exitCode !== 0) {
       throw new Error(`gitRollback clean failed: ${res2.stderr}`);
     }
@@ -716,8 +883,28 @@ class FirecrackerSandboxInstance implements SandboxInstance {
     return res.hash;
   }
 
+  async gitCheckpoints(): Promise<GitCheckpointInfo[]> {
+    this.touch();
+    const res = await this.rpc<{ checkpoints: GitCheckpointInfo[] }>(
+      `/vms/${this.id}/git/checkpoints`,
+      "GET",
+    );
+    return res.checkpoints;
+  }
+
+  async gitDiff(fromHash?: string, toHash?: string): Promise<GitDiffResult> {
+    this.touch();
+    return this.rpc<GitDiffResult>(`/vms/${this.id}/git/diff`, "POST", {
+      fromHash,
+      toHash,
+    });
+  }
+
   async gitRollback(commitHash: string): Promise<void> {
     this.touch();
+    if (!SAFE_GIT_HASH_RE.test(commitHash)) {
+      throw new Error(`Invalid git commit hash: ${commitHash}`);
+    }
     await this.rpc(`/vms/${this.id}/git/rollback`, "POST", { commitHash });
   }
 

@@ -2,6 +2,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { MultiModelRouter } from "../harness/router";
 import { HarnessRunner } from "../harness/state-machine";
+import { listTraceSpans, summarizeRunTraces, type TraceSummary } from "../infra/observability";
 import { LocalSandboxProvider } from "../infra/sandbox";
 
 interface BenchmarkCase {
@@ -17,7 +18,11 @@ interface EvalRow {
   passed: boolean;
   repairAttempts: number;
   durationMs: number;
+  promptTokens: number;
+  completionTokens: number;
   totalTokens: number;
+  creditsUsed: number;
+  traceSummary?: TraceSummary;
   error?: string;
 }
 
@@ -42,14 +47,17 @@ async function runMode(
 
   for (const item of cases) {
     console.log(`[${mode}] Running ${item.id}...`);
+    const runId = `eval-${mode}-${item.id}`;
     const { state, sandbox, server } = await runner.run({
-      runId: `eval-${mode}-${item.id}`,
+      runId,
       prompt: item.prompt,
       keepServerAlive: false,
     });
 
     await server?.stop().catch(() => {});
     await sandbox?.destroy().catch(() => {});
+    const spans = await listTraceSpans(runId);
+    const traceSummary = summarizeRunTraces(spans);
 
     rows.push({
       id: item.id,
@@ -58,7 +66,11 @@ async function runMode(
       passed: state.phase === "READY",
       repairAttempts: state.attempts.length,
       durationMs: (state.finishedAt ?? Date.now()) - state.startedAt,
+      promptTokens: state.promptTokens ?? 0,
+      completionTokens: state.completionTokens ?? 0,
       totalTokens: state.totalTokens,
+      creditsUsed: state.creditsUsed ?? 0,
+      traceSummary,
       error: state.error,
     });
   }
@@ -71,12 +83,14 @@ function summarize(rows: EvalRow[]) {
   const passed = rows.filter((r) => r.passed).length;
   const avgMs = Math.round(rows.reduce((s, r) => s + r.durationMs, 0) / total);
   const avgTokens = Math.round(rows.reduce((s, r) => s + r.totalTokens, 0) / total);
+  const avgCredits = Math.round((rows.reduce((s, r) => s + r.creditsUsed, 0) / total) * 1000) / 1000;
   return {
     total: rows.length,
     passed,
     passRate: `${((passed / total) * 100).toFixed(1)}%`,
     avgTimeSec: (avgMs / 1000).toFixed(1),
     avgTokens,
+    avgCredits,
   };
 }
 

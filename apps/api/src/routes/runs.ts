@@ -16,6 +16,7 @@ import {
   HarnessRunner,
   type RunEvent,
   type RunState,
+  type StreamChunkEvent,
   type UploadedAsset,
 } from "../harness/state-machine";
 import { MAX_PROJECTS_PER_ACCOUNT } from "../infra/credits";
@@ -27,6 +28,15 @@ import {
   pushFilesToExistingRepoUrl,
   type RepoFilePayload,
 } from "../infra/github";
+import {
+  clearMemoryTracesForRun,
+  listTraceSpans,
+  logStructured,
+  newTraceId,
+  recordTraceSpan,
+  runEventBus,
+  summarizeRunTraces,
+} from "../infra/observability";
 import {
   countProjectsForUser,
   getProjectByRunId,
@@ -125,9 +135,18 @@ const PreDestroyBackupSchema = z.object({
   ),
 });
 
+const RollbackSchema = z.object({
+  commitHash: z.string().regex(/^[a-f0-9]{4,40}$/i, "Invalid git commit hash"),
+});
+
+const SAFE_GIT_HASH_RE = /^[a-f0-9]{4,40}$/i;
 const BINARY_EXT_RE = /\.(png|jpe?g|webp|gif|ico|woff2?|ttf|eot|pdf|zip|mp4|mp3)$/i;
 const IDLE_SANDBOX_TTL_MS = Number(process.env.SANDBOX_IDLE_TTL_MS ?? 15 * 60_000);
 const RUN_CACHE_TTL_MS = 30 * 60_000;
+
+type BusEnvelope =
+  | { kind: "phase"; event: RunEvent; phase: RunState["phase"]; previewUrl?: string }
+  | { kind: "token"; chunk: StreamChunkEvent };
 
 interface StoredRun {
   state: RunState;
@@ -142,7 +161,7 @@ interface StoredRun {
   pendingDbPassword?: string;
   pendingFollowUpPrompt?: string;
   siteNameProvided?: boolean;
-  listeners: Set<(event: RunEvent, state: RunState) => void>;
+  activeStreams: number;
 }
 
 const runStore = new Map<string, StoredRun>();
@@ -248,7 +267,7 @@ async function getOrLoadRun(runId: string, ownerEmail: string): Promise<StoredRu
       pendingEnvVars: encryptedSecrets?.envVars,
       pendingDbPassword: encryptedSecrets?.dbPassword,
       pendingFollowUpPrompt: persisted.pendingFollowUpPrompt,
-      listeners: new Set(),
+      activeStreams: 0,
     };
     runStore.set(runId, entry);
   } else if (!entry.pendingEnvVars && !entry.pendingDbPassword) {
@@ -268,9 +287,51 @@ function broadcastEvent(entry: StoredRun, evt: RunEvent, state: RunState) {
   entry.state = state;
   void savePersistedRunState(state).catch(() => {});
   void updateProjectByRunId(state.id, { status: state.phase }).catch(() => {});
-  for (const listener of entry.listeners) {
-    listener(evt, state);
-  }
+  const envelope: BusEnvelope = {
+    kind: "phase",
+    event: evt,
+    phase: state.phase,
+    previewUrl: state.previewUrl,
+  };
+  runEventBus.publish(state.id, envelope);
+}
+
+function createTokenCoalescer(runId: string) {
+  let pending: StreamChunkEvent | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const flush = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (!pending) return;
+    const toPublish = pending;
+    pending = null;
+    runEventBus.publish(runId, { kind: "token", chunk: toPublish } satisfies BusEnvelope);
+  };
+
+  const push = (chunk: StreamChunkEvent) => {
+    if (!chunk.delta) return;
+    if (
+      pending &&
+      pending.phase === chunk.phase &&
+      pending.role === chunk.role &&
+      pending.channel === chunk.channel
+    ) {
+      pending.delta += chunk.delta;
+      pending.timestamp = chunk.timestamp;
+      if (pending.delta.length >= 256) {
+        flush();
+      }
+      return;
+    }
+    flush();
+    pending = { ...chunk };
+    timer = setTimeout(flush, 50);
+  };
+
+  return { push, flush };
 }
 
 function launchRunExecution(
@@ -299,6 +360,7 @@ function launchRunExecution(
   const ac = new AbortController();
   entry.abortController = ac;
   const runner = new HarnessRunner(new MultiModelRouter(), sandboxProvider);
+  const tokens = createTokenCoalescer(entry.state.id);
 
   void runner
     .run({
@@ -323,10 +385,13 @@ function launchRunExecution(
       existingState: params.existingState,
       signal: ac.signal,
       onEvent: (evt, state) => {
+        tokens.flush();
         broadcastEvent(entry, evt, state);
       },
+      onStreamChunk: (chunk) => tokens.push(chunk),
     })
     .then(async ({ state, sandbox, server }) => {
+      tokens.flush();
       entry.state = state;
       entry.transitionBusy = false;
       if (sandbox) entry.sandbox = sandbox;
@@ -341,6 +406,7 @@ function launchRunExecution(
       await updateProjectByRunId(state.id, { status: state.phase });
     })
     .catch(() => {
+      tokens.flush();
       entry.transitionBusy = false;
     });
 }
@@ -364,6 +430,7 @@ function launchIterateExecution(
   const ac = new AbortController();
   entry.abortController = ac;
   const runner = new HarnessRunner(new MultiModelRouter(), sandboxProvider);
+  const tokens = createTokenCoalescer(entry.state.id);
 
   void runner
     .iterate({
@@ -376,9 +443,14 @@ function launchIterateExecution(
       interactiveMode: params.interactiveMode ?? true,
       supabaseToken: params.supabaseToken,
       signal: ac.signal,
-      onEvent: (evt, state) => broadcastEvent(entry, evt, state),
+      onEvent: (evt, state) => {
+        tokens.flush();
+        broadcastEvent(entry, evt, state);
+      },
+      onStreamChunk: (chunk) => tokens.push(chunk),
     })
     .then(async ({ state, server }) => {
+      tokens.flush();
       entry.state = state;
       entry.transitionBusy = false;
       if (server) entry.server = server;
@@ -396,6 +468,7 @@ function launchIterateExecution(
       await updateProjectByRunId(state.id, { status: state.phase });
     })
     .catch(() => {
+      tokens.flush();
       entry.transitionBusy = false;
     });
 }
@@ -432,6 +505,7 @@ export async function startHarnessRun(params: {
   if (!entry) {
     const initialState: RunState = {
       id: runId,
+      traceId: newTraceId(),
       ownerEmail: params.ownerEmail,
       prompt: params.prompt,
       phase: params.requireDbSetup && !dbSetupCompleted ? "AWAITING_DB_SETUP" : "QUEUED",
@@ -448,6 +522,7 @@ export async function startHarnessRun(params: {
       supabaseProjectName: params.supabaseProjectName,
       checkpoints: [],
       attempts: [],
+      conversationTurns: [],
       promptTokens: 0,
       completionTokens: 0,
       totalTokens: 0,
@@ -463,7 +538,7 @@ export async function startHarnessRun(params: {
       pendingSupabaseToken: params.supabaseToken,
       pendingDbPassword: dbPass,
       siteNameProvided: params.siteNameProvided,
-      listeners: new Set(),
+      activeStreams: 0,
     };
     runStore.set(runId, entry);
     await savePersistedRunState(initialState);
@@ -508,6 +583,7 @@ export async function cancelAndDestroyRun(runId: string): Promise<void> {
     await entry.sandbox?.destroy().catch(() => {});
     runStore.delete(runId);
   }
+  clearMemoryTracesForRun(runId);
   await deletePersistedRunState(runId).catch(() => {});
 }
 
@@ -564,7 +640,7 @@ async function sweepIdleSandboxes(): Promise<void> {
     if (
       !entry.sandbox &&
       !entry.server &&
-      entry.listeners.size === 0 &&
+      entry.activeStreams === 0 &&
       now - (entry.state.lastActivityAt ?? entry.state.startedAt) > RUN_CACHE_TTL_MS
     ) {
       runStore.delete(runId);
@@ -1304,20 +1380,27 @@ runsRoute.post("/:id/replan", async (c) => {
   const ac = new AbortController();
   entry.abortController = ac;
   const runner = new HarnessRunner(new MultiModelRouter(), sandboxProvider);
+  const tokens = createTokenCoalescer(entry.state.id);
   void runner
     .replan({
       state: entry.state,
       feedback: parsed.data.feedback,
       signal: ac.signal,
-      onEvent: (evt, state) => broadcastEvent(entry, evt, state),
+      onEvent: (evt, state) => {
+        tokens.flush();
+        broadcastEvent(entry, evt, state);
+      },
+      onStreamChunk: (chunk) => tokens.push(chunk),
     })
     .then(async (state) => {
+      tokens.flush();
       entry.state = state;
       entry.transitionBusy = false;
       await savePersistedRunState(state);
       await updateProjectByRunId(state.id, { status: state.phase });
     })
     .catch(() => {
+      tokens.flush();
       entry.transitionBusy = false;
     });
 
@@ -1450,7 +1533,8 @@ runsRoute.get("/:id/stream", async (c) => {
   if (!session.googleUser) {
     return c.json({ error: "Unauthorized" }, 401);
   }
-  const entry = await getOrLoadRun(c.req.param("id"), session.googleUser.email);
+  const runId = c.req.param("id");
+  const entry = await getOrLoadRun(runId, session.googleUser.email);
   if (!entry) {
     return c.json({ error: "Run not found" }, 404);
   }
@@ -1476,32 +1560,318 @@ runsRoute.get("/:id/stream", async (c) => {
       return;
     }
 
+    entry.activeStreams += 1;
     await new Promise<void>((resolve) => {
-      const listener = async (evt: RunEvent, state: RunState) => {
-        await stream.writeSSE({
-          id: evt.id ?? `${state.id}-${state.events.length}`,
-          event: evt.phase,
-          data: JSON.stringify(evt),
-        });
-        if (state.phase === "READY" || state.phase === "FAILED") {
-          await stream.writeSSE({
-            event: "DONE",
-            data: JSON.stringify({
-              phase: state.phase,
-              previewUrl: state.previewUrl,
-            }),
-          });
-          entry.listeners.delete(listener);
-          resolve();
-        }
+      let settled = false;
+      let unsubscribe: (() => void) | undefined;
+
+      const cleanup = () => {
+        if (settled) return;
+        settled = true;
+        unsubscribe?.();
+        entry.activeStreams = Math.max(0, entry.activeStreams - 1);
+        resolve();
       };
 
-      entry.listeners.add(listener);
-      stream.onAbort(() => {
-        entry.listeners.delete(listener);
-        resolve();
+      unsubscribe = runEventBus.subscribe(runId, (rawPayload) => {
+        void (async () => {
+          try {
+            const msg = JSON.parse(rawPayload) as BusEnvelope;
+            if (msg.kind === "token") {
+              await stream.writeSSE({
+                event: "TOKEN",
+                data: JSON.stringify(msg.chunk),
+              });
+              return;
+            }
+            if (msg.kind === "phase") {
+              await stream.writeSSE({
+                id: msg.event.id ?? `${runId}-${Date.now()}`,
+                event: msg.event.phase,
+                data: JSON.stringify(msg.event),
+              });
+              if (msg.phase === "READY" || msg.phase === "FAILED") {
+                await stream.writeSSE({
+                  event: "DONE",
+                  data: JSON.stringify({
+                    phase: msg.phase,
+                    previewUrl: msg.previewUrl,
+                  }),
+                });
+                cleanup();
+              }
+            }
+          } catch {
+            cleanup();
+          }
+        })();
       });
+
+      stream.onAbort(cleanup);
     });
+  });
+});
+
+runsRoute.get("/:id/checkpoints", async (c) => {
+  const session = await getSession(c);
+  if (!session.googleUser) {
+    return c.json({ error: "Unauthorized" }, 401);
+  }
+  const id = c.req.param("id");
+  const entry = await getOrLoadRun(id, session.googleUser.email);
+  if (!entry) {
+    return c.json({ error: "Run not found" }, 404);
+  }
+
+  if (entry.sandbox) {
+    const checkpoints = await entry.sandbox.gitCheckpoints();
+    const currentHash =
+      checkpoints[checkpoints.length - 1]?.hash ??
+      entry.state.checkpoints[entry.state.checkpoints.length - 1];
+    return c.json({
+      checkpoints,
+      currentHash,
+      sandboxState: entry.state.sandboxState ?? "RUNNING",
+    });
+  }
+
+  const snapMeta = await loadSnapshotMetadata(id).catch(() => undefined);
+  const checkpoints = entry.state.checkpoints.map((hash, i) => ({
+    hash,
+    shortHash: hash.slice(0, 7),
+    message: i === 0 ? "chk-0: configured template" : `Checkpoint ${i}`,
+    timestamp:
+      snapMeta?.updatedAt ?? new Date(entry.state.lastActivityAt ?? entry.state.startedAt).toISOString(),
+  }));
+  return c.json({
+    checkpoints,
+    currentHash: snapMeta?.commitHash ?? entry.state.checkpoints[entry.state.checkpoints.length - 1],
+    sandboxState: entry.state.sandboxState ?? "DESTROYED",
+  });
+});
+
+runsRoute.get("/:id/diff", async (c) => {
+  const session = await getSession(c);
+  if (!session.googleUser) {
+    return c.json({ error: "Unauthorized" }, 401);
+  }
+  const id = c.req.param("id");
+  const entry = await getOrLoadRun(id, session.googleUser.email);
+  if (!entry) {
+    return c.json({ error: "Run not found" }, 404);
+  }
+
+  const fromHash = c.req.query("from");
+  const toHash = c.req.query("to");
+  if ((fromHash && !SAFE_GIT_HASH_RE.test(fromHash)) || (toHash && !SAFE_GIT_HASH_RE.test(toHash))) {
+    return c.json({ error: "Invalid git commit hash" }, 400);
+  }
+
+  if (entry.sandbox) {
+    const diff = await entry.sandbox.gitDiff(fromHash, toHash);
+    return c.json({ ...diff, source: "sandbox" });
+  }
+
+  const snapMeta = await loadSnapshotMetadata(id).catch(() => undefined);
+  if (!snapMeta) {
+    return c.json({ error: "No active sandbox or snapshot diff available" }, 404);
+  }
+  return c.json({
+    fromHash: fromHash ?? "",
+    toHash: snapMeta.commitHash ?? "snapshot",
+    files: [],
+    rawPatch: "",
+    source: "snapshot",
+    note: "Sandbox was hibernated to snapshot after saving files; send a follow-up prompt to rehydrate a live workspace for git diff history.",
+  });
+});
+
+runsRoute.post("/:id/rollback", async (c) => {
+  const session = await getSession(c);
+  if (!session.googleUser) {
+    return c.json({ error: "Unauthorized" }, 401);
+  }
+  const id = c.req.param("id");
+  const entry = await getOrLoadRun(id, session.googleUser.email);
+  if (!entry) {
+    return c.json({ error: "Run not found" }, 404);
+  }
+  if (entry.transitionBusy) {
+    return c.json({ error: "Run transition already in progress" }, 409);
+  }
+  if (!entry.sandbox) {
+    return c.json(
+      { error: "Sandbox is hibernated or unavailable; rollback requires an active workspace." },
+      400,
+    );
+  }
+
+  const body = await c.req.json().catch(() => null);
+  const parsed = RollbackSchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: parsed.error.flatten() }, 400);
+  }
+
+  const targetHash = parsed.data.commitHash;
+  entry.transitionBusy = true;
+  const startedAtMs = Date.now();
+
+  try {
+    await entry.server?.stop().catch(() => {});
+    entry.server = undefined;
+
+    await entry.sandbox.gitRollback(targetHash);
+    const files = await entry.sandbox.listFiles();
+    if (files.includes("prisma/schema.prisma")) {
+      await entry.sandbox.execArgv(["npx", "prisma", "generate"], { timeoutMs: 60_000 });
+    }
+    const buildRes = await entry.sandbox.execArgv(["npm", "run", "build"], { timeoutMs: 120_000 });
+
+    if (buildRes.exitCode !== 0) {
+      const errMsg = redactConnectionSecrets(`${buildRes.stdout}\n${buildRes.stderr}`.trim()).slice(0, 500);
+      entry.state.error = `Rolled back to ${targetHash.slice(0, 7)}, but build failed: ${errMsg}`;
+      entry.state.phase = "FAILED";
+      entry.state.previewUrl = undefined;
+      await captureSandboxSnapshot(id, entry.sandbox, targetHash).catch(() => {});
+      await recordTraceSpan({
+        runId: id,
+        ownerEmail: entry.state.ownerEmail,
+        traceId: entry.state.traceId ?? id,
+        kind: "ROLLBACK",
+        name: `manual-rollback:${targetHash.slice(0, 7)}`,
+        phase: "REPAIR",
+        status: "ERROR",
+        durationMs: Date.now() - startedAtMs,
+        startedAtMs,
+        error: errMsg,
+        attributes: { targetHash },
+      });
+      broadcastEvent(
+        entry,
+        {
+          id: `${id}-${entry.state.events.length + 1}`,
+          timestamp: new Date().toISOString(),
+          phase: "FAILED",
+          message: entry.state.error,
+        },
+        entry.state,
+      );
+      return c.json({ ok: true, commitHash: targetHash, rebuilt: false, error: errMsg });
+    }
+
+    entry.server = await entry.sandbox.startServer();
+    entry.state.previewUrl = entry.server.previewUrl;
+    entry.state.error = undefined;
+    entry.state.phase = "READY";
+    entry.state.finishedAt = Date.now();
+
+    const snap = await captureSandboxSnapshot(id, entry.sandbox, targetHash).catch(() => undefined);
+    await recordTraceSpan({
+      runId: id,
+      ownerEmail: entry.state.ownerEmail,
+      traceId: entry.state.traceId ?? id,
+      kind: "ROLLBACK",
+      name: `manual-rollback:${targetHash.slice(0, 7)}`,
+      phase: "READY",
+      status: "OK",
+      durationMs: Date.now() - startedAtMs,
+      startedAtMs,
+      attributes: { targetHash },
+    });
+    logStructured("info", "run.rollback", { runId: id, targetHash });
+    broadcastEvent(
+      entry,
+      {
+        id: `${id}-${entry.state.events.length + 1}`,
+        timestamp: new Date().toISOString(),
+        phase: "READY",
+        message: `Rolled back workspace to checkpoint ${targetHash.slice(0, 7)} and restarted preview.`,
+      },
+      entry.state,
+    );
+
+    return c.json({
+      ok: true,
+      commitHash: targetHash,
+      rebuilt: true,
+      previewUrl: entry.state.previewUrl,
+      snapshot: snap,
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Rollback failed";
+    await recordTraceSpan({
+      runId: id,
+      ownerEmail: entry.state.ownerEmail,
+      traceId: entry.state.traceId ?? id,
+      kind: "ROLLBACK",
+      name: `manual-rollback:${targetHash.slice(0, 7)}`,
+      status: "ERROR",
+      durationMs: Date.now() - startedAtMs,
+      startedAtMs,
+      error: message,
+      attributes: { targetHash },
+    });
+    return c.json({ error: message }, 400);
+  } finally {
+    entry.transitionBusy = false;
+    await savePersistedRunState(entry.state).catch(() => {});
+  }
+});
+
+runsRoute.get("/:id/traces", async (c) => {
+  const session = await getSession(c);
+  if (!session.googleUser) {
+    return c.json({ error: "Unauthorized" }, 401);
+  }
+  const id = c.req.param("id");
+  const entry = await getOrLoadRun(id, session.googleUser.email);
+  if (!entry) {
+    return c.json({ error: "Run not found" }, 404);
+  }
+
+  const spans = await listTraceSpans(id);
+  const summary = summarizeRunTraces(spans);
+  let usageEvents: Array<{
+    id: string;
+    kind: string;
+    provider?: string;
+    model?: string;
+    promptTokens: number;
+    completionTokens: number;
+    totalTokens: number;
+    credits: number;
+    createdAt: string;
+  }> = [];
+
+  if (isDatabaseConfigured()) {
+    try {
+      const rows = await getPrisma().usageEvent.findMany({
+        where: { runRefId: id },
+        orderBy: { createdAt: "desc" },
+        take: 50,
+      });
+      usageEvents = rows.map((r) => ({
+        id: r.id,
+        kind: r.kind,
+        provider: r.provider ?? undefined,
+        model: r.model ?? undefined,
+        promptTokens: r.promptTokens,
+        completionTokens: r.completionTokens,
+        totalTokens: r.totalTokens,
+        credits: Math.round(r.credits * 1000) / 1000,
+        createdAt: r.createdAt.toISOString(),
+      }));
+    } catch {
+      usageEvents = [];
+    }
+  }
+
+  return c.json({
+    traceId: entry.state.traceId ?? summary.traceId,
+    summary,
+    spans,
+    usageEvents,
+    conversationTurns: entry.state.conversationTurns ?? [],
   });
 });
 
@@ -1702,6 +2072,7 @@ runsRoute.delete("/:id", async (c) => {
   await entry.server?.stop().catch(() => {});
   await entry.sandbox?.destroy().catch(() => {});
   runStore.delete(id);
+  clearMemoryTracesForRun(id);
   await deletePersistedRunState(id);
   return c.json({ ok: true });
 });

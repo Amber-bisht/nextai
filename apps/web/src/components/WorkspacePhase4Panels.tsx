@@ -1,0 +1,679 @@
+"use client";
+
+import { useEffect, useRef, useState } from "react";
+import {
+  Activity,
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  FileDiff,
+  GitBranch,
+  History,
+  RefreshCw,
+  RotateCcw,
+  Sparkles,
+  XCircle,
+} from "lucide-react";
+
+export interface ConversationTurnRecord {
+  id: string;
+  timestamp: string;
+  mode: "initial" | "iterate" | "replan";
+  prompt: string;
+  summary: string;
+  routes: string[];
+  filesChanged: string[];
+  checkpoint?: string;
+  status: "READY" | "FAILED";
+  creditsUsed: number;
+}
+
+export interface GitCheckpointItem {
+  hash: string;
+  shortHash: string;
+  message: string;
+  timestamp: string;
+}
+
+export interface DiffFileItem {
+  path: string;
+  status: "added" | "modified" | "deleted";
+  additions: number;
+  deletions: number;
+  patch: string;
+}
+
+export interface RunDiffResponse {
+  fromHash: string;
+  toHash: string;
+  files: DiffFileItem[];
+  rawPatch: string;
+  source: "sandbox" | "snapshot";
+  note?: string;
+}
+
+export interface TraceSpanItem {
+  id: string;
+  runId: string;
+  traceId: string;
+  spanId: string;
+  parentSpanId?: string;
+  kind: "PHASE" | "LLM_CALL" | "TOOL_CALL" | "GATE" | "SANDBOX" | "ROLLBACK";
+  name: string;
+  phase?: string;
+  status: "OK" | "ERROR" | "CANCELLED";
+  provider?: string;
+  model?: string;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  credits: number;
+  durationMs: number;
+  error?: string;
+  startedAt: string;
+  finishedAt?: string;
+}
+
+export interface UsageEventItem {
+  id: string;
+  kind: string;
+  provider?: string;
+  model?: string;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  credits: number;
+  createdAt: string;
+}
+
+export interface RunTracesResponse {
+  traceId?: string;
+  summary: {
+    traceId?: string;
+    spanCount: number;
+    llmCalls: number;
+    toolCalls: number;
+    gateChecks: number;
+    rollbacks: number;
+    errorSpans: number;
+    totalDurationMs: number;
+    totalTokens: number;
+    totalCredits: number;
+  };
+  spans: TraceSpanItem[];
+  usageEvents: UsageEventItem[];
+}
+
+export function LiveTokenStreamCard({
+  streamText,
+  streamRole,
+  activePhase,
+  isBuilding,
+  onClear,
+}: {
+  streamText: string;
+  streamRole: string;
+  activePhase: string;
+  isBuilding: boolean;
+  onClear: () => void;
+}) {
+  const preRef = useRef<HTMLPreElement>(null);
+
+  useEffect(() => {
+    if (preRef.current) {
+      preRef.current.scrollTop = preRef.current.scrollHeight;
+    }
+  }, [streamText]);
+
+  if (!isBuilding && !streamText) return null;
+
+  return (
+    <div className="rounded-xl border border-[#1B1E24] bg-[#0F1115] overflow-hidden font-sans">
+      <div className="px-3 py-2 border-b border-[#1B1E24] flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <Sparkles className="w-3.5 h-3.5 text-[#FFC900] shrink-0" />
+          <span className="text-[11px] font-semibold text-[#F5F3EF] truncate">
+            Live Model Stream ({streamRole || activePhase})
+          </span>
+        </div>
+        <div className="flex items-center gap-2 shrink-0">
+          {isBuilding && (
+            <progress
+              aria-label="Model output streaming"
+              className="w-14 h-1.5 accent-[#FFC900]"
+            />
+          )}
+          {streamText && (
+            <button
+              type="button"
+              onClick={onClear}
+              className="text-[10px] text-neutral-400 hover:text-[#F5F3EF]"
+            >
+              Clear
+            </button>
+          )}
+        </div>
+      </div>
+      <pre
+        ref={preRef}
+        aria-live="off"
+        className="p-2.5 max-h-40 overflow-y-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-neutral-300 bg-[#08090B]"
+      >
+        {streamText || `Waiting for streamed tokens in ${activePhase.replaceAll("_", " ")}...`}
+      </pre>
+    </div>
+  );
+}
+
+export function ConversationMemoryCard({
+  turns,
+}: {
+  turns: ConversationTurnRecord[];
+}) {
+  const [expanded, setExpanded] = useState(false);
+
+  if (!turns || turns.length === 0) return null;
+
+  return (
+    <div className="border-b border-[#1B1E24] bg-[#08090B]">
+      <button
+        type="button"
+        aria-expanded={expanded}
+        onClick={() => setExpanded((v) => !v)}
+        className="w-full px-4 py-2.5 flex items-center justify-between text-xs text-neutral-300 hover:text-[#F5F3EF] transition"
+      >
+        <span className="flex items-center gap-1.5 font-medium">
+          <History className="w-3.5 h-3.5 text-[#FFC900]" />
+          Turn Memory ({turns.length})
+        </span>
+        {expanded ? (
+          <ChevronDown className="w-3.5 h-3.5 text-neutral-500" />
+        ) : (
+          <ChevronRight className="w-3.5 h-3.5 text-neutral-500" />
+        )}
+      </button>
+
+      {expanded && (
+        <ul className="px-4 pb-3 space-y-2 max-h-56 overflow-y-auto">
+          {turns
+            .slice()
+            .reverse()
+            .map((t) => (
+              <li
+                key={t.id}
+                className="rounded-lg border border-[#1B1E24] bg-[#0F1115] p-2.5 space-y-1 text-[11px]"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="uppercase tracking-wide font-semibold text-[#FFC900] text-[10px]">
+                    {t.mode}
+                  </span>
+                  <div className="flex items-center gap-1.5 text-[10px] text-neutral-400">
+                    <span>{t.creditsUsed.toFixed(2)} cr</span>
+                    <span
+                      className={`px-1.5 py-0.5 rounded border ${
+                        t.status === "READY"
+                          ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                          : "border-rose-500/40 bg-rose-500/10 text-rose-300"
+                      }`}
+                    >
+                      {t.status}
+                    </span>
+                  </div>
+                </div>
+                <p className="text-[#F5F3EF] line-clamp-2 font-medium">{t.prompt}</p>
+                <p className="text-neutral-400 line-clamp-2">{t.summary}</p>
+                <div className="flex flex-wrap items-center gap-2 text-[10px] text-neutral-500 pt-0.5">
+                  <span>{t.filesChanged.length} file change(s)</span>
+                  {t.checkpoint && (
+                    <span className="font-mono text-neutral-400">@{t.checkpoint.slice(0, 7)}</span>
+                  )}
+                </div>
+              </li>
+            ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+export function DiffAndCheckpointsPanel({
+  checkpoints,
+  currentHash,
+  diff,
+  fromHash,
+  toHash,
+  loading,
+  rollingBack,
+  sandboxLive,
+  onChangeFrom,
+  onChangeTo,
+  onRefresh,
+  onSelectCompare,
+  onRequestRollback,
+}: {
+  checkpoints: GitCheckpointItem[];
+  currentHash?: string;
+  diff: RunDiffResponse | null;
+  fromHash: string;
+  toHash: string;
+  loading: boolean;
+  rollingBack: boolean;
+  sandboxLive: boolean;
+  onChangeFrom: (val: string) => void;
+  onChangeTo: (val: string) => void;
+  onRefresh: () => void;
+  onSelectCompare: (from: string, to: string) => void;
+  onRequestRollback: (cp: GitCheckpointItem) => void;
+}) {
+  const [selectedDiffFile, setSelectedDiffFile] = useState<string | null>(null);
+
+  const activeFile =
+    diff?.files.find((f) => f.path === selectedDiffFile) ?? diff?.files[0] ?? null;
+
+  return (
+    <div className="flex flex-col h-full min-h-[540px] bg-[#08090B]">
+      {/* Controls Bar */}
+      <div className="border-b border-[#1B1E24] px-4 py-3 flex flex-wrap items-center justify-between gap-3 bg-[#0F1115]/60">
+        <div className="flex flex-wrap items-center gap-3 text-xs">
+          <div className="flex items-center gap-1.5">
+            <label htmlFor="diff-from-select" className="text-neutral-400">
+              From
+            </label>
+            <select
+              id="diff-from-select"
+              value={fromHash}
+              onChange={(e) => onChangeFrom(e.target.value)}
+              className="px-2.5 py-1.5 rounded-lg border border-[#1B1E24] bg-[#08090B] text-xs font-mono text-[#F5F3EF]"
+            >
+              <option value="">Base Checkpoint</option>
+              {checkpoints.map((cp) => (
+                <option key={cp.hash} value={cp.hash}>
+                  {cp.shortHash} — {cp.message.slice(0, 32)}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <label htmlFor="diff-to-select" className="text-neutral-400">
+              To
+            </label>
+            <select
+              id="diff-to-select"
+              value={toHash}
+              onChange={(e) => onChangeTo(e.target.value)}
+              className="px-2.5 py-1.5 rounded-lg border border-[#1B1E24] bg-[#08090B] text-xs font-mono text-[#F5F3EF]"
+            >
+              <option value="">Latest HEAD</option>
+              {checkpoints.map((cp) => (
+                <option key={cp.hash} value={cp.hash}>
+                  {cp.shortHash} — {cp.message.slice(0, 32)}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={onRefresh}
+          disabled={loading}
+          className="px-3 py-1.5 rounded-lg border border-[#1B1E24] bg-[#0F1115] text-xs text-neutral-300 hover:text-[#F5F3EF] flex items-center gap-1.5"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
+          Refresh Diff
+        </button>
+      </div>
+
+      {/* Checkpoint Timeline + Rollback Bar */}
+      <div className="border-b border-[#1B1E24] px-4 py-3 bg-[#08090B]">
+        <div className="flex items-center justify-between mb-2">
+          <span className="text-[11px] uppercase tracking-wider text-neutral-500 font-medium flex items-center gap-1.5">
+            <GitBranch className="w-3.5 h-3.5 text-[#FFC900]" />
+            Git Checkpoints ({checkpoints.length})
+          </span>
+          {!sandboxLive && (
+            <span className="text-[11px] text-amber-300">
+              Hibernated to snapshot — send a follow-up prompt to rehydrate live rollback.
+            </span>
+          )}
+        </div>
+
+        {checkpoints.length === 0 ? (
+          <p className="text-xs text-neutral-500">No checkpoints recorded yet.</p>
+        ) : (
+          <div className="flex gap-2 overflow-x-auto pb-1">
+            {checkpoints.map((cp, idx) => {
+              const isCurrent = cp.hash === currentHash;
+              const prevHash = idx > 0 ? checkpoints[idx - 1]!.hash : "";
+              return (
+                <div
+                  key={cp.hash}
+                  className={`shrink-0 rounded-lg border p-2.5 w-60 space-y-1.5 ${
+                    isCurrent
+                      ? "border-[#FFC900]/50 bg-[#FFC900]/10"
+                      : "border-[#1B1E24] bg-[#0F1115]"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-[11px] text-[#FFC900]">{cp.shortHash}</span>
+                    <span className="text-[10px] text-neutral-500">
+                      {new Date(cp.timestamp).toLocaleTimeString()}
+                    </span>
+                  </div>
+                  <p className="text-xs text-[#F5F3EF] truncate">{cp.message}</p>
+                  <div className="flex items-center gap-1.5 pt-1">
+                    {prevHash && (
+                      <button
+                        type="button"
+                        onClick={() => onSelectCompare(prevHash, cp.hash)}
+                        className="px-2 py-1 rounded border border-[#1B1E24] bg-[#08090B] text-[10px] text-neutral-300 hover:text-white"
+                      >
+                        View Delta
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={!sandboxLive || rollingBack}
+                      onClick={() => onRequestRollback(cp)}
+                      className="px-2 py-1 rounded border border-amber-500/40 bg-amber-500/10 text-[10px] text-amber-300 hover:bg-amber-500/20 disabled:opacity-40 flex items-center gap-1 ml-auto"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      Rollback
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Main Diff Split */}
+      {diff?.note ? (
+        <div className="p-6 text-xs text-neutral-400">{diff.note}</div>
+      ) : !diff || diff.files.length === 0 ? (
+        <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-2">
+          <FileDiff className="w-7 h-7 text-neutral-600" />
+          <p className="text-sm text-neutral-300 font-medium">No file changes between selected checkpoints</p>
+          <p className="text-xs text-neutral-500">
+            Select two different commits above or complete a code generation pass to inspect diffs.
+          </p>
+        </div>
+      ) : (
+        <div className="flex-1 grid grid-cols-12 min-h-0">
+          <div className="col-span-4 border-r border-[#1B1E24] overflow-y-auto p-2 space-y-1 bg-[#08090B]">
+            {diff.files.map((f) => {
+              const selected = activeFile?.path === f.path;
+              return (
+                <button
+                  key={f.path}
+                  type="button"
+                  onClick={() => setSelectedDiffFile(f.path)}
+                  className={`w-full text-left px-2.5 py-2 rounded-lg text-xs font-mono space-y-1 transition ${
+                    selected
+                      ? "bg-[#FFC900]/15 text-[#FFC900] border border-[#FFC900]/30"
+                      : "text-neutral-300 hover:bg-[#0F1115] border border-transparent"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="truncate">{f.path}</span>
+                    <span
+                      className={`text-[10px] uppercase shrink-0 ${
+                        f.status === "added"
+                          ? "text-emerald-400"
+                          : f.status === "deleted"
+                            ? "text-rose-400"
+                            : "text-amber-300"
+                      }`}
+                    >
+                      {f.status}
+                    </span>
+                  </div>
+                  <div className="text-[10px] text-neutral-500 flex gap-2">
+                    <span className="text-emerald-400">+{f.additions}</span>
+                    <span className="text-rose-400">-{f.deletions}</span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="col-span-8 overflow-auto bg-[#0F1115]/40 p-3 font-mono text-xs">
+            {activeFile ? (
+              <div className="space-y-0.5">
+                {activeFile.patch.split("\n").map((line, i) => {
+                  const cls =
+                    line.startsWith("+") && !line.startsWith("+++")
+                      ? "bg-emerald-500/10 text-emerald-300"
+                      : line.startsWith("-") && !line.startsWith("---")
+                        ? "bg-rose-500/10 text-rose-300"
+                        : line.startsWith("@@")
+                          ? "bg-[#FFC900]/10 text-[#FFC900]"
+                          : "text-neutral-300";
+                  return (
+                    <div key={i} className={`px-2 py-0.5 whitespace-pre ${cls}`}>
+                      {line || " "}
+                    </div>
+                  );
+                })}
+              </div>
+            ) : null}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function TracesAndTelemetryPanel({
+  data,
+  loading,
+  onRefresh,
+}: {
+  data: RunTracesResponse | null;
+  loading: boolean;
+  onRefresh: () => void;
+}) {
+  const maxSpanMs = Math.max(
+    1,
+    ...(data?.spans.map((s) => s.durationMs) ?? [1]),
+  );
+
+  return (
+    <div className="flex flex-col h-full min-h-[540px] bg-[#08090B] overflow-y-auto p-5 space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="space-y-0.5">
+          <h2 className="text-sm font-semibold text-[#F5F3EF] flex items-center gap-2">
+            <Activity className="w-4 h-4 text-[#FFC900]" />
+            Run Observability &amp; Span Waterfall
+          </h2>
+          {data?.traceId && (
+            <p className="text-[11px] font-mono text-neutral-500">Trace ID: {data.traceId}</p>
+          )}
+        </div>
+        <button
+          type="button"
+          onClick={onRefresh}
+          disabled={loading}
+          className="px-3 py-1.5 rounded-lg border border-[#1B1E24] bg-[#0F1115] text-xs text-neutral-300 hover:text-[#F5F3EF] flex items-center gap-1.5"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
+          Refresh Traces
+        </button>
+      </div>
+
+      {/* KPI Cards */}
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+        {[
+          { label: "Total Spans", value: String(data?.summary.spanCount ?? 0) },
+          {
+            label: "Phase Latency",
+            value: `${((data?.summary.totalDurationMs ?? 0) / 1000).toFixed(1)}s`,
+          },
+          {
+            label: "LLM / Tool Calls",
+            value: `${data?.summary.llmCalls ?? 0} / ${data?.summary.toolCalls ?? 0}`,
+          },
+          {
+            label: "Metered Credits",
+            value: `${(data?.summary.totalCredits ?? 0).toFixed(3)} cr`,
+          },
+        ].map((card) => (
+          <div
+            key={card.label}
+            className="rounded-xl border border-[#1B1E24] bg-[#0F1115] p-3.5 space-y-1"
+          >
+            <p className="text-[11px] text-neutral-400">{card.label}</p>
+            <p className="text-base font-semibold text-[#F5F3EF] font-mono">{card.value}</p>
+          </div>
+        ))}
+      </div>
+
+      {/* Span Table */}
+      <div className="rounded-xl border border-[#1B1E24] bg-[#0F1115] overflow-hidden">
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse text-xs">
+            <caption className="px-4 py-2.5 text-left text-xs font-medium text-neutral-400 border-b border-[#1B1E24]">
+              Chronological Execution Spans ({data?.spans.length ?? 0})
+            </caption>
+            <thead>
+              <tr className="border-b border-[#1B1E24] text-[11px] text-neutral-400 bg-[#08090B]">
+                <th scope="col" className="px-3 py-2 font-medium">
+                  Kind
+                </th>
+                <th scope="col" className="px-3 py-2 font-medium">
+                  Span
+                </th>
+                <th scope="col" className="px-3 py-2 font-medium">
+                  Model / Info
+                </th>
+                <th scope="col" className="px-3 py-2 font-medium">
+                  Latency
+                </th>
+                <th scope="col" className="px-3 py-2 font-medium">
+                  Tokens
+                </th>
+                <th scope="col" className="px-3 py-2 font-medium">
+                  Credits
+                </th>
+                <th scope="col" className="px-3 py-2 font-medium">
+                  Status
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {!data || data.spans.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="px-4 py-6 text-center text-neutral-500">
+                    No trace spans recorded for this run yet.
+                  </td>
+                </tr>
+              ) : (
+                data.spans.map((sp) => {
+                  const pct = Math.max(4, Math.round((sp.durationMs / maxSpanMs) * 100));
+                  return (
+                    <tr key={sp.id} className="border-b border-[#1B1E24]/70 hover:bg-[#1B1E24]/30">
+                      <td className="px-3 py-2">
+                        <span className="px-1.5 py-0.5 rounded text-[10px] font-mono border border-[#1B1E24] bg-[#08090B] text-[#FFC900]">
+                          {sp.kind}
+                        </span>
+                      </td>
+                      <td className="px-3 py-2 font-mono text-[#F5F3EF]">
+                        <div>{sp.name}</div>
+                        {sp.phase && (
+                          <div className="text-[10px] text-neutral-500">{sp.phase}</div>
+                        )}
+                      </td>
+                      <td className="px-3 py-2 text-neutral-300 font-mono text-[11px]">
+                        {sp.provider && sp.model ? `${sp.provider}/${sp.model}` : "—"}
+                      </td>
+                      <td className="px-3 py-2 font-mono text-neutral-300 min-w-[120px]">
+                        <div className="flex items-center gap-2">
+                          <Clock className="w-3 h-3 text-neutral-500 shrink-0" />
+                          <span>{sp.durationMs}ms</span>
+                        </div>
+                        <div className="mt-1 h-1 w-full bg-[#1B1E24] rounded-full overflow-hidden">
+                          <div
+                            className="h-full bg-[#FFC900]"
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                      </td>
+                      <td className="px-3 py-2 font-mono text-neutral-300">
+                        {sp.totalTokens > 0 ? sp.totalTokens.toLocaleString() : "—"}
+                      </td>
+                      <td className="px-3 py-2 font-mono text-[#FFC900]">
+                        {sp.credits > 0 ? sp.credits.toFixed(3) : "—"}
+                      </td>
+                      <td className="px-3 py-2">
+                        {sp.status === "OK" ? (
+                          <span className="text-emerald-300">OK</span>
+                        ) : (
+                          <div className="space-y-0.5">
+                            <span className="text-rose-300 inline-flex items-center gap-1">
+                              <XCircle className="w-3 h-3" />
+                              {sp.status}
+                            </span>
+                            {sp.error && (
+                              <p className="text-[10px] text-rose-400 font-mono max-w-[200px] truncate">
+                                {sp.error}
+                              </p>
+                            )}
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* Itemized Credit Ledger */}
+      {data && data.usageEvents.length > 0 && (
+        <div className="rounded-xl border border-[#1B1E24] bg-[#0F1115] overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <caption className="px-4 py-2.5 text-left text-xs font-medium text-neutral-400 border-b border-[#1B1E24]">
+                Usage Credit Ledger ({data.usageEvents.length} recent entries)
+              </caption>
+              <thead>
+                <tr className="border-b border-[#1B1E24] text-[11px] text-neutral-400 bg-[#08090B]">
+                  <th scope="col" className="px-3 py-2 font-medium">
+                    Kind
+                  </th>
+                  <th scope="col" className="px-3 py-2 font-medium">
+                    Provider / Model
+                  </th>
+                  <th scope="col" className="px-3 py-2 font-medium">
+                    Tokens
+                  </th>
+                  <th scope="col" className="px-3 py-2 font-medium">
+                    Credits
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {data.usageEvents.map((u) => (
+                  <tr key={u.id} className="border-b border-[#1B1E24]/70">
+                    <td className="px-3 py-2 font-mono text-[#F5F3EF]">{u.kind}</td>
+                    <td className="px-3 py-2 font-mono text-neutral-300">
+                      {u.provider && u.model ? `${u.provider}/${u.model}` : "runtime"}
+                    </td>
+                    <td className="px-3 py-2 font-mono text-neutral-300">
+                      {u.totalTokens.toLocaleString()}
+                    </td>
+                    <td className="px-3 py-2 font-mono text-[#FFC900]">{u.credits.toFixed(3)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

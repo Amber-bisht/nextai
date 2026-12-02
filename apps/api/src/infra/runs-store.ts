@@ -1,4 +1,10 @@
-import type { AppSpec, RunEvent, RunPhase, RunState } from "../harness/state-machine";
+import type {
+  AppSpec,
+  ConversationTurn,
+  RunEvent,
+  RunPhase,
+  RunState,
+} from "../harness/state-machine";
 import type { CompactedAttempt } from "../harness/compaction";
 import type {
   ClarifyingQuestion,
@@ -70,6 +76,7 @@ async function performSaveRunState(state: RunState): Promise<void> {
     checkpoints: state.checkpoints,
     attempts: toJsonInput(state.attempts),
     events: toJsonInput(state.events),
+    conversationTurns: toJsonInput(state.conversationTurns ?? []),
     previewUrl: state.previewUrl ?? null,
     error: state.error ?? null,
     promptTokens: state.promptTokens ?? 0,
@@ -186,6 +193,9 @@ export async function loadPersistedRunState(runId: string): Promise<RunState | u
     checkpoints: row.checkpoints,
     attempts: (Array.isArray(row.attempts) ? row.attempts : []) as unknown as CompactedAttempt[],
     events: (Array.isArray(row.events) ? row.events : []) as unknown as RunEvent[],
+    conversationTurns: (Array.isArray(row.conversationTurns)
+      ? row.conversationTurns
+      : []) as unknown as ConversationTurn[],
     previewUrl: row.previewUrl ?? undefined,
     error: row.error ?? undefined,
     promptTokens: row.promptTokens,

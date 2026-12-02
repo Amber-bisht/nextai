@@ -123,6 +123,17 @@ app.post("/vms/:id/git/checkpoint", async (c) => {
   return c.json(out);
 });
 
+app.get("/vms/:id/git/checkpoints", async (c) => {
+  const out = await manager.callGuest(c.req.param("id"), "/git/checkpoints");
+  return c.json(out);
+});
+
+app.post("/vms/:id/git/diff", async (c) => {
+  const body = await c.req.json();
+  const out = await manager.callGuest(c.req.param("id"), "/git/diff", body);
+  return c.json(out);
+});
+
 app.post("/vms/:id/git/rollback", async (c) => {
   const body = await c.req.json();
   const out = await manager.callGuest(c.req.param("id"), "/git/rollback", body);

@@ -2,6 +2,13 @@ import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { z } from "zod";
 import { recordUsageEvent, type UsageKind } from "../infra/credits";
+import {
+  newSpanId,
+  newTraceId,
+  recordTraceSpan,
+  type TraceSpanKind,
+  type TraceSpanStatus,
+} from "../infra/observability";
 import type { RunningServer, SandboxInstance, SandboxProvider } from "../infra/sandbox";
 import { captureSandboxSnapshot } from "../infra/snapshots";
 import {
@@ -31,7 +38,7 @@ import {
   type DesignPreferences,
   type PendingConfirmation,
 } from "./preflight";
-import type { ChatMessage, MultiModelRouter } from "./router";
+import type { AgentRole, ChatMessage, MultiModelRouter, StreamTokenChunk } from "./router";
 import { CODING_TOOLS, executeCodingTool } from "./tools";
 import { verifySandbox, type VerificationResult } from "./verifier";
 
@@ -73,6 +80,28 @@ export interface RunEvent {
   message: string;
 }
 
+export interface StreamChunkEvent {
+  runId: string;
+  phase: RunPhase;
+  role: AgentRole;
+  channel: "content" | "tool_args";
+  delta: string;
+  timestamp: string;
+}
+
+export interface ConversationTurn {
+  id: string;
+  timestamp: string;
+  mode: "initial" | "iterate" | "replan";
+  prompt: string;
+  summary: string;
+  routes: string[];
+  filesChanged: string[];
+  checkpoint?: string;
+  status: "READY" | "FAILED";
+  creditsUsed: number;
+}
+
 export interface UploadedAsset {
   filename: string;
   base64: string;
@@ -81,6 +110,7 @@ export interface UploadedAsset {
 
 export interface RunState {
   id: string;
+  traceId?: string;
   ownerEmail?: string;
   prompt: string;
   phase: RunPhase;
@@ -107,6 +137,7 @@ export interface RunState {
   appSpec?: AppSpec;
   checkpoints: string[];
   attempts: CompactedAttempt[];
+  conversationTurns?: ConversationTurn[];
   previewUrl?: string;
   error?: string;
   promptTokens?: number;
@@ -255,6 +286,27 @@ function compactLoopHistory(messages: ChatMessage[], maxChars: number): ChatMess
   return [...head, ...middle, ...tail];
 }
 
+export function formatConversationMemoryBlock(turns?: ConversationTurn[]): string {
+  if (!turns || turns.length === 0) return "";
+  const recent = turns.slice(-6);
+  const lines = recent.map((t, idx) => {
+    const filesLabel =
+      t.filesChanged.length > 0
+        ? ` | files: ${t.filesChanged.slice(0, 12).join(", ")}${
+            t.filesChanged.length > 12 ? ` (+${t.filesChanged.length - 12} more)` : ""
+          }`
+        : "";
+    return `${idx + 1}. [${t.mode}/${t.status}] "${t.prompt.slice(0, 180)}" -> ${t.summary.slice(0, 200)} | routes: ${t.routes.join(", ") || "/"}${filesLabel}`;
+  });
+  return `\n<conversation_memory>\nPrevious completed turns in this project (preserve existing features unless explicitly changed):\n${lines.join("\n")}\n</conversation_memory>`.slice(0, 3200);
+}
+
+function appendConversationTurn(state: RunState, turn: ConversationTurn): void {
+  const existing = state.conversationTurns ?? [];
+  existing.push(turn);
+  state.conversationTurns = existing.length > 25 ? existing.slice(-25) : existing;
+}
+
 export class HarnessRunner {
   private readonly config: HarnessConfig;
 
@@ -264,6 +316,53 @@ export class HarnessRunner {
     config?: Partial<HarnessConfig>,
   ) {
     this.config = { ...DEFAULT_CONFIG, ...config };
+  }
+
+  private emitStreamChunk(
+    state: RunState,
+    phase: RunPhase,
+    role: AgentRole,
+    chunk: StreamTokenChunk,
+    cb?: (evt: StreamChunkEvent) => void,
+  ): void {
+    cb?.({
+      runId: state.id,
+      phase,
+      role,
+      channel: chunk.channel,
+      delta: chunk.delta,
+      timestamp: new Date().toISOString(),
+    });
+  }
+
+  private async recordSpan(
+    state: RunState,
+    params: {
+      spanId?: string;
+      parentSpanId?: string;
+      kind: TraceSpanKind;
+      name: string;
+      phase?: string;
+      status?: TraceSpanStatus;
+      provider?: string;
+      model?: string;
+      promptTokens?: number;
+      completionTokens?: number;
+      totalTokens?: number;
+      credits?: number;
+      durationMs: number;
+      attributes?: Record<string, unknown>;
+      error?: string;
+      startedAtMs?: number;
+    },
+  ): Promise<void> {
+    if (!state.traceId) state.traceId = newTraceId();
+    await recordTraceSpan({
+      runId: state.id,
+      ownerEmail: state.ownerEmail,
+      traceId: state.traceId,
+      ...params,
+    });
   }
 
   private async trackCredits(
@@ -277,7 +376,7 @@ export class HarnessRunner {
       totalTokens?: number;
       metadata?: Record<string, unknown>;
     },
-  ): Promise<void> {
+  ): Promise<number> {
     const p = Math.max(0, params.promptTokens ?? 0);
     const c = Math.max(0, params.completionTokens ?? 0);
     const t = Math.max(0, params.totalTokens ?? p + c);
@@ -297,6 +396,7 @@ export class HarnessRunner {
       metadata: params.metadata,
     });
     state.creditsUsed = Math.round(((state.creditsUsed ?? 0) + added) * 1000) / 1000;
+    return added;
   }
 
   private async provisionWorkspaceResources(params: {
@@ -412,6 +512,7 @@ export class HarnessRunner {
     interactiveMode?: boolean;
     existingState?: RunState;
     onEvent?: RunListener;
+    onStreamChunk?: (chunk: StreamChunkEvent) => void;
     keepServerAlive?: boolean;
     signal?: AbortSignal;
   }): Promise<{ state: RunState; sandbox?: SandboxInstance; server?: RunningServer }> {
@@ -444,6 +545,7 @@ export class HarnessRunner {
     const state: RunState = params.existingState
       ? {
           ...params.existingState,
+          traceId: params.existingState.traceId ?? newTraceId(),
           prompt: cleanPrompt,
           design: parsedDesign,
           envKeys: Array.from(initialEnvKeys),
@@ -459,6 +561,7 @@ export class HarnessRunner {
           supabaseProjectId: params.supabaseProjectId ?? params.existingState.supabaseProjectId,
           supabaseProjectName:
             params.supabaseProjectName ?? params.existingState.supabaseProjectName,
+          conversationTurns: params.existingState.conversationTurns ?? [],
           pendingConfirmation: undefined,
           clarifyingQuestions: undefined,
           error: undefined,
@@ -468,6 +571,7 @@ export class HarnessRunner {
         }
       : {
           id: params.runId,
+          traceId: newTraceId(),
           ownerEmail: params.ownerEmail,
           prompt: cleanPrompt,
           phase: "QUEUED",
@@ -486,6 +590,7 @@ export class HarnessRunner {
           supabaseProjectName: params.supabaseProjectName,
           checkpoints: [],
           attempts: [],
+          conversationTurns: [],
           promptTokens: 0,
           completionTokens: 0,
           totalTokens: 0,
@@ -494,7 +599,34 @@ export class HarnessRunner {
           events: [],
         };
 
+    const creditsAtStart = state.creditsUsed ?? 0;
+    let phaseSpanId = newSpanId();
+    let phaseSpanStartedAt = Date.now();
+    let activeSpanPhase: RunPhase | null = null;
+
+    const flushPhaseSpan = async (status: TraceSpanStatus = "OK", error?: string) => {
+      if (!activeSpanPhase) return;
+      const endedAt = Date.now();
+      await this.recordSpan(state, {
+        spanId: phaseSpanId,
+        kind: "PHASE",
+        name: `phase:${activeSpanPhase}`,
+        phase: activeSpanPhase,
+        status,
+        durationMs: endedAt - phaseSpanStartedAt,
+        startedAtMs: phaseSpanStartedAt,
+        error,
+      });
+      activeSpanPhase = null;
+    };
+
     const emit = (phase: RunPhase, message: string) => {
+      if (phase !== activeSpanPhase && phase !== "READY" && phase !== "FAILED") {
+        void flushPhaseSpan("OK");
+        phaseSpanId = newSpanId();
+        phaseSpanStartedAt = Date.now();
+        activeSpanPhase = phase;
+      }
       state.phase = phase;
       state.lastActivityAt = Date.now();
       const evt: RunEvent = {
@@ -555,6 +687,7 @@ export class HarnessRunner {
         const hasDbCredentials = Boolean(
           dbPassword || cleanEnv.DATABASE_URL || cleanEnv.DIRECT_URL,
         );
+        const preflightStartMs = Date.now();
         const preflight = await analyzePreflight({
           prompt: cleanPrompt,
           envKeys: state.envKeys,
@@ -573,7 +706,7 @@ export class HarnessRunner {
         });
 
         if (preflight.usage && preflight.usage.totalTokens > 0) {
-          await this.trackCredits(state, {
+          const addedCredits = await this.trackCredits(state, {
             kind: "LLM_TRIAGE",
             provider: preflight.usage.provider,
             model: preflight.usage.model,
@@ -581,11 +714,26 @@ export class HarnessRunner {
             completionTokens: preflight.usage.completionTokens,
             totalTokens: preflight.usage.totalTokens,
           });
+          await this.recordSpan(state, {
+            parentSpanId: phaseSpanId,
+            kind: "LLM_CALL",
+            name: "preflight:triage",
+            phase: "PREFLIGHT",
+            provider: preflight.usage.provider,
+            model: preflight.usage.model,
+            promptTokens: preflight.usage.promptTokens,
+            completionTokens: preflight.usage.completionTokens,
+            totalTokens: preflight.usage.totalTokens,
+            credits: addedCredits,
+            durationMs: Date.now() - preflightStartMs,
+            startedAtMs: preflightStartMs,
+          });
         }
 
         if (preflight.status === "NEEDS_CONFIRMATION") {
           state.pendingConfirmation = preflight.confirmation;
           emit("AWAITING_CONFIRMATION", preflight.confirmation.reason);
+          await flushPhaseSpan("OK");
           return { state };
         }
 
@@ -595,15 +743,20 @@ export class HarnessRunner {
             "AWAITING_CLARIFICATION",
             `Waiting for user input on ${preflight.questions.length} clarifying question(s).`,
           );
+          await flushPhaseSpan("OK");
           return { state };
         }
 
         // 1. PLAN
         emit("PLAN", "Planning architecture, routes, Prisma schema, and storage buckets...");
+        const memoryBlock = formatConversationMemoryBlock(state.conversationTurns);
+        const planStartMs = Date.now();
         const planRes = await this.router.generateJSON({
           role: "planner",
           schema: AppSpecSchema,
           signal: params.signal,
+          onToken: (chunk) =>
+            this.emitStreamChunk(state, "PLAN", "planner", chunk, params.onStreamChunk),
           messages: [
             {
               role: "system",
@@ -615,19 +768,33 @@ export class HarnessRunner {
             },
             {
               role: "user",
-              content: `<user_prompt>\n${cleanPrompt}\n</user_prompt>${answersBlock}${assetsBlock}\n\n${designSummary}\n\n${envManifest}`,
+              content: `<user_prompt>\n${cleanPrompt}\n</user_prompt>${answersBlock}${assetsBlock}${memoryBlock}\n\n${designSummary}\n\n${envManifest}`,
             },
           ],
         });
         appSpec = AppSpecSchema.parse(planRes.data);
         state.appSpec = appSpec;
-        await this.trackCredits(state, {
+        const planCredits = await this.trackCredits(state, {
           kind: "LLM_PLANNER",
           provider: planRes.provider,
           model: planRes.model,
           promptTokens: planRes.promptTokens ?? 0,
           completionTokens: planRes.completionTokens ?? 0,
           totalTokens: planRes.totalTokens ?? 0,
+        });
+        await this.recordSpan(state, {
+          parentSpanId: phaseSpanId,
+          kind: "LLM_CALL",
+          name: "planner:generateJSON",
+          phase: "PLAN",
+          provider: planRes.provider,
+          model: planRes.model,
+          promptTokens: planRes.promptTokens ?? 0,
+          completionTokens: planRes.completionTokens ?? 0,
+          totalTokens: planRes.totalTokens ?? 0,
+          credits: planCredits,
+          durationMs: Date.now() - planStartMs,
+          startedAtMs: planStartMs,
         });
         emit("PLAN", `Planned "${appSpec.appName}" via ${planRes.provider}/${planRes.model}`);
       }
@@ -763,10 +930,21 @@ export class HarnessRunner {
       checkBudget();
       state.sandboxState = "BOOTING";
       emit("BOOT_SANDBOX", `Booting ${this.sandboxProvider.name} sandbox...`);
+      const bootStartMs = Date.now();
       sandbox = await this.sandboxProvider.boot(params.runId, effectiveEnv);
       state.workDir = sandbox.workDir;
       state.sandboxState = "RUNNING";
-      await this.trackCredits(state, { kind: "SANDBOX_BOOT" });
+      const bootCredits = await this.trackCredits(state, { kind: "SANDBOX_BOOT" });
+      await this.recordSpan(state, {
+        parentSpanId: phaseSpanId,
+        kind: "SANDBOX",
+        name: `sandbox:boot:${this.sandboxProvider.name}`,
+        phase: "BOOT_SANDBOX",
+        credits: bootCredits,
+        durationMs: Date.now() - bootStartMs,
+        startedAtMs: bootStartMs,
+        attributes: { provider: this.sandboxProvider.name },
+      });
 
       for (const asset of params.assets ?? []) {
         const safeName = sanitizeAssetFilename(asset.filename);
@@ -799,11 +977,14 @@ export class HarnessRunner {
 
       const genRes = await this.runToolLoop({
         role: "coder",
+        phase: "GENERATE_CODE",
+        parentSpanId: phaseSpanId,
         state,
         sandbox,
         requireFileMutation: true,
         deadlineMs: state.startedAt + this.config.maxWallTimeMs,
         signal: params.signal,
+        onStreamChunk: params.onStreamChunk,
         messages: [
           {
             role: "system",
@@ -823,7 +1004,7 @@ Tools & Budget Rules:
           },
           {
             role: "user",
-            content: `<user_prompt>\n${cleanPrompt}\n</user_prompt>${answersBlock}${assetsBlock}\n\nAppSpec:\n${JSON.stringify(state.appSpec, null, 2)}\n\nExisting Files:\n${fileTree}`,
+            content: `<user_prompt>\n${cleanPrompt}\n</user_prompt>${answersBlock}${assetsBlock}${formatConversationMemoryBlock(state.conversationTurns)}\n\nAppSpec:\n${JSON.stringify(state.appSpec, null, 2)}\n\nExisting Files:\n${fileTree}`,
           },
         ],
         onTool: (name) => emit("GENERATE_CODE", `Tool: ${name}`),
@@ -846,10 +1027,16 @@ Tools & Budget Rules:
         emit,
         checkBudget,
         signal: params.signal,
+        onStreamChunk: params.onStreamChunk,
       });
 
+      const finalCheckpoint = state.checkpoints[state.checkpoints.length - 1];
       // Capture durable snapshot immediately once verified
-      await captureSandboxSnapshot(state.id, sandbox, state.checkpoints[state.checkpoints.length - 1]).catch(() => {});
+      await captureSandboxSnapshot(state.id, sandbox, finalCheckpoint).catch(() => {});
+
+      const diffForTurn = await sandbox.gitDiff(bootHash, finalCheckpoint).catch(() => undefined);
+      const filesChanged =
+        diffForTurn?.files.map((f) => `${f.status}:${f.path}`).slice(0, 30) ?? [];
 
       // 6. READY
       if (params.keepServerAlive !== false) {
@@ -857,6 +1044,19 @@ Tools & Budget Rules:
         state.previewUrl = server.previewUrl;
       }
       state.finishedAt = Date.now();
+      await flushPhaseSpan("OK");
+      appendConversationTurn(state, {
+        id: `turn-${(state.conversationTurns?.length ?? 0) + 1}`,
+        timestamp: new Date().toISOString(),
+        mode: "initial",
+        prompt: cleanPrompt,
+        summary: appSpec.summary,
+        routes: appSpec.routes,
+        filesChanged,
+        checkpoint: finalCheckpoint,
+        status: "READY",
+        creditsUsed: Math.round(((state.creditsUsed ?? 0) - creditsAtStart) * 1000) / 1000,
+      });
       emit("READY", `App verified and ready${state.previewUrl ? ` at ${state.previewUrl}` : ""}.`);
       return { state, sandbox, server };
     } catch (err) {
@@ -864,6 +1064,19 @@ Tools & Budget Rules:
         err instanceof Error ? err.message : String(err),
       );
       state.finishedAt = Date.now();
+      await flushPhaseSpan("ERROR", state.error);
+      appendConversationTurn(state, {
+        id: `turn-${(state.conversationTurns?.length ?? 0) + 1}`,
+        timestamp: new Date().toISOString(),
+        mode: "initial",
+        prompt: cleanPrompt,
+        summary: state.appSpec?.summary ?? `Failed: ${state.error.slice(0, 140)}`,
+        routes: state.appSpec?.routes ?? ["/"],
+        filesChanged: [],
+        checkpoint: state.checkpoints[state.checkpoints.length - 1],
+        status: "FAILED",
+        creditsUsed: Math.round(((state.creditsUsed ?? 0) - creditsAtStart) * 1000) / 1000,
+      });
       emit("FAILED", state.error);
       if (server) await server.stop().catch(() => {});
       if (
@@ -885,9 +1098,11 @@ Tools & Budget Rules:
     state: RunState;
     feedback: string;
     onEvent?: RunListener;
+    onStreamChunk?: (chunk: StreamChunkEvent) => void;
     signal?: AbortSignal;
   }): Promise<RunState> {
     const { state } = params;
+    if (!state.traceId) state.traceId = newTraceId();
     const cleanFeedback = sanitizePromptInput(params.feedback);
     const emit = (phase: RunPhase, message: string) => {
       state.phase = phase;
@@ -906,6 +1121,7 @@ Tools & Budget Rules:
       const templateCtx = loadTemplateContext();
       const envManifest = buildEnvManifestPrompt(state.envKeys);
       const designSummary = buildDesignPromptSummary(state.design);
+      const memoryBlock = formatConversationMemoryBlock(state.conversationTurns);
       const hasDatabase = Boolean(
         state.supabaseProjectId ||
           state.envKeys.includes("DATABASE_URL") ||
@@ -913,10 +1129,12 @@ Tools & Budget Rules:
       );
       emit("PLAN", `Revising plan with feedback: "${cleanFeedback.slice(0, 80)}"...`);
 
+      const planStartMs = Date.now();
       const planRes = await this.router.generateJSON({
         role: "planner",
         schema: AppSpecSchema,
         signal: params.signal,
+        onToken: (chunk) => this.emitStreamChunk(state, "PLAN", "planner", chunk, params.onStreamChunk),
         messages: [
           {
             role: "system",
@@ -928,20 +1146,33 @@ Tools & Budget Rules:
           },
           {
             role: "user",
-            content: `${state.pendingFollowUpMode && state.pendingFollowUpPrompt ? `Original Prompt: <user_prompt>\n${state.prompt}\n</user_prompt>\nActive Change Request: <user_prompt>\n${state.pendingFollowUpPrompt}\n</user_prompt>` : `Original Prompt: <user_prompt>\n${state.prompt}\n</user_prompt>`}\n\nPrevious Plan:\n${JSON.stringify(state.appSpec, null, 2)}\n\nUser Revision Feedback:\n<user_feedback>\n${cleanFeedback}\n</user_feedback>\n\n${designSummary}\n\n${envManifest}`,
+            content: `${state.pendingFollowUpMode && state.pendingFollowUpPrompt ? `Original Prompt: <user_prompt>\n${state.prompt}\n</user_prompt>\nActive Change Request: <user_prompt>\n${state.pendingFollowUpPrompt}\n</user_prompt>` : `Original Prompt: <user_prompt>\n${state.prompt}\n</user_prompt>`}${memoryBlock}\n\nPrevious Plan:\n${JSON.stringify(state.appSpec, null, 2)}\n\nUser Revision Feedback:\n<user_feedback>\n${cleanFeedback}\n</user_feedback>\n\n${designSummary}\n\n${envManifest}`,
           },
         ],
       });
 
       state.appSpec = AppSpecSchema.parse(planRes.data);
       state.planApproved = false;
-      await this.trackCredits(state, {
+      const credits = await this.trackCredits(state, {
         kind: "LLM_PLANNER",
         provider: planRes.provider,
         model: planRes.model,
         promptTokens: planRes.promptTokens ?? 0,
         completionTokens: planRes.completionTokens ?? 0,
         totalTokens: planRes.totalTokens ?? 0,
+      });
+      await this.recordSpan(state, {
+        kind: "LLM_CALL",
+        name: "planner:replan",
+        phase: "PLAN",
+        provider: planRes.provider,
+        model: planRes.model,
+        promptTokens: planRes.promptTokens ?? 0,
+        completionTokens: planRes.completionTokens ?? 0,
+        totalTokens: planRes.totalTokens ?? 0,
+        credits,
+        durationMs: Date.now() - planStartMs,
+        startedAtMs: planStartMs,
       });
 
       if (state.appSpec.sqlMigration.trim() && !state.confirmDestructive) {
@@ -990,11 +1221,15 @@ Tools & Budget Rules:
     interactiveMode?: boolean;
     supabaseToken?: string;
     onEvent?: RunListener;
+    onStreamChunk?: (chunk: StreamChunkEvent) => void;
     keepServerAlive?: boolean;
     signal?: AbortSignal;
   }): Promise<{ state: RunState; server?: RunningServer }> {
     const { state, sandbox } = params;
+    if (!state.traceId) state.traceId = newTraceId();
     const cleanFollowUp = sanitizePromptInput(params.followUpPrompt);
+    const creditsAtTurnStart = state.creditsUsed ?? 0;
+    const baseCheckpoint = state.checkpoints[state.checkpoints.length - 1];
     state.startedAt = Date.now();
     state.lastActivityAt = Date.now();
     state.finishedAt = undefined;
@@ -1010,7 +1245,32 @@ Tools & Budget Rules:
       };
     }
 
+    let iterPhaseSpanId = newSpanId();
+    let iterPhaseStartedAt = Date.now();
+    let activeIterPhase: RunPhase | null = null;
+    const flushIterPhase = async (status: TraceSpanStatus = "OK", error?: string) => {
+      if (!activeIterPhase) return;
+      const endedAt = Date.now();
+      await this.recordSpan(state, {
+        spanId: iterPhaseSpanId,
+        kind: "PHASE",
+        name: `iterate:${activeIterPhase}`,
+        phase: activeIterPhase,
+        status,
+        durationMs: endedAt - iterPhaseStartedAt,
+        startedAtMs: iterPhaseStartedAt,
+        error,
+      });
+      activeIterPhase = null;
+    };
+
     const emit = (phase: RunPhase, message: string) => {
+      if (phase !== activeIterPhase && phase !== "READY" && phase !== "FAILED") {
+        void flushIterPhase("OK");
+        iterPhaseSpanId = newSpanId();
+        iterPhaseStartedAt = Date.now();
+        activeIterPhase = phase;
+      }
       state.phase = phase;
       state.lastActivityAt = Date.now();
       const evt: RunEvent = {
@@ -1045,8 +1305,11 @@ Tools & Budget Rules:
           state.envKeys.includes("NEXT_PUBLIC_SUPABASE_URL"),
       );
 
+      const memoryBlock = formatConversationMemoryBlock(state.conversationTurns);
+
       if (!(params.planApproved && state.appSpec)) {
         emit("PREFLIGHT", "Analyzing follow-up request safety & clarifying questions...");
+        const iterPreflightStart = Date.now();
         const preflight = await analyzePreflight({
           prompt: cleanFollowUp,
           envKeys: state.envKeys,
@@ -1073,7 +1336,7 @@ Tools & Budget Rules:
         });
 
         if (preflight.usage && preflight.usage.totalTokens > 0) {
-          await this.trackCredits(state, {
+          const credits = await this.trackCredits(state, {
             kind: "LLM_TRIAGE",
             provider: preflight.usage.provider,
             model: preflight.usage.model,
@@ -1081,11 +1344,26 @@ Tools & Budget Rules:
             completionTokens: preflight.usage.completionTokens,
             totalTokens: preflight.usage.totalTokens,
           });
+          await this.recordSpan(state, {
+            parentSpanId: iterPhaseSpanId,
+            kind: "LLM_CALL",
+            name: "iterate:triage",
+            phase: "PREFLIGHT",
+            provider: preflight.usage.provider,
+            model: preflight.usage.model,
+            promptTokens: preflight.usage.promptTokens,
+            completionTokens: preflight.usage.completionTokens,
+            totalTokens: preflight.usage.totalTokens,
+            credits,
+            durationMs: Date.now() - iterPreflightStart,
+            startedAtMs: iterPreflightStart,
+          });
         }
 
         if (preflight.status === "NEEDS_CONFIRMATION") {
           state.pendingConfirmation = preflight.confirmation;
           emit("AWAITING_CONFIRMATION", preflight.confirmation.reason);
+          await flushIterPhase("OK");
           return { state };
         }
 
@@ -1095,6 +1373,7 @@ Tools & Budget Rules:
             "AWAITING_CLARIFICATION",
             `Waiting for your answers on ${preflight.questions.length} follow-up question(s).`,
           );
+          await flushIterPhase("OK");
           return { state };
         }
 
@@ -1102,10 +1381,13 @@ Tools & Budget Rules:
         const followUpAnswersBlock = params.clarificationAnswers
           ? `\nUser Clarification Answers:\n${JSON.stringify(params.clarificationAnswers, null, 2)}`
           : "";
+        const iterPlanStart = Date.now();
         const planRes = await this.router.generateJSON({
           role: "planner",
           schema: AppSpecSchema,
           signal: params.signal,
+          onToken: (chunk) =>
+            this.emitStreamChunk(state, "PLAN", "planner", chunk, params.onStreamChunk),
           messages: [
             {
               role: "system",
@@ -1117,19 +1399,33 @@ Tools & Budget Rules:
             },
             {
               role: "user",
-              content: `Follow-up Request: <user_prompt>\n${cleanFollowUp}\n</user_prompt>${followUpAnswersBlock}\n\nCurrent AppSpec:\n${JSON.stringify(state.appSpec, null, 2)}\n\nExisting Files:\n${fileTree}\n\n${designSummary}\n\n${envManifest}`,
+              content: `Follow-up Request: <user_prompt>\n${cleanFollowUp}\n</user_prompt>${followUpAnswersBlock}${memoryBlock}\n\nCurrent AppSpec:\n${JSON.stringify(state.appSpec, null, 2)}\n\nExisting Files:\n${fileTree}\n\n${designSummary}\n\n${envManifest}`,
             },
           ],
         });
         state.appSpec = AppSpecSchema.parse(planRes.data);
         state.planApproved = false;
-        await this.trackCredits(state, {
+        const planCredits = await this.trackCredits(state, {
           kind: "LLM_PLANNER",
           provider: planRes.provider,
           model: planRes.model,
           promptTokens: planRes.promptTokens ?? 0,
           completionTokens: planRes.completionTokens ?? 0,
           totalTokens: planRes.totalTokens ?? 0,
+        });
+        await this.recordSpan(state, {
+          parentSpanId: iterPhaseSpanId,
+          kind: "LLM_CALL",
+          name: "iterate:planner",
+          phase: "PLAN",
+          provider: planRes.provider,
+          model: planRes.model,
+          promptTokens: planRes.promptTokens ?? 0,
+          completionTokens: planRes.completionTokens ?? 0,
+          totalTokens: planRes.totalTokens ?? 0,
+          credits: planCredits,
+          durationMs: Date.now() - iterPlanStart,
+          startedAtMs: iterPlanStart,
         });
         emit("PLAN", `Planned update "${state.appSpec.appName}" via ${planRes.provider}/${planRes.model}`);
 
@@ -1149,6 +1445,7 @@ Tools & Budget Rules:
               matchedSignals: sqlGuard.matches.length > 0 ? sqlGuard.matches : ["destructive SQL"],
             };
             emit("AWAITING_CONFIRMATION", state.pendingConfirmation.reason);
+            await flushIterPhase("OK");
             return { state };
           }
         }
@@ -1158,6 +1455,7 @@ Tools & Budget Rules:
             "AWAITING_PLAN_APPROVAL",
             "Change plan ready for your review. Approve, edit, or revise before modifying code.",
           );
+          await flushIterPhase("OK");
           return { state };
         }
       } else {
@@ -1203,11 +1501,14 @@ Tools & Budget Rules:
 
       await this.runToolLoop({
         role: "coder",
+        phase: "GENERATE_CODE",
+        parentSpanId: iterPhaseSpanId,
         state,
         sandbox,
         requireFileMutation: false,
         deadlineMs: state.startedAt + this.config.maxWallTimeMs,
         signal: params.signal,
+        onStreamChunk: params.onStreamChunk,
         messages: [
           {
             role: "system",
@@ -1215,7 +1516,7 @@ Tools & Budget Rules:
           },
           {
             role: "user",
-            content: `Follow-up Request: <user_prompt>\n${cleanFollowUp}\n</user_prompt>${params.clarificationAnswers ? `\nClarification Answers:\n${JSON.stringify(params.clarificationAnswers, null, 2)}` : ""}\n\nApproved Updated AppSpec:\n${JSON.stringify(activeSpec, null, 2)}\n\nExisting Files:\n${updatedFileTree}`,
+            content: `Follow-up Request: <user_prompt>\n${cleanFollowUp}\n</user_prompt>${params.clarificationAnswers ? `\nClarification Answers:\n${JSON.stringify(params.clarificationAnswers, null, 2)}` : ""}${memoryBlock}\n\nApproved Updated AppSpec:\n${JSON.stringify(activeSpec, null, 2)}\n\nExisting Files:\n${updatedFileTree}`,
           },
         ],
         onTool: (name) => emit("GENERATE_CODE", `Tool: ${name}`),
@@ -1233,9 +1534,15 @@ Tools & Budget Rules:
         checkBudget,
         allowDestructiveSql: params.confirmDestructive,
         signal: params.signal,
+        onStreamChunk: params.onStreamChunk,
       });
 
-      await captureSandboxSnapshot(state.id, sandbox, state.checkpoints[state.checkpoints.length - 1]).catch(() => {});
+      const latestCheckpoint = state.checkpoints[state.checkpoints.length - 1];
+      await captureSandboxSnapshot(state.id, sandbox, latestCheckpoint).catch(() => {});
+
+      const diffForTurn = await sandbox.gitDiff(baseCheckpoint, latestCheckpoint).catch(() => undefined);
+      const filesChanged =
+        diffForTurn?.files.map((f) => `${f.status}:${f.path}`).slice(0, 30) ?? [];
 
       state.pendingFollowUpPrompt = undefined;
       state.pendingFollowUpMode = undefined;
@@ -1245,6 +1552,19 @@ Tools & Budget Rules:
         state.previewUrl = server.previewUrl;
       }
       state.finishedAt = Date.now();
+      await flushIterPhase("OK");
+      appendConversationTurn(state, {
+        id: `turn-${(state.conversationTurns?.length ?? 0) + 1}`,
+        timestamp: new Date().toISOString(),
+        mode: "iterate",
+        prompt: cleanFollowUp,
+        summary: activeSpec.summary,
+        routes: activeSpec.routes,
+        filesChanged,
+        checkpoint: latestCheckpoint,
+        status: "READY",
+        creditsUsed: Math.round(((state.creditsUsed ?? 0) - creditsAtTurnStart) * 1000) / 1000,
+      });
       emit("READY", `Follow-up verified and ready${state.previewUrl ? ` at ${state.previewUrl}` : ""}.`);
       return { state, server };
     } catch (err) {
@@ -1252,6 +1572,19 @@ Tools & Budget Rules:
         err instanceof Error ? err.message : String(err),
       );
       state.finishedAt = Date.now();
+      await flushIterPhase("ERROR", state.error);
+      appendConversationTurn(state, {
+        id: `turn-${(state.conversationTurns?.length ?? 0) + 1}`,
+        timestamp: new Date().toISOString(),
+        mode: "iterate",
+        prompt: cleanFollowUp,
+        summary: state.appSpec?.summary ?? `Failed: ${state.error.slice(0, 140)}`,
+        routes: state.appSpec?.routes ?? ["/"],
+        filesChanged: [],
+        checkpoint: state.checkpoints[state.checkpoints.length - 1],
+        status: "FAILED",
+        creditsUsed: Math.round(((state.creditsUsed ?? 0) - creditsAtTurnStart) * 1000) / 1000,
+      });
       emit("FAILED", state.error);
       if (server) await server.stop().catch(() => {});
       return { state };
@@ -1269,6 +1602,7 @@ Tools & Budget Rules:
     checkBudget: () => void;
     allowDestructiveSql?: boolean;
     signal?: AbortSignal;
+    onStreamChunk?: (chunk: StreamChunkEvent) => void;
   }): Promise<void> {
     const { sandbox, state, appSpec, emit, checkBudget } = params;
     let lastVerification: VerificationResult | undefined;
@@ -1278,15 +1612,31 @@ Tools & Budget Rules:
     for (let attempt = 0; attempt <= this.config.maxRepairRetries; attempt++) {
       checkBudget();
       emit("GATE_CHECK", `Running Gate 0.5 + Gate 1 + Gate 2 (attempt ${attempt + 1})...`);
+      const gateStartMs = Date.now();
       lastVerification = await verifySandbox(sandbox, appSpec.routes, {
         allowDestructiveSql: params.allowDestructiveSql ?? state.confirmDestructive,
         apiRoutes: appSpec.apiRoutes,
         signal: params.signal,
       });
 
-      if (lastVerification.usedPlaywright) {
-        await this.trackCredits(state, { kind: "PLAYWRIGHT_RUN" });
-      }
+      const gateCredits = lastVerification.usedPlaywright
+        ? await this.trackCredits(state, { kind: "PLAYWRIGHT_RUN" })
+        : 0;
+      await this.recordSpan(state, {
+        kind: "GATE",
+        name: `gate:attempt-${attempt + 1}`,
+        phase: "GATE_CHECK",
+        status: lastVerification.passed ? "OK" : "ERROR",
+        credits: gateCredits,
+        durationMs: lastVerification.durationMs,
+        startedAtMs: gateStartMs,
+        error: lastVerification.passed ? undefined : lastVerification.logs.slice(0, 400),
+        attributes: {
+          attempt: attempt + 1,
+          failedGate: lastVerification.failedGate,
+          usedPlaywright: Boolean(lastVerification.usedPlaywright),
+        },
+      });
 
       if (lastVerification.passed) {
         emit("GATE_CHECK", "All verification gates passed!");
@@ -1300,6 +1650,7 @@ Tools & Budget Rules:
       }
 
       emit("REPAIR", `Compacting ${lastVerification.failedGate} failure via triage...`);
+      const triageStartMs = Date.now();
       const triageOut = await compactVerificationError(
         this.router,
         attempt + 1,
@@ -1307,13 +1658,26 @@ Tools & Budget Rules:
         params.signal,
       );
       if (triageOut.usage && triageOut.usage.totalTokens > 0) {
-        await this.trackCredits(state, {
+        const triageCredits = await this.trackCredits(state, {
           kind: "LLM_TRIAGE",
           provider: triageOut.usage.provider,
           model: triageOut.usage.model,
           promptTokens: triageOut.usage.promptTokens,
           completionTokens: triageOut.usage.completionTokens,
           totalTokens: triageOut.usage.totalTokens,
+        });
+        await this.recordSpan(state, {
+          kind: "LLM_CALL",
+          name: "repair:triage",
+          phase: "REPAIR",
+          provider: triageOut.usage.provider,
+          model: triageOut.usage.model,
+          promptTokens: triageOut.usage.promptTokens,
+          completionTokens: triageOut.usage.completionTokens,
+          totalTokens: triageOut.usage.totalTokens,
+          credits: triageCredits,
+          durationMs: Date.now() - triageStartMs,
+          startedAtMs: triageStartMs,
         });
       }
 
@@ -1337,7 +1701,20 @@ Tools & Budget Rules:
           "REPAIR",
           `Regression detected (${compacted.errorCount} > ${prevAttempt.errorCount} errors). Rolling back to ${bestGoodCheckpoint.slice(0, 7)}...`,
         );
+        const rbStart = Date.now();
         await sandbox.gitRollback(bestGoodCheckpoint);
+        await this.recordSpan(state, {
+          kind: "ROLLBACK",
+          name: `rollback:${bestGoodCheckpoint.slice(0, 7)}`,
+          phase: "REPAIR",
+          durationMs: Date.now() - rbStart,
+          startedAtMs: rbStart,
+          attributes: {
+            toCheckpoint: bestGoodCheckpoint,
+            errorCount: compacted.errorCount,
+            prevErrorCount: prevAttempt.errorCount,
+          },
+        });
       }
 
       let repeatedHashHint = "";
@@ -1352,11 +1729,13 @@ Tools & Budget Rules:
 
       await this.runToolLoop({
         role: "fixer",
+        phase: "REPAIR",
         state,
         sandbox,
         requireFileMutation: false,
         deadlineMs: state.startedAt + this.config.maxWallTimeMs,
         signal: params.signal,
+        onStreamChunk: params.onStreamChunk,
         messages: [
           {
             role: "system",
@@ -1377,6 +1756,8 @@ Tools & Budget Rules:
 
   private async runToolLoop(params: {
     role: "coder" | "fixer";
+    phase: RunPhase;
+    parentSpanId?: string;
     state: RunState;
     sandbox: SandboxInstance;
     messages: ChatMessage[];
@@ -1384,6 +1765,7 @@ Tools & Budget Rules:
     requireFileMutation?: boolean;
     signal?: AbortSignal;
     onTool?: (name: string) => void;
+    onStreamChunk?: (chunk: StreamChunkEvent) => void;
   }): Promise<{ hitToolCap: boolean; mutatedFiles: boolean }> {
     let history = [...params.messages];
     let hitToolCap = false;
@@ -1400,20 +1782,43 @@ Tools & Budget Rules:
 
       history = compactLoopHistory(history, this.config.maxLoopContextChars);
 
+      const llmStartMs = Date.now();
       const res = await this.router.chatCompletion({
         role: params.role,
         messages: history,
         tools: CODING_TOOLS,
         signal: params.signal,
+        onToken: (chunk) =>
+          this.emitStreamChunk(
+            params.state,
+            params.phase,
+            params.role,
+            chunk,
+            params.onStreamChunk,
+          ),
       });
 
-      await this.trackCredits(params.state, {
+      const credits = await this.trackCredits(params.state, {
         kind: params.role === "coder" ? "LLM_CODER" : "LLM_FIXER",
         provider: res.provider,
         model: res.model,
         promptTokens: res.usage?.promptTokens ?? 0,
         completionTokens: res.usage?.completionTokens ?? 0,
         totalTokens: res.usage?.totalTokens ?? 0,
+      });
+      await this.recordSpan(params.state, {
+        parentSpanId: params.parentSpanId,
+        kind: "LLM_CALL",
+        name: `${params.role}:step-${step + 1}`,
+        phase: params.phase,
+        provider: res.provider,
+        model: res.model,
+        promptTokens: res.usage?.promptTokens ?? 0,
+        completionTokens: res.usage?.completionTokens ?? 0,
+        totalTokens: res.usage?.totalTokens ?? 0,
+        credits,
+        durationMs: Date.now() - llmStartMs,
+        startedAtMs: llmStartMs,
       });
 
       history.push(res.message);
@@ -1444,12 +1849,23 @@ Tools & Budget Rules:
           mutatedFiles = true;
         }
         params.onTool?.(call.function.name);
+        const toolStartMs = Date.now();
         const output = await executeCodingTool(
           params.sandbox,
           call.function.name,
           call.function.arguments,
           params.signal,
         );
+        await this.recordSpan(params.state, {
+          parentSpanId: params.parentSpanId,
+          kind: "TOOL_CALL",
+          name: call.function.name,
+          phase: params.phase,
+          status: output.startsWith("ERROR") ? "ERROR" : "OK",
+          durationMs: Date.now() - toolStartMs,
+          startedAtMs: toolStartMs,
+          error: output.startsWith("ERROR") ? output.slice(0, 300) : undefined,
+        });
         history.push({
           role: "tool",
           tool_call_id: call.id,

@@ -39,6 +39,11 @@ export interface TokenUsage {
   totalTokens: number;
 }
 
+export interface StreamTokenChunk {
+  delta: string;
+  channel: "content" | "tool_args";
+}
+
 export interface RouterCompletionResult {
   message: ChatMessage;
   provider: ProviderId;
@@ -158,6 +163,117 @@ function extractJsonObject(raw: string): string {
   return unfenced;
 }
 
+interface OpenAiStreamDeltaChunk {
+  choices?: Array<{
+    delta?: {
+      content?: string | null;
+      tool_calls?: Array<{
+        index?: number;
+        id?: string;
+        type?: string;
+        function?: { name?: string; arguments?: string };
+      }>;
+    };
+  }>;
+  usage?: {
+    prompt_tokens?: number;
+    completion_tokens?: number;
+    total_tokens?: number;
+  };
+}
+
+async function readOpenAiSseCompletion(
+  res: Response,
+  onToken: (chunk: StreamTokenChunk) => void,
+): Promise<{ message: ChatMessage; usage?: TokenUsage }> {
+  const body = res.body;
+  if (!body) {
+    throw new Error("Streaming response had no body.");
+  }
+
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let content = "";
+  const toolCallsByIdx = new Map<number, ToolCall>();
+  let usage: TokenUsage | undefined;
+
+  const processLine = (rawLine: string) => {
+    const line = rawLine.trim();
+    if (!line.startsWith("data:")) return;
+    const payload = line.slice(5).trim();
+    if (!payload || payload === "[DONE]") return;
+
+    try {
+      const parsed = JSON.parse(payload) as OpenAiStreamDeltaChunk;
+      if (parsed.usage) {
+        usage = {
+          promptTokens: parsed.usage.prompt_tokens ?? usage?.promptTokens ?? 0,
+          completionTokens: parsed.usage.completion_tokens ?? usage?.completionTokens ?? 0,
+          totalTokens: parsed.usage.total_tokens ?? usage?.totalTokens ?? 0,
+        };
+      }
+      const delta = parsed.choices?.[0]?.delta;
+      if (!delta) return;
+
+      if (typeof delta.content === "string" && delta.content.length > 0) {
+        content += delta.content;
+        onToken({ delta: delta.content, channel: "content" });
+      }
+
+      if (Array.isArray(delta.tool_calls)) {
+        for (const tc of delta.tool_calls) {
+          const idx = tc.index ?? 0;
+          const existing = toolCallsByIdx.get(idx) ?? {
+            id: tc.id || `call_${idx}`,
+            type: "function" as const,
+            function: { name: "", arguments: "" },
+          };
+          if (tc.id) existing.id = tc.id;
+          if (tc.function?.name) {
+            existing.function.name += tc.function.name;
+            onToken({ delta: `${tc.function.name}(`, channel: "tool_args" });
+          }
+          if (tc.function?.arguments) {
+            existing.function.arguments += tc.function.arguments;
+            onToken({ delta: tc.function.arguments, channel: "tool_args" });
+          }
+          toolCallsByIdx.set(idx, existing);
+        }
+      }
+    } catch {
+      // Ignore partial or non-JSON keepalive frames
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() ?? "";
+    for (const line of lines) {
+      processLine(line);
+    }
+  }
+  if (buffer.trim()) {
+    processLine(buffer);
+  }
+
+  const toolCalls = Array.from(toolCallsByIdx.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([, tc]) => tc);
+
+  return {
+    message: {
+      role: "assistant",
+      content: content || null,
+      ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
+    },
+    usage,
+  };
+}
+
 export class MultiModelRouter {
   async chatCompletion(params: {
     role: AgentRole;
@@ -168,6 +284,7 @@ export class MultiModelRouter {
     responseFormatJson?: boolean;
     timeoutMs?: number;
     signal?: AbortSignal;
+    onToken?: (chunk: StreamTokenChunk) => void;
   }): Promise<RouterCompletionResult> {
     if (params.signal?.aborted) {
       throw new Error("Run cancelled by user.");
@@ -203,7 +320,12 @@ export class MultiModelRouter {
           headers["X-Title"] = "next-amber";
         }
 
-        const sendRequest = async (useResponseFormat: boolean) => {
+        const wantStream = Boolean(params.onToken);
+        const sendRequest = async (
+          useResponseFormat: boolean,
+          useStream: boolean,
+          includeUsage: boolean,
+        ) => {
           const body: Record<string, unknown> = {
             model: target.model,
             messages: params.messages,
@@ -216,6 +338,12 @@ export class MultiModelRouter {
           }
           if (useResponseFormat) {
             body.response_format = { type: "json_object" };
+          }
+          if (useStream) {
+            body.stream = true;
+            if (includeUsage) {
+              body.stream_options = { include_usage: true };
+            }
           }
           const timeoutSignal = AbortSignal.timeout(params.timeoutMs ?? 45_000);
           const signal = params.signal
@@ -231,9 +359,15 @@ export class MultiModelRouter {
         };
 
         try {
-          let res = await sendRequest(Boolean(params.responseFormatJson));
-          if (!res.ok && res.status === 400 && params.responseFormatJson) {
-            res = await sendRequest(false);
+          let res = await sendRequest(Boolean(params.responseFormatJson), wantStream, wantStream);
+          if (!res.ok && res.status === 400 && wantStream) {
+            // Retry without stream_options or response_format if model rejects optional streaming params
+            res = await sendRequest(Boolean(params.responseFormatJson), true, false);
+            if (!res.ok && res.status === 400) {
+              res = await sendRequest(false, false, false);
+            }
+          } else if (!res.ok && res.status === 400 && params.responseFormatJson) {
+            res = await sendRequest(false, wantStream, false);
           }
 
           if (!res.ok) {
@@ -254,6 +388,21 @@ export class MultiModelRouter {
             continue;
           }
 
+          const contentType = res.headers.get("content-type") ?? "";
+          if (wantStream && contentType.includes("text/event-stream") && params.onToken) {
+            const streamed = await readOpenAiSseCompletion(res, params.onToken);
+            if (!streamed.message.content && !streamed.message.tool_calls?.length) {
+              errors.push(`${target.provider}/${target.model}: empty stream output`);
+              continue;
+            }
+            return {
+              message: streamed.message,
+              provider: target.provider,
+              model: target.model,
+              usage: streamed.usage,
+            };
+          }
+
           const data = (await res.json()) as {
             choices?: Array<{ message?: ChatMessage }>;
             usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
@@ -262,6 +411,9 @@ export class MultiModelRouter {
           if (!msg) {
             errors.push(`${target.provider}/${target.model}: empty choices`);
             continue;
+          }
+          if (params.onToken && msg.content) {
+            params.onToken({ delta: msg.content, channel: "content" });
           }
 
           return {
@@ -299,6 +451,7 @@ export class MultiModelRouter {
     timeoutMs?: number;
     maxTokens?: number;
     signal?: AbortSignal;
+    onToken?: (chunk: StreamTokenChunk) => void;
   }): Promise<{
     data: T;
     provider: ProviderId;
@@ -322,6 +475,7 @@ export class MultiModelRouter {
         maxTokens: params.maxTokens ?? 8192,
         timeoutMs: params.timeoutMs,
         signal: params.signal,
+        onToken: params.onToken,
       });
 
       promptTokens += res.usage?.promptTokens ?? 0;
