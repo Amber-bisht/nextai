@@ -450,6 +450,80 @@ export function validateSourceFileUiPolicy(
   return out;
 }
 
+const ROOT_SOURCE_DIRS = new Set([
+  "components",
+  "lib",
+  "hooks",
+  "utils",
+  "types",
+  "actions",
+  "services",
+  "server",
+]);
+
+/**
+ * Validates that agent-authored application files follow the Next.js 16 `src/` App Router layout
+ * rather than legacy `pages/`, `middleware.ts`, or root `app/` / `components/` drift.
+ */
+export function validateSourceWriteLayout(relPath: string): GuardViolation[] {
+  const norm = relPath.replace(/\\/g, "/").replace(/^\.\//, "");
+  const violations: GuardViolation[] = [];
+
+  if (
+    norm === "middleware.ts" ||
+    norm === "src/middleware.ts" ||
+    norm === "middleware.js" ||
+    norm === "src/middleware.js"
+  ) {
+    violations.push({
+      file: norm,
+      rule: "no-legacy-middleware",
+      message: "In Next.js 16, use src/proxy.ts (export function proxy) instead of middleware.ts.",
+    });
+  }
+
+  if (norm.startsWith("pages/") || norm.startsWith("src/pages/")) {
+    violations.push({
+      file: norm,
+      rule: "no-pages-router",
+      message: "Use App Router (src/app/**) instead of legacy pages/ router.",
+    });
+  }
+
+  if (norm.startsWith("app/")) {
+    violations.push({
+      file: norm,
+      rule: "no-root-app-dir",
+      message: `This template uses src/app/** (not root app/). Write to src/${norm} instead.`,
+    });
+  } else {
+    const firstSeg = norm.split("/")[0] ?? "";
+    if (norm.includes("/") && ROOT_SOURCE_DIRS.has(firstSeg)) {
+      violations.push({
+        file: norm,
+        rule: "no-root-source-dir",
+        message: `This template maps @/* to ./src/*. Write source files under src/${norm} instead of root ${firstSeg}/.`,
+      });
+    }
+  }
+
+  return violations;
+}
+
+/**
+ * Pre-write policy check run synchronously inside writeFile/applyPatch tools.
+ */
+export function validateToolWritePolicy(
+  relPath: string,
+  content: string,
+  policy: UiGuardPolicy = {},
+): GuardViolation[] {
+  return [
+    ...validateSourceWriteLayout(relPath),
+    ...validateSourceFileUiPolicy(relPath, content, policy),
+  ];
+}
+
 function stripLeadingComments(content: string): string {
   return content.replace(/^(?:\s|\/\/[^\n]*\n|\/\*[\s\S]*?\*\/)+/, "");
 }
@@ -464,28 +538,13 @@ export function scanAntiLegacyAndSecrets(
   const violations: GuardViolation[] = [];
 
   for (const { path, content } of files) {
-    const norm = path.replace(/\\/g, "/");
+    const norm = path.replace(/\\/g, "/").replace(/^\.\//, "");
     if (norm.startsWith("src/generated/") || norm.includes("/src/generated/")) {
       continue;
     }
 
+    violations.push(...validateSourceWriteLayout(norm));
     violations.push(...validateSourceFileUiPolicy(norm, content, opts));
-
-    if (norm === "middleware.ts" || norm === "src/middleware.ts") {
-      violations.push({
-        file: norm,
-        rule: "no-legacy-middleware",
-        message: "In Next.js 16, use src/proxy.ts (export function proxy) instead of middleware.ts.",
-      });
-    }
-
-    if (norm.startsWith("pages/") || norm.startsWith("src/pages/")) {
-      violations.push({
-        file: norm,
-        rule: "no-pages-router",
-        message: "Use App Router (src/app/**) instead of legacy pages/ router.",
-      });
-    }
 
     if (/\b(getServerSideProps|getStaticProps|getInitialProps)\b/.test(content)) {
       violations.push({

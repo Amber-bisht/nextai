@@ -125,6 +125,39 @@ describe("Credits & ACI Tools suite", () => {
         { allowPurple: false, allowGradients: false },
       );
       expect(blockedPurpleWrite).toContain("no-unrequested-purple");
+
+      // Layout drift guardrails reject root app/ and components/ outside src/
+      const blockedRootApp = await executeCodingTool(
+        sandbox,
+        "writeFile",
+        JSON.stringify({
+          path: "app/api/pricing/route.ts",
+          content: "export async function GET() { return Response.json({ ok: true }); }\n",
+        }),
+      );
+      expect(blockedRootApp).toContain("no-root-app-dir");
+      expect(blockedRootApp).toContain("src/app/api/pricing/route.ts");
+
+      const blockedRootComponents = await executeCodingTool(
+        sandbox,
+        "writeFile",
+        JSON.stringify({
+          path: "components/PriceTag.tsx",
+          content: "export function PriceTag() { return <span>100</span>; }\n",
+        }),
+      );
+      expect(blockedRootComponents).toContain("no-root-source-dir");
+      expect(blockedRootComponents).toContain("src/components/PriceTag.tsx");
+
+      const blockedLegacyPages = await executeCodingTool(
+        sandbox,
+        "writeFile",
+        JSON.stringify({
+          path: "pages/pricing.tsx",
+          content: "export default function Pricing() { return null; }\n",
+        }),
+      );
+      expect(blockedLegacyPages).toContain("no-pages-router");
     } finally {
       await sandbox.destroy();
       rmSync(tempTpl, { recursive: true, force: true });

@@ -639,11 +639,35 @@ class LocalSandboxInstance implements SandboxInstance {
       stderr: "pipe",
     });
 
+    // Continuously drain stdout/stderr so Next.js preview logs never stall on a full OS pipe buffer
+    let stderrTail = "";
+    const drainPipe = async (stream: ReadableStream<Uint8Array> | null, captureTail: boolean) => {
+      if (!stream) return;
+      const reader = stream.getReader();
+      const decoder = new TextDecoder();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (captureTail && value) {
+            stderrTail = (stderrTail + decoder.decode(value, { stream: true })).slice(-4000);
+          }
+        }
+      } catch {
+        // Stream closed on process exit
+      }
+    };
+    const stdoutDrain = drainPipe(proc.stdout, false);
+    const stderrDrain = drainPipe(proc.stderr, true);
+
     const previewUrl = `http://127.0.0.1:${port}`;
     const deadline = Date.now() + 20_000;
     let ready = false;
 
     while (Date.now() < deadline) {
+      if (proc.exitCode !== null) {
+        break;
+      }
       try {
         const res = await fetch(`${previewUrl}/api/health`, {
           signal: AbortSignal.timeout(1_500),
@@ -664,11 +688,10 @@ class LocalSandboxInstance implements SandboxInstance {
       } catch {
         proc.kill("SIGKILL");
       }
-      const errOut = await Promise.race([
-        new Response(proc.stderr).text(),
-        Bun.sleep(1_000).then(() => "Timed out waiting for stderr"),
-      ]);
-      throw new Error(`Sandbox server failed to start on port ${port}: ${errOut}`);
+      await Promise.race([Promise.allSettled([stdoutDrain, stderrDrain]), Bun.sleep(1_000)]);
+      throw new Error(
+        `Sandbox server failed to start on port ${port}: ${stderrTail.trim() || `exited with code ${proc.exitCode ?? "unknown"}`}`,
+      );
     }
 
     return {
@@ -717,12 +740,19 @@ export class FirecrackerSandboxProvider implements SandboxProvider {
     ),
   ) {}
 
-  private async rpc<T>(path: string, method: "GET" | "POST" | "DELETE", body?: unknown): Promise<T> {
+  private async rpc<T>(
+    path: string,
+    method: "GET" | "POST" | "DELETE",
+    body?: unknown,
+    signal?: AbortSignal,
+  ): Promise<T> {
     if (!this.vpsUrl || !this.vpsSecret) {
       throw new Error(
         "FIRECRACKER_VPS_URL and SANDBOX_VPS_SECRET are required when SANDBOX_PROVIDER=firecracker",
       );
     }
+    const timeoutSignal = AbortSignal.timeout(130_000);
+    const combinedSignal = signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal;
     const res = await fetch(`${this.vpsUrl.replace(/\/$/, "")}${path}`, {
       method,
       headers: {
@@ -730,7 +760,7 @@ export class FirecrackerSandboxProvider implements SandboxProvider {
         ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
       },
       body: body !== undefined ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(130_000),
+      signal: combinedSignal,
     });
     const json = (await res.json().catch(() => ({}))) as T & { error?: string };
     if (!res.ok) {
@@ -773,6 +803,7 @@ class FirecrackerSandboxInstance implements SandboxInstance {
       path: string,
       method: "GET" | "POST" | "DELETE",
       body?: unknown,
+      signal?: AbortSignal,
     ) => Promise<T>,
   ) {
     this.workDir = `fc:${id}`;
@@ -787,10 +818,16 @@ class FirecrackerSandboxInstance implements SandboxInstance {
     opts?: { timeoutMs?: number; env?: Record<string, string>; signal?: AbortSignal },
   ): Promise<ExecResult> {
     this.touch();
-    return this.rpc<ExecResult>(`/vms/${this.id}/exec`, "POST", {
-      cmd,
-      timeoutMs: opts?.timeoutMs,
-    });
+    return this.rpc<ExecResult>(
+      `/vms/${this.id}/exec`,
+      "POST",
+      {
+        cmd,
+        timeoutMs: opts?.timeoutMs,
+        ...(opts?.env ? { env: sanitizeEnvVars(opts.env) } : {}),
+      },
+      opts?.signal,
+    );
   }
 
   execArgv(
@@ -798,10 +835,16 @@ class FirecrackerSandboxInstance implements SandboxInstance {
     opts?: { timeoutMs?: number; env?: Record<string, string>; signal?: AbortSignal },
   ): Promise<ExecResult> {
     this.touch();
-    return this.rpc<ExecResult>(`/vms/${this.id}/exec`, "POST", {
-      argv,
-      timeoutMs: opts?.timeoutMs,
-    });
+    return this.rpc<ExecResult>(
+      `/vms/${this.id}/exec`,
+      "POST",
+      {
+        argv,
+        timeoutMs: opts?.timeoutMs,
+        ...(opts?.env ? { env: sanitizeEnvVars(opts.env) } : {}),
+      },
+      opts?.signal,
+    );
   }
 
   async readFile(relPath: string): Promise<string> {

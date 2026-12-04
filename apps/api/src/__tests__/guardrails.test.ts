@@ -158,4 +158,22 @@ export async function GET() {
     );
     expect(allowedPurple).toEqual([]);
   });
+
+  test("scanAntiLegacyAndSecrets blocks root app/ and root components/lib/ outside src/", () => {
+    const layoutViolations = scanAntiLegacyAndSecrets([
+      { path: "app/api/pricing/route.ts", content: "export async function GET() { return Response.json({}); }\n" },
+      { path: "components/PriceCard.tsx", content: "export function PriceCard() { return null; }\n" },
+      { path: "lib/pricing.ts", content: "export const calc = (n: number) => n;\n" },
+      { path: "middleware.js", content: "export function middleware() {}\n" },
+      { path: "src/app/api/pricing/route.ts", content: "export async function GET() { return Response.json({}); }\n" },
+      { path: "prisma/schema.prisma", content: 'generator client { provider = "prisma-client" }\n' },
+    ]);
+
+    expect(layoutViolations.some((v) => v.file === "app/api/pricing/route.ts" && v.rule === "no-root-app-dir")).toBe(true);
+    expect(layoutViolations.some((v) => v.file === "components/PriceCard.tsx" && v.rule === "no-root-source-dir")).toBe(true);
+    expect(layoutViolations.some((v) => v.file === "lib/pricing.ts" && v.rule === "no-root-source-dir")).toBe(true);
+    expect(layoutViolations.some((v) => v.file === "middleware.js" && v.rule === "no-legacy-middleware")).toBe(true);
+    expect(layoutViolations.some((v) => v.file === "src/app/api/pricing/route.ts")).toBe(false);
+    expect(layoutViolations.some((v) => v.file === "prisma/schema.prisma")).toBe(false);
+  });
 });

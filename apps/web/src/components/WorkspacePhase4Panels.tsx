@@ -104,6 +104,67 @@ export interface RunTracesResponse {
   usageEvents: UsageEventItem[];
 }
 
+export type TokenStreamSignal =
+  | { kind: "chunk"; role?: string; delta: string }
+  | { kind: "clear" };
+
+export class TokenStreamBus {
+  private readonly listeners = new Set<(evt: TokenStreamSignal) => void>();
+
+  subscribe(fn: (evt: TokenStreamSignal) => void): () => void {
+    this.listeners.add(fn);
+    return () => {
+      this.listeners.delete(fn);
+    };
+  }
+
+  pushChunk(role: string | undefined, delta: string): void {
+    for (const fn of this.listeners) fn({ kind: "chunk", role, delta });
+  }
+
+  clear(): void {
+    for (const fn of this.listeners) fn({ kind: "clear" });
+  }
+}
+
+export function LiveTokenStreamContainer({
+  bus,
+  activePhase,
+  isBuilding,
+}: {
+  bus: TokenStreamBus;
+  activePhase: string;
+  isBuilding: boolean;
+}) {
+  const [streamText, setStreamText] = useState("");
+  const [streamRole, setStreamRole] = useState("");
+
+  useEffect(() => {
+    return bus.subscribe((evt) => {
+      if (evt.kind === "clear") {
+        setStreamText("");
+        setStreamRole("");
+        return;
+      }
+      if (evt.role) setStreamRole(evt.role);
+      setStreamText((prev) => {
+        const combined = prev + evt.delta;
+        return combined.length > 8000 ? combined.slice(-8000) : combined;
+      });
+    });
+  }, [bus]);
+
+  return (
+    <LiveTokenStreamCard
+      streamText={streamText}
+      streamRole={streamRole}
+      activePhase={activePhase}
+      isBuilding={isBuilding}
+      onClear={() => setStreamText("")}
+    />
+  );
+}
+
 export function LiveTokenStreamCard({
   streamText,
   streamRole,

@@ -1,43 +1,50 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import {
   Activity,
-  AlertTriangle,
   ArrowLeft,
-  Check,
   CheckCircle2,
   Code2,
   Database,
   ExternalLink,
   Eye,
-  EyeOff,
   FileDiff,
   Github,
   HelpCircle,
-  ImagePlus,
-  KeyRound,
   Loader2,
-  Palette,
-  Plus,
-  RefreshCw,
   Rocket,
-  RotateCcw,
   Send,
-  ShieldCheck,
   Sparkles,
   Terminal,
-  Trash2,
-  Wand2,
-  X,
   XCircle,
 } from "lucide-react";
 import {
+  DbSetupDialog,
+  ExportGithubDialog,
+  RollbackConfirmDialog,
+  type EnvEntryItem,
+  type SupabaseOrgOption,
+  type SupabaseProjectOption,
+} from "@/components/WorkspaceDialogs";
+import {
+  ClarifyingQuestionsCard,
+  DbSetupBannerCard,
+  DestructiveConfirmCard,
+  PlanApprovalCard,
+  type HitlAppSpec,
+  type HitlAssetUpload,
+  type HitlClarifyingQuestion,
+  type HitlDesignPreferences,
+  type HitlPendingConfirmation,
+} from "@/components/WorkspaceHitlCards";
+import {
   ConversationMemoryCard,
   DiffAndCheckpointsPanel,
-  LiveTokenStreamCard,
+  LiveTokenStreamContainer,
+  TokenStreamBus,
   TracesAndTelemetryPanel,
   type ConversationTurnRecord,
   type GitCheckpointItem,
@@ -55,49 +62,12 @@ interface AuthStatus {
   supabaseConnected: boolean;
 }
 
-interface SupabaseProject {
-  id: string;
-  name: string;
-  region: string;
-}
-
-interface SupabaseOrg {
-  id: string;
-  name: string;
-}
-
-interface DesignPreferences {
-  themeMode?: "light" | "dark" | "system";
-  palettePreset?:
-    | "modern-slate"
-    | "midnight-amber"
-    | "ocean-blue"
-    | "emerald-forest"
-    | "rose-editorial"
-    | "custom";
-  styleMood?: "minimal" | "saas" | "editorial" | "playful" | "brutalist";
-  primaryColor?: string;
-  accentColor?: string;
-  backgroundColor?: string;
-}
-
-interface AssetUpload {
-  filename: string;
-  base64: string;
-  mimeType: string;
-}
-
-interface EnvEntry {
-  key: string;
-  value: string;
-}
-
 interface ProjectRecord {
   id: string;
   name: string;
   prompt: string;
   runId: string;
-  design?: DesignPreferences;
+  design?: HitlDesignPreferences;
   envKeys?: string[];
   assets?: string[];
   supabaseProjectId?: string;
@@ -117,46 +87,13 @@ interface RunEvent {
   message: string;
 }
 
-interface ClarifyingQuestion {
-  id: string;
-  question: string;
-  why: string;
-  type: "choice" | "text" | "secrets" | "design" | "asset";
-  options?: string[];
-  envKeys?: string[];
-  defaultValue?: string;
-}
-
-interface PendingConfirmation {
-  id: string;
-  action: string;
-  severity: "high" | "critical";
-  reason: string;
-  impactSummary: string;
-  requiredPhrase: string;
-  matchedSignals: string[];
-}
-
-interface AppSpec {
-  appName: string;
-  summary: string;
-  routes: string[];
-  apiRoutes: string[];
-  dbTables: string[];
-  prismaSchema: string;
-  storageBuckets: string[];
-  sqlMigration: string;
-  packages: string[];
-  implementationPlan: string[];
-}
-
 interface RunStateSnapshot {
   id: string;
   traceId?: string;
   phase: string;
   sandboxState?: string;
   envKeys?: string[];
-  design?: DesignPreferences;
+  design?: HitlDesignPreferences;
   assets?: string[];
   requireDbSetup?: boolean;
   dbSetupCompleted?: boolean;
@@ -164,9 +101,9 @@ interface RunStateSnapshot {
   pendingFollowUpMode?: boolean;
   migrationApplied?: boolean;
   migrationError?: string;
-  appSpec?: AppSpec;
-  clarifyingQuestions?: ClarifyingQuestion[];
-  pendingConfirmation?: PendingConfirmation;
+  appSpec?: HitlAppSpec;
+  clarifyingQuestions?: HitlClarifyingQuestion[];
+  pendingConfirmation?: HitlPendingConfirmation;
   conversationTurns?: ConversationTurnRecord[];
   previewUrl?: string;
   error?: string;
@@ -188,15 +125,6 @@ const WORKSPACE_TABS: Array<{ id: WorkspaceTabId; label: string }> = [
   { id: "diff", label: "Diff & Checkpoints" },
   { id: "traces", label: "Traces & Credits" },
 ];
-
-const PALETTE_PRESETS = [
-  { id: "modern-slate", label: "Modern Slate", swatches: ["#FFFFFF", "#0F172A", "#2563EB"] },
-  { id: "midnight-amber", label: "Midnight Amber", swatches: ["#08090B", "#0F1115", "#FFC900"] },
-  { id: "ocean-blue", label: "Ocean Blue", swatches: ["#F8FBFF", "#0284C7", "#0EA5E9"] },
-  { id: "emerald-forest", label: "Emerald", swatches: ["#F9FCFA", "#059669", "#10B981"] },
-  { id: "rose-editorial", label: "Rose Editorial", swatches: ["#FFF9FA", "#E11D48", "#FB7185"] },
-  { id: "custom", label: "Custom Hex", swatches: ["#111827", "#6366F1", "#EC4899"] },
-] as const;
 
 const PHASES = [
   "PREFLIGHT",
@@ -258,13 +186,16 @@ export default function WorkspacePage() {
   const [fileContent, setFileContent] = useState<string>("");
   const [actionError, setActionError] = useState<string | null>(null);
 
-  // Phase 4: Token streaming, Diff Viewer, Checkpoint Rollback, and Trace Telemetry
-  const [streamBuffer, setStreamBuffer] = useState("");
-  const [streamRole, setStreamRole] = useState("");
+  const tokenBus = useMemo(() => new TokenStreamBus(), []);
   const [checkpoints, setCheckpoints] = useState<GitCheckpointItem[]>([]);
   const [currentCheckpointHash, setCurrentCheckpointHash] = useState<string | undefined>(undefined);
   const [diffFromHash, setDiffFromHash] = useState("");
   const [diffToHash, setDiffToHash] = useState("");
+  const diffFromRef = useRef("");
+  const diffToRef = useRef("");
+  diffFromRef.current = diffFromHash;
+  diffToRef.current = diffToHash;
+
   const [diffData, setDiffData] = useState<RunDiffResponse | null>(null);
   const [loadingDiff, setLoadingDiff] = useState(false);
   const [rollbackCandidate, setRollbackCandidate] = useState<GitCheckpointItem | null>(null);
@@ -275,8 +206,8 @@ export default function WorkspacePage() {
   // DB Setup Popup state
   const [showDbModal, setShowDbModal] = useState(false);
   const [dbModalDismissed, setDbModalDismissed] = useState(false);
-  const [supaProjects, setSupaProjects] = useState<SupabaseProject[]>([]);
-  const [supaOrgs, setSupaOrgs] = useState<SupabaseOrg[]>([]);
+  const [supaProjects, setSupaProjects] = useState<SupabaseProjectOption[]>([]);
+  const [supaOrgs, setSupaOrgs] = useState<SupabaseOrgOption[]>([]);
   const [dbMode, setDbMode] = useState<"existing" | "new" | "custom">("existing");
   const [selectedSupaId, setSelectedSupaId] = useState("");
   const [selectedOrgId, setSelectedOrgId] = useState("");
@@ -285,18 +216,18 @@ export default function WorkspacePage() {
   const [showDbPassword, setShowDbPassword] = useState(false);
   const [customDatabaseUrl, setCustomDatabaseUrl] = useState("");
   const [customDirectUrl, setCustomDirectUrl] = useState("");
-  const [dbExtraEnvs, setDbExtraEnvs] = useState<EnvEntry[]>([]);
+  const [dbExtraEnvs, setDbExtraEnvs] = useState<EnvEntryItem[]>([]);
   const [submittingDb, setSubmittingDb] = useState(false);
   const [dbError, setDbError] = useState<string | null>(null);
 
-  // Clarifier HITL state (including brand studio controls)
+  // Clarifier HITL state
   const [confirmPhrase, setConfirmPhrase] = useState("");
   const [submittingConfirm, setSubmittingConfirm] = useState(false);
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [clarifyEnvVars, setClarifyEnvVars] = useState<Record<string, string>>({});
   const [revealedSecrets, setRevealedSecrets] = useState<Record<string, boolean>>({});
   const [clarifySiteName, setClarifySiteName] = useState("");
-  const [clarifyDesign, setClarifyDesign] = useState<DesignPreferences>({
+  const [clarifyDesign, setClarifyDesign] = useState<HitlDesignPreferences>({
     themeMode: "system",
     palettePreset: "modern-slate",
     styleMood: "minimal",
@@ -304,12 +235,12 @@ export default function WorkspacePage() {
     accentColor: "#2563EB",
     backgroundColor: "#FFFFFF",
   });
-  const [clarifyAssets, setClarifyAssets] = useState<AssetUpload[]>([]);
+  const [clarifyAssets, setClarifyAssets] = useState<HitlAssetUpload[]>([]);
   const [logoMode, setLogoMode] = useState<"auto" | "upload">("auto");
   const [submittingClarify, setSubmittingClarify] = useState(false);
 
   // Plan Mode + Iterate + Export states
-  const [editedPlan, setEditedPlan] = useState<AppSpec | null>(null);
+  const [editedPlan, setEditedPlan] = useState<HitlAppSpec | null>(null);
   const [planFeedback, setPlanFeedback] = useState("");
   const [submittingPlan, setSubmittingPlan] = useState(false);
   const [replanning, setReplanning] = useState(false);
@@ -323,9 +254,6 @@ export default function WorkspacePage() {
   const [publishing, setPublishing] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
 
-  const dbDialogRef = useRef<HTMLDialogElement>(null);
-  const exportDialogRef = useRef<HTMLDialogElement>(null);
-  const rollbackDialogRef = useRef<HTMLDialogElement>(null);
   const tabRefs = useRef<Record<WorkspaceTabId, HTMLButtonElement | null>>({
     preview: null,
     code: null,
@@ -334,12 +262,13 @@ export default function WorkspacePage() {
   });
   const sseRef = useRef<EventSource | null>(null);
 
+  // Use refs for diffFrom/diffTo defaults so this callback stays identity-stable and never restarts SSE
   const loadCheckpointsAndDiff = useCallback(
     async (runId: string, fromOverride?: string, toOverride?: string) => {
       setLoadingDiff(true);
       try {
-        const from = fromOverride ?? diffFromHash;
-        const to = toOverride ?? diffToHash;
+        const from = fromOverride !== undefined ? fromOverride : diffFromRef.current;
+        const to = toOverride !== undefined ? toOverride : diffToRef.current;
         const q = new URLSearchParams();
         if (from) q.set("from", from);
         if (to) q.set("to", to);
@@ -368,7 +297,7 @@ export default function WorkspacePage() {
         setLoadingDiff(false);
       }
     },
-    [diffFromHash, diffToHash],
+    [],
   );
 
   const loadTraces = useCallback(async (runId: string) => {
@@ -399,53 +328,56 @@ export default function WorkspacePage() {
     }
   }, []);
 
-  const syncRunState = useCallback(async (runId: string) => {
-    const res = await fetch(`${API_URL}/api/runs/${runId}`, { credentials: "include" });
-    if (!res.ok) return;
-    const snap = (await res.json()) as RunStateSnapshot;
-    setRunState(snap);
-    setCurrentPhase(snap.phase);
-    setPreviewUrl(snap.previewUrl ?? null);
-    if (snap.appSpec) setEditedPlan(snap.appSpec);
-    if (snap.design) {
-      setClarifyDesign((prev) => ({ ...prev, ...snap.design }));
-    }
-    if (snap.events && snap.events.length > 0) {
-      setEvents((prev) => mergeEventsDedup(prev, snap.events!));
-    }
+  const syncRunState = useCallback(
+    async (runId: string) => {
+      const res = await fetch(`${API_URL}/api/runs/${runId}`, { credentials: "include" });
+      if (!res.ok) return;
+      const snap = (await res.json()) as RunStateSnapshot;
+      setRunState(snap);
+      setCurrentPhase(snap.phase);
+      setPreviewUrl(snap.previewUrl ?? null);
+      if (snap.appSpec) setEditedPlan(snap.appSpec);
+      if (snap.design) {
+        setClarifyDesign((prev) => ({ ...prev, ...snap.design }));
+      }
+      if (snap.events && snap.events.length > 0) {
+        setEvents((prev) => mergeEventsDedup(prev, snap.events!));
+      }
 
-    if (snap.phase === "AWAITING_DB_SETUP") {
-      setDbModalDismissed(false);
-    } else {
-      setShowDbModal(false);
-    }
+      if (snap.phase === "AWAITING_DB_SETUP") {
+        setDbModalDismissed(false);
+      } else {
+        setShowDbModal(false);
+      }
 
-    if (snap.clarifyingQuestions) {
-      setAnswers((prev) => {
-        const next = { ...prev };
-        for (const q of snap.clarifyingQuestions!) {
-          if (!next[q.id] && (q.defaultValue || q.options?.[0])) {
-            next[q.id] = q.defaultValue ?? q.options?.[0] ?? "";
+      if (snap.clarifyingQuestions) {
+        setAnswers((prev) => {
+          const next = { ...prev };
+          for (const q of snap.clarifyingQuestions!) {
+            if (!next[q.id] && (q.defaultValue || q.options?.[0])) {
+              next[q.id] = q.defaultValue ?? q.options?.[0] ?? "";
+            }
+            if (q.id === "site_name" && q.defaultValue) {
+              setClarifySiteName((cur) => cur || q.defaultValue || "");
+            }
           }
-          if (q.id === "site_name" && q.defaultValue) {
-            setClarifySiteName((cur) => cur || q.defaultValue || "");
-          }
-        }
-        return next;
-      });
-    }
+          return next;
+        });
+      }
 
-    if (snap.phase === "READY" || snap.snapshot) {
-      fetch(`${API_URL}/api/runs/${runId}/files`, { credentials: "include" })
-        .then((r) => (r.ok ? r.json() : { files: [] }))
-        .then((fRes: { files?: string[] }) => setFiles(fRes.files ?? []))
-        .catch(() => {});
-      void loadCheckpointsAndDiff(runId);
-    }
-    if (snap.phase === "READY" || snap.phase === "FAILED") {
-      void loadTraces(runId);
-    }
-  }, [loadCheckpointsAndDiff, loadTraces]);
+      if (snap.phase === "READY" || snap.snapshot) {
+        fetch(`${API_URL}/api/runs/${runId}/files`, { credentials: "include" })
+          .then((r) => (r.ok ? r.json() : { files: [] }))
+          .then((fRes: { files?: string[] }) => setFiles(fRes.files ?? []))
+          .catch(() => {});
+        void loadCheckpointsAndDiff(runId);
+      }
+      if (snap.phase === "READY" || snap.phase === "FAILED") {
+        void loadTraces(runId);
+      }
+    },
+    [loadCheckpointsAndDiff, loadTraces],
+  );
 
   const openRunEventStream = useCallback(
     (runId: string) => {
@@ -458,8 +390,11 @@ export default function WorkspacePage() {
       const onEvt = (e: MessageEvent) => {
         const parsed = JSON.parse(e.data) as RunEvent;
         setCurrentPhase((prevPhase) => {
-          if (prevPhase !== parsed.phase && ["PLAN", "GENERATE_CODE", "REPAIR"].includes(parsed.phase)) {
-            setStreamBuffer("");
+          if (
+            prevPhase !== parsed.phase &&
+            ["PLAN", "GENERATE_CODE", "REPAIR"].includes(parsed.phase)
+          ) {
+            tokenBus.clear();
           }
           return parsed.phase;
         });
@@ -475,12 +410,8 @@ export default function WorkspacePage() {
             role?: string;
             delta?: string;
           };
-          if (chunk.role) setStreamRole(chunk.role);
           if (chunk.delta) {
-            setStreamBuffer((prev) => {
-              const combined = prev + chunk.delta;
-              return combined.length > 8000 ? combined.slice(-8000) : combined;
-            });
+            tokenBus.pushChunk(chunk.role, chunk.delta);
           }
         } catch {
           // Ignore malformed token chunk
@@ -514,7 +445,7 @@ export default function WorkspacePage() {
         es.close();
       };
     },
-    [syncRunState],
+    [syncRunState, tokenBus],
   );
 
   // Auth + Supabase projects load
@@ -530,7 +461,7 @@ export default function WorkspacePage() {
         if (data.supabaseConnected) {
           fetch(`${API_URL}/api/supabase/projects`, { credentials: "include" })
             .then((r) => r.json())
-            .then((res: { projects?: SupabaseProject[] }) => {
+            .then((res: { projects?: SupabaseProjectOption[] }) => {
               const list = res.projects ?? [];
               setSupaProjects(list);
               if (list[0]) {
@@ -544,7 +475,7 @@ export default function WorkspacePage() {
 
           fetch(`${API_URL}/api/supabase/orgs`, { credentials: "include" })
             .then((r) => r.json())
-            .then((res: { orgs?: SupabaseOrg[] }) => {
+            .then((res: { orgs?: SupabaseOrgOption[] }) => {
               const list = res.orgs ?? [];
               setSupaOrgs(list);
               if (list[0]) setSelectedOrgId((prev) => prev || list[0]!.id);
@@ -557,8 +488,9 @@ export default function WorkspacePage() {
       .catch(() => router.replace("/"));
   }, [router]);
 
-  // Project + Run state + SSE subscription
+  // Project + Run state + SSE subscription (runs once per projectId)
   useEffect(() => {
+    let active = true;
     fetch(`${API_URL}/api/projects/${params.projectId}`, { credentials: "include" })
       .then((r) => {
         if (r.status === 401) {
@@ -568,7 +500,7 @@ export default function WorkspacePage() {
         return r.json();
       })
       .then((res: { project?: ProjectRecord } | null) => {
-        if (!res?.project) return;
+        if (!active || !res?.project) return;
         const proj = res.project;
         setProject(proj);
         setExportRepoName(
@@ -583,38 +515,16 @@ export default function WorkspacePage() {
       .catch(() => {});
 
     return () => {
+      active = false;
       sseRef.current?.close();
     };
   }, [params.projectId, router, syncRunState, openRunEventStream]);
 
-  // Auto-open DB modal when entering AWAITING_DB_SETUP unless minimized
   useEffect(() => {
     if (currentPhase === "AWAITING_DB_SETUP" && !dbModalDismissed) {
       setShowDbModal(true);
     }
   }, [currentPhase, dbModalDismissed]);
-
-  // Sync native <dialog> elements cleanly
-  useEffect(() => {
-    const dialog = dbDialogRef.current;
-    if (!dialog) return;
-    if (showDbModal && !dialog.open) dialog.showModal();
-    if (!showDbModal && dialog.open) dialog.close();
-  }, [showDbModal]);
-
-  useEffect(() => {
-    const dialog = exportDialogRef.current;
-    if (!dialog) return;
-    if (showExportModal && !dialog.open) dialog.showModal();
-    if (!showExportModal && dialog.open) dialog.close();
-  }, [showExportModal]);
-
-  useEffect(() => {
-    const dialog = rollbackDialogRef.current;
-    if (!dialog) return;
-    if (rollbackCandidate && !dialog.open) dialog.showModal();
-    if (!rollbackCandidate && dialog.open) dialog.close();
-  }, [rollbackCandidate]);
 
   async function handleConfirmRollback() {
     if (!project || !rollbackCandidate) return;
@@ -711,7 +621,10 @@ export default function WorkspacePage() {
             db_pass: effectivePassword,
           }),
         });
-        const supaJson = (await supaRes.json()) as { project?: SupabaseProject; error?: string };
+        const supaJson = (await supaRes.json()) as {
+          project?: SupabaseProjectOption;
+          error?: string;
+        };
         if (!supaRes.ok || !supaJson.project) {
           setDbError(supaJson.error ?? "Failed to create Supabase project.");
           return;
@@ -780,7 +693,7 @@ export default function WorkspacePage() {
         return;
       }
       setConfirmPhrase("");
-      openRunEventStream(project.runId);
+      if (confirmed) openRunEventStream(project.runId);
       await syncRunState(project.runId);
     } catch {
       setActionError("Network error while confirming operation.");
@@ -907,7 +820,7 @@ export default function WorkspacePage() {
         setActionError(data.error ?? "Failed to approve plan");
         return;
       }
-      openRunEventStream(project.runId);
+      if (approved) openRunEventStream(project.runId);
       await syncRunState(project.runId);
     } catch {
       setActionError("Network error while approving plan.");
@@ -959,8 +872,7 @@ export default function WorkspacePage() {
         return;
       }
       setFollowUpPrompt("");
-      setStreamBuffer("");
-      setStreamRole("");
+      tokenBus.clear();
       setPreviewUrl(null);
       setAnswers({});
       setClarifyEnvVars({});
@@ -1193,7 +1105,6 @@ export default function WorkspacePage() {
 
       {/* Main Split Body */}
       <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 min-h-0">
-        {/* Left: Progress, Human-in-the-Loop Cards, Log Stream, Follow-Up Chat */}
         <aside className="lg:col-span-4 border-r border-[#1B1E24] flex flex-col min-h-0 bg-[#08090B]">
           {/* Phase Stepper */}
           <div className="p-4 border-b border-[#1B1E24] space-y-2">
@@ -1222,7 +1133,6 @@ export default function WorkspacePage() {
             </div>
           </div>
 
-          {/* Conversation Turn Memory */}
           <ConversationMemoryCard turns={runState?.conversationTurns ?? []} />
 
           {actionError && (
@@ -1236,569 +1146,81 @@ export default function WorkspacePage() {
 
           {/* Scrollable HITL Panel + Live Logs */}
           <div className="flex-1 overflow-y-auto p-4 space-y-3 font-mono text-xs">
-            {/* Inline DB Setup Banner if popup minimized */}
             {currentPhase === "AWAITING_DB_SETUP" && (
-              <div className="rounded-xl border border-[#FFC900]/45 bg-[#0F1115] p-4 space-y-3 font-sans">
-                <div className="flex items-start gap-2.5">
-                  <Database className="w-4 h-4 text-[#FFC900] shrink-0 mt-0.5" />
-                  <div>
-                    <p className="text-xs font-semibold text-[#F5F3EF]">
-                      Step 1: Connect Database &amp; Secrets
-                    </p>
-                    <p className="text-xs text-neutral-400 mt-1">
-                      Select a Supabase project + enter your DB password (encrypted at rest via
-                      AES-256-GCM), paste custom Postgres credentials, or skip DB.
-                    </p>
-                  </div>
-                </div>
-                <div className="flex gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setDbModalDismissed(false);
-                      setShowDbModal(true);
-                    }}
-                    className="flex-1 py-2 px-3 rounded-lg bg-[#FFC900] text-[#08090B] text-xs font-semibold hover:brightness-110 transition"
-                  >
-                    Open Database Popup
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleDbSetupSubmit(true)}
-                    disabled={submittingDb}
-                    className="py-2 px-3 rounded-lg border border-[#1B1E24] bg-[#08090B] text-xs text-neutral-300 hover:text-white transition"
-                  >
-                    Skip DB
-                  </button>
-                </div>
-              </div>
+              <DbSetupBannerCard
+                submittingDb={submittingDb}
+                onOpenPopup={() => {
+                  setDbModalDismissed(false);
+                  setShowDbModal(true);
+                }}
+                onSkipDb={() => void handleDbSetupSubmit(true)}
+              />
             )}
 
-            {/* Safety Confirmation Card */}
             {currentPhase === "AWAITING_CONFIRMATION" && runState?.pendingConfirmation && (
-              <div className="rounded-xl border border-rose-500/50 bg-[#0F1115] p-4 space-y-3 font-sans">
-                <div className="flex items-start gap-2">
-                  <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
-                  <div>
-                    <p className="text-xs font-semibold text-rose-300">
-                      Destructive Action Requires Explicit Confirmation
-                    </p>
-                    <p className="text-xs text-neutral-300 mt-1">
-                      {runState.pendingConfirmation.impactSummary}
-                    </p>
-                  </div>
-                </div>
-                <div className="text-[11px] text-neutral-400">
-                  Type{" "}
-                  <code className="text-[#FFC900]">
-                    {runState.pendingConfirmation.requiredPhrase}
-                  </code>{" "}
-                  to proceed:
-                </div>
-                <input
-                  type="text"
-                  value={confirmPhrase}
-                  onChange={(e) => setConfirmPhrase(e.target.value)}
-                  placeholder={runState.pendingConfirmation.requiredPhrase}
-                  className="w-full px-3 py-2 rounded-lg border border-[#1B1E24] bg-[#08090B] text-xs text-[#F5F3EF] focus:outline-none focus:border-rose-400"
-                />
-                <div className="flex gap-2">
-                  <button
-                    type="button"
-                    disabled={submittingConfirm}
-                    onClick={() => handleConfirm(true)}
-                    className="flex-1 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-xs font-semibold text-white disabled:opacity-50"
-                  >
-                    Confirm &amp; Execute
-                  </button>
-                  <button
-                    type="button"
-                    disabled={submittingConfirm}
-                    onClick={() => handleConfirm(false)}
-                    className="px-3 py-2 rounded-lg border border-[#1B1E24] text-xs text-neutral-300 hover:text-white"
-                  >
-                    Cancel
-                  </button>
-                </div>
-              </div>
+              <DestructiveConfirmCard
+                confirmation={runState.pendingConfirmation}
+                confirmPhrase={confirmPhrase}
+                submittingConfirm={submittingConfirm}
+                onChangePhrase={setConfirmPhrase}
+                onConfirm={(confirmed) => void handleConfirm(confirmed)}
+              />
             )}
 
-            {/* Dynamic Brand & Domain Clarifying Questions Card */}
             {currentPhase === "AWAITING_CLARIFICATION" && runState?.clarifyingQuestions && (
-              <form
+              <ClarifyingQuestionsCard
+                pendingFollowUpMode={Boolean(runState.pendingFollowUpMode)}
+                questions={runState.clarifyingQuestions}
+                answers={answers}
+                clarifySiteName={clarifySiteName}
+                clarifyDesign={clarifyDesign}
+                clarifyAssets={clarifyAssets}
+                logoMode={logoMode}
+                clarifyEnvVars={clarifyEnvVars}
+                revealedSecrets={revealedSecrets}
+                submittingClarify={submittingClarify}
                 onSubmit={handleClarifySubmit}
-                className="rounded-xl border border-[#FFC900]/45 bg-[#0F1115] p-4 space-y-4 font-sans"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 text-xs font-semibold text-[#FFC900]">
-                    <HelpCircle className="w-4 h-4 shrink-0" />
-                    <span>
-                      {runState.pendingFollowUpMode
-                        ? "Follow-Up Clarifications"
-                        : "Brand & Feature Questions"}
-                    </span>
-                  </div>
-                  <span className="text-[11px] text-neutral-400">
-                    {runState.clarifyingQuestions.length} question(s)
-                  </span>
-                </div>
-
-                {runState.clarifyingQuestions.map((q) => (
-                  <div key={q.id} className="space-y-2 border-t border-[#1B1E24] pt-3 first:border-t-0 first:pt-0">
-                    <label className="block text-xs font-semibold text-[#F5F3EF]">
-                      {q.question}
-                    </label>
-                    <p className="text-[11px] text-neutral-400 leading-relaxed">{q.why}</p>
-
-                    {/* Site Name input */}
-                    {q.id === "site_name" && (
-                      <input
-                        type="text"
-                        value={clarifySiteName}
-                        onChange={(e) => {
-                          setClarifySiteName(e.target.value);
-                          setAnswers((prev) => ({ ...prev, [q.id]: e.target.value }));
-                        }}
-                        placeholder={q.defaultValue || "e.g. Acme Studio"}
-                        className="w-full px-3 py-2 rounded-lg border border-[#1B1E24] bg-[#08090B] text-xs text-[#F5F3EF] focus:outline-none focus:border-[#FFC900]"
-                      />
-                    )}
-
-                    {/* Interactive Design / Colors / Theme Studio */}
-                    {q.type === "design" && (
-                      <div className="space-y-3 rounded-lg border border-[#1B1E24] bg-[#08090B] p-3">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-[11px] text-neutral-400 flex items-center gap-1">
-                            <Palette className="w-3.5 h-3.5 text-[#FFC900]" />
-                            Theme Mode
-                          </span>
-                          <div className="flex gap-1">
-                            {(["system", "light", "dark"] as const).map((m) => (
-                              <button
-                                key={m}
-                                type="button"
-                                onClick={() =>
-                                  setClarifyDesign((prev) => ({ ...prev, themeMode: m }))
-                                }
-                                className={`px-2 py-1 rounded text-[11px] capitalize border ${
-                                  clarifyDesign.themeMode === m
-                                    ? "border-[#FFC900] bg-[#FFC900]/15 text-[#FFC900]"
-                                    : "border-[#1B1E24] text-neutral-400 hover:text-white"
-                                }`}
-                              >
-                                {m}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-
-                        <div className="space-y-1.5">
-                          <span className="text-[11px] text-neutral-400 block">Color Palette</span>
-                          <div className="grid grid-cols-2 gap-1.5">
-                            {PALETTE_PRESETS.map((preset) => (
-                              <button
-                                key={preset.id}
-                                type="button"
-                                onClick={() =>
-                                  setClarifyDesign((prev) => ({
-                                    ...prev,
-                                    palettePreset: preset.id,
-                                  }))
-                                }
-                                className={`flex items-center gap-2 px-2.5 py-1.5 rounded-lg border text-left text-[11px] ${
-                                  clarifyDesign.palettePreset === preset.id
-                                    ? "border-[#FFC900] bg-[#FFC900]/10 text-[#F5F3EF]"
-                                    : "border-[#1B1E24] bg-[#0F1115] text-neutral-300 hover:border-neutral-700"
-                                }`}
-                              >
-                                <span className="flex -space-x-1 shrink-0">
-                                  {preset.swatches.map((hex) => (
-                                    <span
-                                      key={hex}
-                                      className="w-3 h-3 rounded-full border border-black/40"
-                                      style={{ backgroundColor: hex }}
-                                    />
-                                  ))}
-                                </span>
-                                <span className="truncate">{preset.label}</span>
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-
-                        {clarifyDesign.palettePreset === "custom" && (
-                          <div className="grid grid-cols-3 gap-2 pt-1">
-                            {(
-                              [
-                                { label: "Primary", key: "primaryColor" },
-                                { label: "Accent", key: "accentColor" },
-                                { label: "Background", key: "backgroundColor" },
-                              ] as const
-                            ).map((c) => (
-                              <label
-                                key={c.key}
-                                className="flex items-center gap-1.5 text-[10px] text-neutral-300 bg-[#0F1115] border border-[#1B1E24] rounded px-2 py-1"
-                              >
-                                <input
-                                  type="color"
-                                  value={clarifyDesign[c.key] ?? "#2563EB"}
-                                  onChange={(e) =>
-                                    setClarifyDesign((prev) => ({
-                                      ...prev,
-                                      [c.key]: e.target.value,
-                                    }))
-                                  }
-                                  className="w-4 h-4 bg-transparent border-0 cursor-pointer"
-                                />
-                                <span>{c.label}</span>
-                              </label>
-                            ))}
-                          </div>
-                        )}
-
-                        <div className="space-y-1.5">
-                          <span className="text-[11px] text-neutral-400 block">Visual Style</span>
-                          <div className="flex flex-wrap gap-1.5">
-                            {(
-                              ["minimal", "saas", "editorial", "playful", "brutalist"] as const
-                            ).map((mood) => (
-                              <button
-                                key={mood}
-                                type="button"
-                                onClick={() =>
-                                  setClarifyDesign((prev) => ({ ...prev, styleMood: mood }))
-                                }
-                                className={`px-2.5 py-1 rounded text-[11px] capitalize border ${
-                                  clarifyDesign.styleMood === mood
-                                    ? "border-[#FFC900] bg-[#FFC900]/15 text-[#FFC900]"
-                                    : "border-[#1B1E24] text-neutral-400 hover:text-white"
-                                }`}
-                              >
-                                {mood}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Brand Logo Upload or Auto-Generate SVG */}
-                    {q.type === "asset" && (
-                      <div className="space-y-2 rounded-lg border border-[#1B1E24] bg-[#08090B] p-3">
-                        <div className="grid grid-cols-2 gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setLogoMode("auto");
-                              setAnswers((prev) => ({
-                                ...prev,
-                                [q.id]: "auto-generate-svg",
-                              }));
-                            }}
-                            className={`px-2.5 py-2 rounded-lg border text-[11px] flex items-center justify-center gap-1.5 ${
-                              logoMode === "auto"
-                                ? "border-[#FFC900] bg-[#FFC900]/15 text-[#FFC900]"
-                                : "border-[#1B1E24] text-neutral-300"
-                            }`}
-                          >
-                            <Sparkles className="w-3.5 h-3.5" />
-                            Auto-create SVG
-                          </button>
-
-                          <label
-                            className={`px-2.5 py-2 rounded-lg border text-[11px] flex items-center justify-center gap-1.5 cursor-pointer ${
-                              logoMode === "upload"
-                                ? "border-[#FFC900] bg-[#FFC900]/15 text-[#FFC900]"
-                                : "border-[#1B1E24] text-neutral-300 hover:border-neutral-600"
-                            }`}
-                          >
-                            <ImagePlus className="w-3.5 h-3.5" />
-                            Upload Logo
-                            <input
-                              type="file"
-                              accept="image/*,.svg"
-                              className="sr-only"
-                              onChange={(e) => handleLogoUpload(e.target.files)}
-                            />
-                          </label>
-                        </div>
-
-                        {logoMode === "upload" && clarifyAssets[0] && (
-                          <div className="flex items-center justify-between gap-2 text-[11px] text-neutral-300 bg-[#0F1115] px-2.5 py-1.5 rounded border border-[#1B1E24]">
-                            <span className="truncate">{clarifyAssets[0].filename} ready</span>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setClarifyAssets([]);
-                                setLogoMode("auto");
-                              }}
-                              className="text-neutral-400 hover:text-white"
-                            >
-                              <X className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    )}
-
-                    {/* Domain Choice Buttons (e.g. RBAC vs Normal Auth) */}
-                    {q.type === "choice" && q.options && (
-                      <div className="space-y-1.5">
-                        {q.options.map((opt) => (
-                          <button
-                            key={opt}
-                            type="button"
-                            onClick={() => setAnswers((prev) => ({ ...prev, [q.id]: opt }))}
-                            className={`w-full text-left px-3 py-2 rounded-lg border text-xs flex items-center justify-between gap-2 transition ${
-                              answers[q.id] === opt
-                                ? "border-[#FFC900] bg-[#FFC900]/15 text-[#FFC900]"
-                                : "border-[#1B1E24] bg-[#08090B] text-neutral-300 hover:border-neutral-600"
-                            }`}
-                          >
-                            <span>{opt}</span>
-                            {answers[q.id] === opt && <Check className="w-3.5 h-3.5 shrink-0" />}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-
-                    {/* Generic Free Text */}
-                    {q.type === "text" && q.id !== "site_name" && (
-                      <input
-                        type="text"
-                        value={answers[q.id] ?? ""}
-                        onChange={(e) =>
-                          setAnswers((prev) => ({ ...prev, [q.id]: e.target.value }))
-                        }
-                        placeholder={q.defaultValue ?? "Your answer..."}
-                        className="w-full px-3 py-2 rounded-lg border border-[#1B1E24] bg-[#08090B] text-xs text-[#F5F3EF] focus:outline-none focus:border-[#FFC900]"
-                      />
-                    )}
-
-                    {/* Secret Keys */}
-                    {q.type === "secrets" &&
-                      (q.envKeys ?? []).map((envKey) => {
-                        const revealed = Boolean(revealedSecrets[envKey]);
-                        return (
-                          <div key={envKey} className="space-y-1">
-                            <span className="text-[11px] font-mono text-neutral-300 flex items-center gap-1">
-                              <KeyRound className="w-3 h-3 text-[#FFC900]" />
-                              {envKey}
-                            </span>
-                            <div className="relative flex items-center">
-                              <input
-                                type={revealed ? "text" : "password"}
-                                autoComplete="new-password"
-                                value={clarifyEnvVars[envKey] ?? ""}
-                                onChange={(e) => {
-                                  const val = e.target.value;
-                                  setClarifyEnvVars((prev) => ({ ...prev, [envKey]: val }));
-                                  setAnswers((prev) => ({ ...prev, [q.id]: "provided" }));
-                                }}
-                                placeholder={`Enter ${envKey}`}
-                                className="w-full pl-3 pr-9 py-2 rounded-lg border border-[#1B1E24] bg-[#08090B] text-xs font-mono text-[#F5F3EF] focus:outline-none focus:border-[#FFC900]"
-                              />
-                              <button
-                                type="button"
-                                aria-pressed={revealed}
-                                aria-label={revealed ? `Hide ${envKey}` : `Show ${envKey}`}
-                                onClick={() =>
-                                  setRevealedSecrets((prev) => ({
-                                    ...prev,
-                                    [envKey]: !prev[envKey],
-                                  }))
-                                }
-                                className="absolute right-2.5 text-neutral-400 hover:text-white"
-                              >
-                                {revealed ? (
-                                  <EyeOff className="w-3.5 h-3.5" />
-                                ) : (
-                                  <Eye className="w-3.5 h-3.5" />
-                                )}
-                              </button>
-                            </div>
-                          </div>
-                        );
-                      })}
-                  </div>
-                ))}
-
-                <button
-                  type="submit"
-                  disabled={submittingClarify}
-                  className="w-full py-2.5 rounded-lg bg-[#FFC900] text-[#08090B] text-xs font-semibold hover:brightness-110 disabled:opacity-50 transition"
-                >
-                  {submittingClarify ? "Planning Architecture..." : "Continue to Plan →"}
-                </button>
-              </form>
+                onChangeAnswer={(qId, val) => setAnswers((prev) => ({ ...prev, [qId]: val }))}
+                onChangeSiteName={setClarifySiteName}
+                onChangeDesign={setClarifyDesign}
+                onChangeLogoMode={setLogoMode}
+                onLogoUpload={handleLogoUpload}
+                onClearAssets={() => {
+                  setClarifyAssets([]);
+                  setLogoMode("auto");
+                }}
+                onChangeEnvVar={(envKey, val) =>
+                  setClarifyEnvVars((prev) => ({ ...prev, [envKey]: val }))
+                }
+                onToggleRevealSecret={(envKey) =>
+                  setRevealedSecrets((prev) => ({ ...prev, [envKey]: !prev[envKey] }))
+                }
+              />
             )}
 
-            {/* Plan Mode Review & Approval Card */}
             {currentPhase === "AWAITING_PLAN_APPROVAL" && editedPlan && (
-              <div className="rounded-xl border border-[#FFC900]/50 bg-[#0F1115] p-4 space-y-3 font-sans">
-                <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <p className="text-xs font-semibold text-[#FFC900]">
-                      {runState?.pendingFollowUpMode
-                        ? "Plan Mode: Review Change Plan"
-                        : "Plan Mode: Review Architecture Plan"}
-                    </p>
-                    <p className="text-[11px] text-neutral-400 mt-0.5">
-                      {runState?.pendingFollowUpPrompt
-                        ? `Request: "${runState.pendingFollowUpPrompt}"`
-                        : "Inspect routes, Prisma models, and steps before code generation."}
-                    </p>
-                  </div>
-                  <span className="text-[10px] px-2 py-0.5 rounded bg-[#FFC900]/15 text-[#FFC900] border border-[#FFC900]/30 shrink-0">
-                    {editedPlan.appName}
-                  </span>
-                </div>
-
-                <p className="text-xs text-neutral-200 leading-relaxed">{editedPlan.summary}</p>
-
-                {editedPlan.implementationPlan.length > 0 && (
-                  <div className="space-y-1">
-                    <span className="text-[11px] font-medium text-neutral-400">
-                      Implementation Steps (one per line)
-                    </span>
-                    <textarea
-                      rows={Math.min(7, Math.max(3, editedPlan.implementationPlan.length))}
-                      value={editedPlan.implementationPlan.join("\n")}
-                      onChange={(e) =>
-                        setEditedPlan((prev) =>
-                          prev
-                            ? {
-                                ...prev,
-                                implementationPlan: e.target.value
-                                  .split("\n")
-                                  .map((s) => s.trim())
-                                  .filter(Boolean),
-                              }
-                            : prev,
-                        )
-                      }
-                      className="w-full px-2.5 py-2 rounded-lg border border-[#1B1E24] bg-[#08090B] text-[11px] text-[#F5F3EF] leading-relaxed focus:outline-none focus:border-[#FFC900]"
-                    />
-                  </div>
-                )}
-
-                <div className="grid grid-cols-2 gap-2 text-[11px]">
-                  <div className="space-y-1">
-                    <span className="text-neutral-400">Pages / Routes</span>
-                    <input
-                      type="text"
-                      value={editedPlan.routes.join(", ")}
-                      onChange={(e) =>
-                        setEditedPlan((prev) =>
-                          prev
-                            ? {
-                                ...prev,
-                                routes: e.target.value
-                                  .split(",")
-                                  .map((s) => s.trim())
-                                  .filter(Boolean),
-                              }
-                            : prev,
-                        )
-                      }
-                      className="w-full px-2 py-1.5 rounded border border-[#1B1E24] bg-[#08090B] text-[11px] font-mono text-[#F5F3EF]"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <span className="text-neutral-400">DB Models</span>
-                    <input
-                      type="text"
-                      value={editedPlan.dbTables.join(", ")}
-                      onChange={(e) =>
-                        setEditedPlan((prev) =>
-                          prev
-                            ? {
-                                ...prev,
-                                dbTables: e.target.value
-                                  .split(",")
-                                  .map((s) => s.trim())
-                                  .filter(Boolean),
-                              }
-                            : prev,
-                        )
-                      }
-                      className="w-full px-2 py-1.5 rounded border border-[#1B1E24] bg-[#08090B] text-[11px] font-mono text-[#F5F3EF]"
-                    />
-                  </div>
-                </div>
-
-                {editedPlan.prismaSchema.trim() && (
-                  <details className="rounded-lg border border-[#1B1E24] bg-[#08090B] p-2">
-                    <summary className="text-[11px] text-neutral-300 cursor-pointer select-none">
-                      Edit Prisma 7 Schema
-                    </summary>
-                    <textarea
-                      rows={8}
-                      value={editedPlan.prismaSchema}
-                      onChange={(e) =>
-                        setEditedPlan((prev) =>
-                          prev ? { ...prev, prismaSchema: e.target.value } : prev,
-                        )
-                      }
-                      className="mt-2 w-full px-2 py-1.5 rounded border border-[#1B1E24] bg-[#0F1115] text-[11px] font-mono text-[#F5F3EF]"
-                    />
-                  </details>
-                )}
-
-                <form onSubmit={handleReplan} className="flex gap-1.5 pt-1">
-                  <input
-                    type="text"
-                    value={planFeedback}
-                    onChange={(e) => setPlanFeedback(e.target.value)}
-                    placeholder="Request change to plan (e.g. add admin role)"
-                    className="flex-1 px-2.5 py-1.5 rounded-lg border border-[#1B1E24] bg-[#08090B] text-[11px] text-[#F5F3EF] focus:outline-none focus:border-[#FFC900]"
-                  />
-                  <button
-                    type="submit"
-                    disabled={replanning || !planFeedback.trim()}
-                    className="px-2.5 py-1.5 rounded-lg border border-[#1B1E24] bg-[#08090B] hover:border-[#FFC900] text-[11px] text-neutral-200 disabled:opacity-40"
-                  >
-                    {replanning ? "Revising..." : "Revise"}
-                  </button>
-                </form>
-
-                <div className="flex gap-2 pt-1">
-                  <button
-                    type="button"
-                    disabled={submittingPlan || replanning}
-                    onClick={() => handleApprovePlan(true)}
-                    className="flex-1 py-2.5 rounded-lg bg-[#FFC900] text-[#08090B] text-xs font-semibold hover:brightness-110 disabled:opacity-50 transition"
-                  >
-                    {submittingPlan
-                      ? "Starting..."
-                      : runState?.pendingFollowUpMode
-                        ? "Approve & Apply Changes →"
-                        : "Approve & Build App →"}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={submittingPlan}
-                    onClick={() => handleApprovePlan(false)}
-                    className="px-3 py-2 rounded-lg border border-[#1B1E24] text-xs text-neutral-400 hover:text-white"
-                  >
-                    Cancel
-                  </button>
-                </div>
-              </div>
+              <PlanApprovalCard
+                pendingFollowUpMode={Boolean(runState?.pendingFollowUpMode)}
+                pendingFollowUpPrompt={runState?.pendingFollowUpPrompt}
+                editedPlan={editedPlan}
+                planFeedback={planFeedback}
+                replanning={replanning}
+                submittingPlan={submittingPlan}
+                onChangePlan={setEditedPlan}
+                onChangeFeedback={setPlanFeedback}
+                onReplan={handleReplan}
+                onApprove={(approved) => void handleApprovePlan(approved)}
+              />
             )}
 
-            {/* Live Token / Diff Output Stream */}
-            <LiveTokenStreamCard
-              streamText={streamBuffer}
-              streamRole={streamRole}
+            <LiveTokenStreamContainer
+              bus={tokenBus}
               activePhase={currentPhase}
               isBuilding={isActiveBuild}
-              onClear={() => setStreamBuffer("")}
             />
 
-            {/* Live Stream Logs */}
-            {events.map((evt, idx) => (
-              <div key={idx} className="leading-relaxed">
+            {events.map((evt) => (
+              <div key={eventKey(evt)} className="leading-relaxed">
                 <span className="text-neutral-600 mr-1.5">
                   [{new Date(evt.timestamp).toLocaleTimeString()}]
                 </span>
@@ -2106,557 +1528,73 @@ export default function WorkspacePage() {
         </section>
       </div>
 
-      {/* Native Database & Secrets Setup Popup (<dialog>) */}
-      <dialog
-        ref={dbDialogRef}
-        aria-labelledby="db-setup-modal-title"
-        onCancel={() => {
+      <DbSetupDialog
+        open={showDbModal}
+        apiUrl={API_URL}
+        projectId={params.projectId}
+        supabaseConnected={Boolean(auth?.supabaseConnected)}
+        supaProjects={supaProjects}
+        supaOrgs={supaOrgs}
+        dbMode={dbMode}
+        selectedSupaId={selectedSupaId}
+        selectedOrgId={selectedOrgId}
+        newSupaName={newSupaName}
+        dbPassword={dbPassword}
+        showDbPassword={showDbPassword}
+        customDatabaseUrl={customDatabaseUrl}
+        customDirectUrl={customDirectUrl}
+        dbExtraEnvs={dbExtraEnvs}
+        submittingDb={submittingDb}
+        dbError={dbError}
+        onMinimize={() => {
           setShowDbModal(false);
           setDbModalDismissed(true);
         }}
-      >
-        <div className="w-[min(92vw,38rem)] rounded-2xl border border-[#1B1E24] bg-[#0F1115] p-6 space-y-5 shadow-2xl">
-          <div className="flex items-start justify-between gap-4">
-            <div className="space-y-1">
-              <div className="flex items-center gap-2">
-                <Database className="w-4 h-4 text-[#FFC900]" />
-                <h1 id="db-setup-modal-title" className="text-base font-semibold text-[#F5F3EF]">
-                  Database &amp; Encrypted Secrets Setup
-                </h1>
-              </div>
-              <p className="text-xs text-neutral-400 leading-relaxed">
-                Your app keeps all database queries server-side via Prisma 7 + Supabase Postgres.
-                Passwords and API keys are encrypted with AES-256-GCM before saving.
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                setShowDbModal(false);
-                setDbModalDismissed(true);
-              }}
-              aria-label="Minimize database setup popup"
-              className="text-neutral-500 hover:text-[#F5F3EF] p-1"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
+        onSetDbMode={(mode) => {
+          setDbMode(mode);
+          setDbError(null);
+        }}
+        onSetSelectedSupaId={setSelectedSupaId}
+        onSetSelectedOrgId={setSelectedOrgId}
+        onSetNewSupaName={setNewSupaName}
+        onSetDbPassword={(val) => {
+          setDbPassword(val);
+          if (dbError) setDbError(null);
+        }}
+        onToggleShowDbPassword={() => setShowDbPassword((v) => !v)}
+        onGeneratePassword={() => setDbPassword(generateStrongDbPassword())}
+        onSetCustomDatabaseUrl={(val) => {
+          setCustomDatabaseUrl(val);
+          if (dbError) setDbError(null);
+        }}
+        onSetCustomDirectUrl={setCustomDirectUrl}
+        onAddDbEnvPreset={addDbEnvPreset}
+        onSetDbExtraEnvs={setDbExtraEnvs}
+        onSubmit={(skipDb) => void handleDbSetupSubmit(skipDb)}
+      />
 
-          {/* Supabase OAuth Connect Banner if not yet connected */}
-          {!auth?.supabaseConnected && (
-            <div className="rounded-xl border border-[#FFC900]/35 bg-[#08090B] p-3.5 flex flex-wrap items-center justify-between gap-3">
-              <div className="text-xs space-y-0.5">
-                <p className="font-medium text-[#F5F3EF]">Connect Supabase for 1-click DB setup</p>
-                <p className="text-neutral-400">
-                  Authorizes Auth, Storage buckets, and returns right back to this workspace.
-                </p>
-              </div>
-              <a
-                href={`${API_URL}/api/auth/supabase?returnTo=/workspace/${params.projectId}`}
-                className="px-3 py-2 rounded-lg bg-[#FFC900] text-[#08090B] text-xs font-semibold hover:brightness-110 inline-flex items-center gap-1.5"
-              >
-                <Database className="w-3.5 h-3.5" />
-                Connect Supabase
-              </a>
-            </div>
-          )}
+      <ExportGithubDialog
+        open={showExportModal}
+        apiUrl={API_URL}
+        projectId={params.projectId}
+        githubConnected={Boolean(auth?.githubConnected)}
+        githubUser={auth?.githubUser ?? null}
+        exportRepoName={exportRepoName}
+        publishing={publishing}
+        exportError={exportError}
+        onClose={() => setShowExportModal(false)}
+        onChangeRepoName={setExportRepoName}
+        onPublish={() => void handlePublishRepo()}
+      />
 
-          {/* Mode Tabs */}
-          <div className="grid grid-cols-3 gap-2 text-xs">
-            <button
-              type="button"
-              onClick={() => {
-                setDbMode("existing");
-                setDbError(null);
-              }}
-              className={`px-3 py-2 rounded-lg border font-medium transition ${
-                dbMode === "existing"
-                  ? "border-[#FFC900] bg-[#FFC900]/10 text-[#FFC900]"
-                  : "border-[#1B1E24] bg-[#08090B] text-neutral-400 hover:text-neutral-200"
-              }`}
-            >
-              Existing Supabase
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setDbMode("new");
-                setDbError(null);
-              }}
-              className={`px-3 py-2 rounded-lg border font-medium transition ${
-                dbMode === "new"
-                  ? "border-[#FFC900] bg-[#FFC900]/10 text-[#FFC900]"
-                  : "border-[#1B1E24] bg-[#08090B] text-neutral-400 hover:text-neutral-200"
-              }`}
-            >
-              Create New Project
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setDbMode("custom");
-                setDbError(null);
-              }}
-              className={`px-3 py-2 rounded-lg border font-medium transition ${
-                dbMode === "custom"
-                  ? "border-[#FFC900] bg-[#FFC900]/10 text-[#FFC900]"
-                  : "border-[#1B1E24] bg-[#08090B] text-neutral-400 hover:text-neutral-200"
-              }`}
-            >
-              Custom Postgres URL
-            </button>
-          </div>
-
-          {/* Mode Fields */}
-          {dbMode === "existing" && (
-            <div className="space-y-3 text-xs">
-              {supaProjects.length === 0 ? (
-                <div className="rounded-lg border border-[#1B1E24] bg-[#08090B] p-3 text-neutral-400">
-                  {auth?.supabaseConnected
-                    ? "No existing Supabase projects found. Switch to Create New Project or Custom Postgres URL."
-                    : "Connect Supabase above or switch to Custom Postgres URL."}
-                </div>
-              ) : (
-                <div className="space-y-1.5">
-                  <label htmlFor="existing-supa-select" className="block text-neutral-300 font-medium">
-                    Supabase Project
-                  </label>
-                  <select
-                    id="existing-supa-select"
-                    value={selectedSupaId}
-                    onChange={(e) => setSelectedSupaId(e.target.value)}
-                    className="w-full px-3 py-2.5 rounded-lg border border-[#1B1E24] bg-[#08090B] text-sm text-[#F5F3EF] focus:outline-none focus:border-[#FFC900]"
-                  >
-                    {supaProjects.map((sp) => (
-                      <option key={sp.id} value={sp.id}>
-                        {sp.name} ({sp.region})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              )}
-
-              <div className="space-y-1.5">
-                <label htmlFor="existing-db-password" className="block text-neutral-300 font-medium">
-                  Database Password
-                </label>
-                <div className="relative flex items-center">
-                  <input
-                    id="existing-db-password"
-                    type={showDbPassword ? "text" : "password"}
-                    autoFocus
-                    autoComplete="current-password"
-                    value={dbPassword}
-                    onChange={(e) => {
-                      setDbPassword(e.target.value);
-                      if (dbError) setDbError(null);
-                    }}
-                    placeholder="Paste your Supabase database password"
-                    className="w-full pl-3 pr-10 py-2.5 rounded-lg border border-[#1B1E24] bg-[#08090B] text-sm font-mono text-[#F5F3EF] focus:outline-none focus:border-[#FFC900]"
-                  />
-                  <button
-                    type="button"
-                    aria-pressed={showDbPassword}
-                    aria-label={showDbPassword ? "Hide password" : "Show password"}
-                    onClick={() => setShowDbPassword((v) => !v)}
-                    className="absolute right-3 text-neutral-400 hover:text-white"
-                  >
-                    {showDbPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
-                </div>
-                <p className="text-[11px] text-neutral-500 flex items-center gap-1">
-                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-                  Verified live against your Supabase pooler before continuing and stored encrypted.
-                </p>
-              </div>
-            </div>
-          )}
-
-          {dbMode === "new" && (
-            <div className="space-y-3 text-xs">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="space-y-1.5">
-                  <label htmlFor="new-supa-org" className="block text-neutral-300 font-medium">
-                    Supabase Organization
-                  </label>
-                  <select
-                    id="new-supa-org"
-                    value={selectedOrgId}
-                    onChange={(e) => setSelectedOrgId(e.target.value)}
-                    className="w-full px-3 py-2.5 rounded-lg border border-[#1B1E24] bg-[#08090B] text-xs text-[#F5F3EF] focus:outline-none focus:border-[#FFC900]"
-                  >
-                    {supaOrgs.length === 0 ? (
-                      <option value="">Connect Supabase first</option>
-                    ) : (
-                      supaOrgs.map((org) => (
-                        <option key={org.id} value={org.id}>
-                          {org.name}
-                        </option>
-                      ))
-                    )}
-                  </select>
-                </div>
-                <div className="space-y-1.5">
-                  <label htmlFor="new-supa-name" className="block text-neutral-300 font-medium">
-                    New Project Name
-                  </label>
-                  <input
-                    id="new-supa-name"
-                    type="text"
-                    autoFocus
-                    value={newSupaName}
-                    onChange={(e) => setNewSupaName(e.target.value)}
-                    placeholder="e.g. acme-app-db"
-                    className="w-full px-3 py-2.5 rounded-lg border border-[#1B1E24] bg-[#08090B] text-xs text-[#F5F3EF] focus:outline-none focus:border-[#FFC900]"
-                  />
-                </div>
-              </div>
-
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <label htmlFor="new-db-password" className="text-neutral-300 font-medium">
-                    Database Password
-                  </label>
-                  <button
-                    type="button"
-                    onClick={() => setDbPassword(generateStrongDbPassword())}
-                    className="text-[11px] text-[#FFC900] hover:underline flex items-center gap-1"
-                  >
-                    <Wand2 className="w-3 h-3" />
-                    Generate Strong Password
-                  </button>
-                </div>
-                <div className="relative flex items-center">
-                  <input
-                    id="new-db-password"
-                    type={showDbPassword ? "text" : "password"}
-                    autoComplete="new-password"
-                    value={dbPassword}
-                    onChange={(e) => setDbPassword(e.target.value)}
-                    placeholder="Enter password (or auto-generate)"
-                    className="w-full pl-3 pr-10 py-2.5 rounded-lg border border-[#1B1E24] bg-[#08090B] text-sm font-mono text-[#F5F3EF] focus:outline-none focus:border-[#FFC900]"
-                  />
-                  <button
-                    type="button"
-                    aria-pressed={showDbPassword}
-                    aria-label={showDbPassword ? "Hide password" : "Show password"}
-                    onClick={() => setShowDbPassword((v) => !v)}
-                    className="absolute right-3 text-neutral-400 hover:text-white"
-                  >
-                    {showDbPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {dbMode === "custom" && (
-            <div className="space-y-3 text-xs">
-              <div className="space-y-1.5">
-                <label htmlFor="custom-db-url" className="block text-neutral-300 font-medium">
-                  DATABASE_URL (Pooled / Direct PostgreSQL)
-                </label>
-                <input
-                  id="custom-db-url"
-                  type={showDbPassword ? "text" : "password"}
-                  autoFocus
-                  value={customDatabaseUrl}
-                  onChange={(e) => {
-                    setCustomDatabaseUrl(e.target.value);
-                    if (dbError) setDbError(null);
-                  }}
-                  placeholder="postgresql://postgres.ref:[PASSWORD]@...pooler.supabase.com:6543/postgres?pgbouncer=true"
-                  className="w-full px-3 py-2.5 rounded-lg border border-[#1B1E24] bg-[#08090B] text-xs font-mono text-[#F5F3EF] focus:outline-none focus:border-[#FFC900]"
-                />
-              </div>
-              <div className="space-y-1.5">
-                <label htmlFor="custom-direct-url" className="block text-neutral-300 font-medium">
-                  DIRECT_URL (Optional — Session Mode for Prisma Migrations)
-                </label>
-                <input
-                  id="custom-direct-url"
-                  type={showDbPassword ? "text" : "password"}
-                  value={customDirectUrl}
-                  onChange={(e) => setCustomDirectUrl(e.target.value)}
-                  placeholder="postgresql://postgres.ref:[PASSWORD]@...pooler.supabase.com:5432/postgres"
-                  className="w-full px-3 py-2.5 rounded-lg border border-[#1B1E24] bg-[#08090B] text-xs font-mono text-[#F5F3EF] focus:outline-none focus:border-[#FFC900]"
-                />
-              </div>
-            </div>
-          )}
-
-          {/* Optional Integrations */}
-          <details className="rounded-xl border border-[#1B1E24] bg-[#08090B] p-3 text-xs">
-            <summary className="cursor-pointer select-none font-medium text-neutral-300 flex items-center justify-between">
-              <span className="inline-flex items-center gap-1.5">
-                <Plus className="w-3.5 h-3.5 text-[#FFC900]" />
-                Optional API Secrets (Stripe, AWS S3, Resend)
-              </span>
-              {dbExtraEnvs.length > 0 && (
-                <span className="text-[11px] text-[#FFC900]">{dbExtraEnvs.length} key(s)</span>
-              )}
-            </summary>
-
-            <div className="mt-3 space-y-2.5">
-              <div className="flex flex-wrap gap-1.5">
-                <button
-                  type="button"
-                  onClick={() =>
-                    addDbEnvPreset(["STRIPE_SECRET_KEY", "NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY"])
-                  }
-                  className="px-2 py-1 rounded bg-[#1B1E24] hover:bg-neutral-700 text-neutral-200"
-                >
-                  + Stripe
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    addDbEnvPreset([
-                      "S3_BUCKET",
-                      "S3_REGION",
-                      "AWS_ACCESS_KEY_ID",
-                      "AWS_SECRET_ACCESS_KEY",
-                    ])
-                  }
-                  className="px-2 py-1 rounded bg-[#1B1E24] hover:bg-neutral-700 text-neutral-200"
-                >
-                  + AWS S3
-                </button>
-                <button
-                  type="button"
-                  onClick={() => addDbEnvPreset(["RESEND_API_KEY"])}
-                  className="px-2 py-1 rounded bg-[#1B1E24] hover:bg-neutral-700 text-neutral-200"
-                >
-                  + Resend
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setDbExtraEnvs((prev) => [...prev, { key: "", value: "" }])}
-                  className="px-2 py-1 rounded bg-[#1B1E24] hover:bg-neutral-700 text-[#FFC900]"
-                >
-                  + Custom Key
-                </button>
-              </div>
-
-              {dbExtraEnvs.map((entry, idx) => (
-                <div key={idx} className="flex items-center gap-2">
-                  <input
-                    type="text"
-                    value={entry.key}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setDbExtraEnvs((prev) =>
-                        prev.map((r, i) => (i === idx ? { ...r, key: val } : r)),
-                      );
-                    }}
-                    placeholder="KEY_NAME"
-                    className="w-40 px-2.5 py-1.5 rounded border border-[#1B1E24] bg-[#0F1115] font-mono text-[#F5F3EF]"
-                  />
-                  <input
-                    type="password"
-                    value={entry.value}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setDbExtraEnvs((prev) =>
-                        prev.map((r, i) => (i === idx ? { ...r, value: val } : r)),
-                      );
-                    }}
-                    placeholder="Secret value"
-                    className="flex-1 px-2.5 py-1.5 rounded border border-[#1B1E24] bg-[#0F1115] font-mono text-[#F5F3EF]"
-                  />
-                  <button
-                    type="button"
-                    aria-label="Remove secret"
-                    onClick={() => setDbExtraEnvs((prev) => prev.filter((_, i) => i !== idx))}
-                    className="text-neutral-500 hover:text-rose-400"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              ))}
-            </div>
-          </details>
-
-          {dbError && (
-            <p
-              role="alert"
-              className="text-xs text-rose-300 bg-rose-950/60 border border-rose-500/40 rounded-lg px-3 py-2"
-            >
-              {dbError}
-            </p>
-          )}
-
-          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-            <button
-              type="button"
-              disabled={submittingDb}
-              onClick={() => void handleDbSetupSubmit(true)}
-              className="px-3.5 py-2.5 rounded-lg border border-[#1B1E24] bg-[#08090B] text-xs text-neutral-300 hover:text-white hover:border-neutral-600 transition"
-            >
-              Skip DB (No Database)
-            </button>
-
-            <button
-              type="button"
-              disabled={submittingDb}
-              onClick={() => void handleDbSetupSubmit(false)}
-              className="px-5 py-2.5 rounded-lg bg-[#FFC900] text-[#08090B] text-xs font-semibold hover:brightness-110 disabled:opacity-50 flex items-center gap-2 transition"
-            >
-              {submittingDb && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
-              {submittingDb ? "Verifying Postgres..." : "Save Encrypted & Continue →"}
-            </button>
-          </div>
-        </div>
-      </dialog>
-
-      {/* Native Export to GitHub Modal (<dialog>) */}
-      <dialog
-        ref={exportDialogRef}
-        aria-labelledby="export-github-title"
-        onCancel={() => setShowExportModal(false)}
-      >
-        <div className="w-[min(92vw,28rem)] rounded-2xl border border-[#1B1E24] bg-[#0F1115] p-6 space-y-5 shadow-2xl">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <Github className="w-4 h-4 text-[#FFC900]" />
-              <h1 id="export-github-title" className="text-base font-semibold text-[#F5F3EF]">
-                Export Project to GitHub
-              </h1>
-            </div>
-            <button
-              type="button"
-              onClick={() => setShowExportModal(false)}
-              aria-label="Close export modal"
-              className="text-neutral-500 hover:text-[#F5F3EF] p-1"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-
-          {!auth?.githubConnected ? (
-            <div className="space-y-4 text-xs">
-              <p className="text-neutral-300 leading-relaxed">
-                Connect your GitHub account so next-amber can create the repository in{" "}
-                <strong className="text-white">your</strong> GitHub and push clean code without
-                secrets (only <code className="text-[#FFC900]">.env.example</code>).
-              </p>
-              <a
-                href={`${API_URL}/api/auth/github?returnTo=/workspace/${params.projectId}`}
-                className="w-full py-2.5 px-4 rounded-lg bg-[#FFC900] text-[#08090B] font-semibold flex items-center justify-center gap-2 hover:brightness-110 transition"
-              >
-                <Github className="w-4 h-4" />
-                Connect GitHub &amp; Return Here
-              </a>
-            </div>
-          ) : (
-            <div className="space-y-4 text-xs">
-              <p className="text-neutral-400 leading-relaxed">
-                Connected as <strong className="text-[#F5F3EF]">@{auth.githubUser}</strong>.
-                Guardrails scan all source files to guarantee zero secrets leak into the repository.
-              </p>
-
-              <div className="space-y-1.5">
-                <label htmlFor="export-repo-name" className="block text-neutral-300 font-medium">
-                  GitHub Repository Name
-                </label>
-                <input
-                  id="export-repo-name"
-                  type="text"
-                  autoFocus
-                  value={exportRepoName}
-                  onChange={(e) => setExportRepoName(e.target.value)}
-                  placeholder="my-nextjs-app"
-                  className="w-full px-3 py-2.5 rounded-lg border border-[#1B1E24] bg-[#08090B] text-sm font-mono text-[#F5F3EF] focus:outline-none focus:border-[#FFC900]"
-                />
-              </div>
-
-              {exportError && (
-                <p
-                  role="alert"
-                  className="text-xs text-rose-300 bg-rose-950/60 border border-rose-500/40 rounded-lg px-3 py-2"
-                >
-                  {exportError}
-                </p>
-              )}
-
-              <div className="flex justify-end gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={() => setShowExportModal(false)}
-                  className="px-3.5 py-2 rounded-lg border border-[#1B1E24] text-xs text-neutral-300 hover:text-white"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  disabled={publishing}
-                  onClick={() => void handlePublishRepo()}
-                  className="px-4 py-2 rounded-lg bg-[#FFC900] text-[#08090B] text-xs font-semibold hover:brightness-110 disabled:opacity-50 flex items-center gap-1.5 transition"
-                >
-                  {publishing && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                  {publishing ? "Pushing to GitHub..." : "Create & Push Repository"}
-                </button>
-              </div>
-            </div>
-          )}
-        </div>
-      </dialog>
-      {/* Native Checkpoint Rollback Confirmation Modal (<dialog>) */}
-      <dialog
-        ref={rollbackDialogRef}
-        aria-labelledby="rollback-modal-title"
-        onCancel={() => {
+      <RollbackConfirmDialog
+        candidate={rollbackCandidate}
+        rollingBack={rollingBack}
+        onClose={() => {
           if (!rollingBack) setRollbackCandidate(null);
         }}
-      >
-        <div className="w-[min(92vw,28rem)] rounded-2xl border border-[#1B1E24] bg-[#0F1115] p-6 space-y-5 shadow-2xl">
-          <div className="flex items-start justify-between gap-3">
-            <div className="flex items-center gap-2">
-              <RotateCcw className="w-4 h-4 text-[#FFC900]" />
-              <h1 id="rollback-modal-title" className="text-base font-semibold text-[#F5F3EF]">
-                Rollback Workspace Checkpoint?
-              </h1>
-            </div>
-            <button
-              type="button"
-              disabled={rollingBack}
-              onClick={() => setRollbackCandidate(null)}
-              aria-label="Close rollback confirmation"
-              className="text-neutral-500 hover:text-[#F5F3EF] p-1"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-
-          <p className="text-xs text-neutral-300 leading-relaxed">
-            This resets workspace files back to commit{" "}
-            <code className="text-[#FFC900]">{rollbackCandidate?.shortHash}</code> (
-            <span className="text-neutral-200">{rollbackCandidate?.message}</span>) and rebuilds the
-            preview server. Uncommitted edits after that checkpoint will be discarded.
-          </p>
-
-          <div className="flex justify-end gap-2 pt-1">
-            <button
-              type="button"
-              autoFocus
-              disabled={rollingBack}
-              onClick={() => setRollbackCandidate(null)}
-              className="px-3.5 py-2 rounded-lg border border-[#1B1E24] bg-[#08090B] text-xs text-neutral-200 hover:text-white"
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              disabled={rollingBack}
-              onClick={() => void handleConfirmRollback()}
-              className="px-4 py-2 rounded-lg bg-[#FFC900] text-[#08090B] text-xs font-semibold hover:brightness-110 disabled:opacity-50 flex items-center gap-1.5 transition"
-            >
-              {rollingBack && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-              {rollingBack ? "Rebuilding & Restarting..." : "Confirm Rollback"}
-            </button>
-          </div>
-        </div>
-      </dialog>
+        onConfirm={() => void handleConfirmRollback()}
+      />
     </div>
   );
 }

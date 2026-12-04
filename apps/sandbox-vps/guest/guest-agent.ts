@@ -83,12 +83,18 @@ const app = new Hono();
 app.get("/health", (c) => c.json({ ok: true }));
 
 app.post("/exec", async (c) => {
-  const body = (await c.req.json()) as { argv?: string[]; cmd?: string; timeoutMs?: number };
+  const body = (await c.req.json()) as {
+    argv?: string[];
+    cmd?: string;
+    timeoutMs?: number;
+    env?: Record<string, string>;
+  };
   const timeoutMs = body.timeoutMs ?? 60_000;
   const cmdArgv = body.argv?.length ? body.argv : ["/bin/sh", "-c", body.cmd ?? "true"];
   const start = Date.now();
   const proc = Bun.spawn(cmdArgv, {
     cwd: WORKSPACE,
+    ...(body.env ? { env: { ...process.env, ...body.env } } : {}),
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -303,29 +309,64 @@ app.post("/git/rollback", async (c) => {
   return c.json({ ok: true });
 });
 
+function drainGuestPipe(stream: ReadableStream<Uint8Array> | null): void {
+  if (!stream) return;
+  const reader = stream.getReader();
+  void (async () => {
+    try {
+      while (true) {
+        const { done } = await reader.read();
+        if (done) break;
+      }
+    } catch {
+      // Closed on exit
+    }
+  })();
+}
+
 app.post("/server/start", async (c) => {
   const { port } = (await c.req.json()) as { port?: number };
-  if (previewProc) return c.json({ ok: true });
+  if (previewProc && previewProc.exitCode === null) {
+    return c.json({ ok: true });
+  }
+  previewProc = null;
   const targetPort = String(port ?? 3000);
-  previewProc = Bun.spawn(["./node_modules/.bin/next", "start", "-p", targetPort, "-H", "0.0.0.0"], {
+  const proc = Bun.spawn(["./node_modules/.bin/next", "start", "-p", targetPort, "-H", "0.0.0.0"], {
     cwd: WORKSPACE,
     stdout: "pipe",
     stderr: "pipe",
   });
+  previewProc = proc;
+  drainGuestPipe(proc.stdout);
+  drainGuestPipe(proc.stderr);
+
   for (let i = 0; i < 60; i++) {
+    if (proc.exitCode !== null) {
+      previewProc = null;
+      return c.json({ error: `Next.js server exited prematurely (code ${proc.exitCode}).` }, 500);
+    }
     const res = await fetch(`http://127.0.0.1:${targetPort}/api/health`).catch(() => null);
     if (res?.ok) return c.json({ ok: true });
     await Bun.sleep(300);
   }
-  previewProc.kill("SIGKILL");
+  proc.kill("SIGKILL");
   previewProc = null;
   return c.json({ error: "Next.js server inside Firecracker VM failed to start." }, 500);
 });
 
-app.post("/server/stop", (c) => {
+app.post("/server/stop", async (c) => {
   if (previewProc) {
-    previewProc.kill("SIGTERM");
+    const proc = previewProc;
     previewProc = null;
+    try {
+      proc.kill("SIGTERM");
+      await Bun.sleep(200);
+      if (proc.exitCode === null) {
+        proc.kill("SIGKILL");
+      }
+    } catch {
+      // Already exited
+    }
   }
   return c.json({ ok: true });
 });

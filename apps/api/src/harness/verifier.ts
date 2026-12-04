@@ -33,12 +33,16 @@ export async function verifySandbox(
 ): Promise<VerificationResult> {
   const start = Date.now();
 
-  // Gate 0.5: Anti-legacy, destructive SQL, client/server secret & UI policy scan
+  // Gate 0.5: Anti-legacy, layout drift, destructive SQL, client/server secret & UI policy scan
   const allFiles = await sandbox.listFiles();
   const sourcePaths = allFiles.filter(
     (p) =>
       (!p.startsWith("src/generated/") &&
-        (p.startsWith("src/") || p.startsWith("pages/")) &&
+        (p.startsWith("src/") ||
+          p.startsWith("pages/") ||
+          p.startsWith("app/") ||
+          /^(?:components|lib|hooks|utils|types|actions|services|server)\//.test(p) ||
+          /^middleware\.(?:ts|js)$/.test(p)) &&
         /\.(ts|tsx|js|jsx|css)$/.test(p)) ||
       (p.startsWith("supabase/") && p.endsWith(".sql")) ||
       (p.startsWith("prisma/") && p.endsWith(".prisma")),

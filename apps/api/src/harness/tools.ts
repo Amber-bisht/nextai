@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { SandboxInstance } from "../infra/sandbox";
 import {
   assertSafePackage,
-  validateSourceFileUiPolicy,
+  validateToolWritePolicy,
   type UiGuardPolicy,
 } from "./guardrails";
 import type { ToolDefinition } from "./router";
@@ -300,9 +300,9 @@ export async function executeCodingTool(
 
       case "writeFile": {
         const parsed = WriteFileArgsSchema.parse(rawParsed);
-        const uiViolations = validateSourceFileUiPolicy(parsed.path, parsed.content, uiPolicy);
-        if (uiViolations.length > 0) {
-          return `Error: Guardrail blocked writing ${parsed.path}:\n${uiViolations.map((v) => `- [${v.rule}] ${v.message}`).join("\n")}`;
+        const policyViolations = validateToolWritePolicy(parsed.path, parsed.content, uiPolicy);
+        if (policyViolations.length > 0) {
+          return `Error: Guardrail blocked writing ${parsed.path}:\n${policyViolations.map((v) => `- [${v.rule}] ${v.message}`).join("\n")}`;
         }
         await sandbox.writeFile(parsed.path, parsed.content);
         return `Wrote ${parsed.path} (${parsed.content.length} chars)`;
@@ -320,9 +320,9 @@ export async function executeCodingTool(
           return `Error: search block matched multiple locations in ${parsed.path}. Include more surrounding context so the match is unique.`;
         }
         const updated = current.replace(parsed.search, () => parsed.replace);
-        const uiViolations = validateSourceFileUiPolicy(parsed.path, updated, uiPolicy);
-        if (uiViolations.length > 0) {
-          return `Error: Guardrail blocked patching ${parsed.path}:\n${uiViolations.map((v) => `- [${v.rule}] ${v.message}`).join("\n")}`;
+        const policyViolations = validateToolWritePolicy(parsed.path, updated, uiPolicy);
+        if (policyViolations.length > 0) {
+          return `Error: Guardrail blocked patching ${parsed.path}:\n${policyViolations.map((v) => `- [${v.rule}] ${v.message}`).join("\n")}`;
         }
         await sandbox.writeFile(parsed.path, updated);
         return `Patched ${parsed.path}`;

@@ -1,0 +1,663 @@
+"use client";
+
+import type { FormEvent } from "react";
+import {
+  AlertTriangle,
+  Check,
+  Database,
+  Eye,
+  EyeOff,
+  HelpCircle,
+  ImagePlus,
+  KeyRound,
+  Palette,
+  Sparkles,
+  X,
+} from "lucide-react";
+
+export interface HitlDesignPreferences {
+  themeMode?: "light" | "dark" | "system";
+  palettePreset?:
+    | "modern-slate"
+    | "midnight-amber"
+    | "ocean-blue"
+    | "emerald-forest"
+    | "rose-editorial"
+    | "custom";
+  styleMood?: "minimal" | "saas" | "editorial" | "playful" | "brutalist";
+  primaryColor?: string;
+  accentColor?: string;
+  backgroundColor?: string;
+}
+
+export interface HitlAssetUpload {
+  filename: string;
+  base64: string;
+  mimeType: string;
+}
+
+export interface HitlClarifyingQuestion {
+  id: string;
+  question: string;
+  why: string;
+  type: "choice" | "text" | "secrets" | "design" | "asset";
+  options?: string[];
+  envKeys?: string[];
+  defaultValue?: string;
+}
+
+export interface HitlPendingConfirmation {
+  id: string;
+  action: string;
+  severity: "high" | "critical";
+  reason: string;
+  impactSummary: string;
+  requiredPhrase: string;
+  matchedSignals: string[];
+}
+
+export interface HitlAppSpec {
+  appName: string;
+  summary: string;
+  routes: string[];
+  apiRoutes: string[];
+  dbTables: string[];
+  prismaSchema: string;
+  storageBuckets: string[];
+  sqlMigration: string;
+  packages: string[];
+  implementationPlan: string[];
+}
+
+const PALETTE_PRESETS = [
+  { id: "modern-slate", label: "Modern Slate", swatches: ["#FFFFFF", "#0F172A", "#2563EB"] },
+  { id: "midnight-amber", label: "Midnight Amber", swatches: ["#08090B", "#0F1115", "#FFC900"] },
+  { id: "ocean-blue", label: "Ocean Blue", swatches: ["#F8FBFF", "#0284C7", "#0EA5E9"] },
+  { id: "emerald-forest", label: "Emerald", swatches: ["#F9FCFA", "#059669", "#10B981"] },
+  { id: "rose-editorial", label: "Rose Editorial", swatches: ["#FFF9FA", "#E11D48", "#FB7185"] },
+  { id: "custom", label: "Custom Hex", swatches: ["#111827", "#6366F1", "#EC4899"] },
+] as const;
+
+export function DbSetupBannerCard({
+  submittingDb,
+  onOpenPopup,
+  onSkipDb,
+}: {
+  submittingDb: boolean;
+  onOpenPopup: () => void;
+  onSkipDb: () => void;
+}) {
+  return (
+    <div className="rounded-xl border border-[#FFC900]/45 bg-[#0F1115] p-4 space-y-3 font-sans">
+      <div className="flex items-start gap-2.5">
+        <Database className="w-4 h-4 text-[#FFC900] shrink-0 mt-0.5" />
+        <div>
+          <p className="text-xs font-semibold text-[#F5F3EF]">
+            Step 1: Connect Database &amp; Secrets
+          </p>
+          <p className="text-xs text-neutral-400 mt-1">
+            Select a Supabase project + enter your DB password (encrypted at rest via
+            AES-256-GCM), paste custom Postgres credentials, or skip DB.
+          </p>
+        </div>
+      </div>
+      <div className="flex gap-2">
+        <button
+          type="button"
+          onClick={onOpenPopup}
+          className="flex-1 py-2 px-3 rounded-lg bg-[#FFC900] text-[#08090B] text-xs font-semibold hover:brightness-110 transition"
+        >
+          Open Database Popup
+        </button>
+        <button
+          type="button"
+          onClick={onSkipDb}
+          disabled={submittingDb}
+          className="py-2 px-3 rounded-lg border border-[#1B1E24] bg-[#08090B] text-xs text-neutral-300 hover:text-white transition"
+        >
+          Skip DB
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export function DestructiveConfirmCard({
+  confirmation,
+  confirmPhrase,
+  submittingConfirm,
+  onChangePhrase,
+  onConfirm,
+}: {
+  confirmation: HitlPendingConfirmation;
+  confirmPhrase: string;
+  submittingConfirm: boolean;
+  onChangePhrase: (val: string) => void;
+  onConfirm: (confirmed: boolean) => void;
+}) {
+  return (
+    <div className="rounded-xl border border-rose-500/50 bg-[#0F1115] p-4 space-y-3 font-sans">
+      <div className="flex items-start gap-2">
+        <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+        <div>
+          <p className="text-xs font-semibold text-rose-300">
+            Destructive Action Requires Explicit Confirmation
+          </p>
+          <p className="text-xs text-neutral-300 mt-1">{confirmation.impactSummary}</p>
+        </div>
+      </div>
+      <div className="text-[11px] text-neutral-400">
+        Type <code className="text-[#FFC900]">{confirmation.requiredPhrase}</code> to proceed:
+      </div>
+      <input
+        type="text"
+        value={confirmPhrase}
+        onChange={(e) => onChangePhrase(e.target.value)}
+        placeholder={confirmation.requiredPhrase}
+        className="w-full px-3 py-2 rounded-lg border border-[#1B1E24] bg-[#08090B] text-xs text-[#F5F3EF] focus:outline-none focus:border-rose-400"
+      />
+      <div className="flex gap-2">
+        <button
+          type="button"
+          disabled={submittingConfirm}
+          onClick={() => onConfirm(true)}
+          className="flex-1 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-xs font-semibold text-white disabled:opacity-50"
+        >
+          Confirm &amp; Execute
+        </button>
+        <button
+          type="button"
+          disabled={submittingConfirm}
+          onClick={() => onConfirm(false)}
+          className="px-3 py-2 rounded-lg border border-[#1B1E24] text-xs text-neutral-300 hover:text-white"
+        >
+          Cancel
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export function ClarifyingQuestionsCard({
+  pendingFollowUpMode,
+  questions,
+  answers,
+  clarifySiteName,
+  clarifyDesign,
+  clarifyAssets,
+  logoMode,
+  clarifyEnvVars,
+  revealedSecrets,
+  submittingClarify,
+  onSubmit,
+  onChangeAnswer,
+  onChangeSiteName,
+  onChangeDesign,
+  onChangeLogoMode,
+  onLogoUpload,
+  onClearAssets,
+  onChangeEnvVar,
+  onToggleRevealSecret,
+}: {
+  pendingFollowUpMode: boolean;
+  questions: HitlClarifyingQuestion[];
+  answers: Record<string, string>;
+  clarifySiteName: string;
+  clarifyDesign: HitlDesignPreferences;
+  clarifyAssets: HitlAssetUpload[];
+  logoMode: "auto" | "upload";
+  clarifyEnvVars: Record<string, string>;
+  revealedSecrets: Record<string, boolean>;
+  submittingClarify: boolean;
+  onSubmit: (e: FormEvent) => void;
+  onChangeAnswer: (qId: string, val: string) => void;
+  onChangeSiteName: (val: string) => void;
+  onChangeDesign: (updater: (prev: HitlDesignPreferences) => HitlDesignPreferences) => void;
+  onChangeLogoMode: (mode: "auto" | "upload") => void;
+  onLogoUpload: (files: FileList | null) => void;
+  onClearAssets: () => void;
+  onChangeEnvVar: (envKey: string, val: string) => void;
+  onToggleRevealSecret: (envKey: string) => void;
+}) {
+  return (
+    <form
+      onSubmit={onSubmit}
+      className="rounded-xl border border-[#FFC900]/45 bg-[#0F1115] p-4 space-y-4 font-sans"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 text-xs font-semibold text-[#FFC900]">
+          <HelpCircle className="w-4 h-4 shrink-0" />
+          <span>{pendingFollowUpMode ? "Follow-Up Clarifications" : "Brand & Feature Questions"}</span>
+        </div>
+        <span className="text-[11px] text-neutral-400">{questions.length} question(s)</span>
+      </div>
+
+      {questions.map((q) => (
+        <div key={q.id} className="space-y-2 border-t border-[#1B1E24] pt-3 first:border-t-0 first:pt-0">
+          <label className="block text-xs font-semibold text-[#F5F3EF]">{q.question}</label>
+          <p className="text-[11px] text-neutral-400 leading-relaxed">{q.why}</p>
+
+          {q.id === "site_name" && (
+            <input
+              type="text"
+              value={clarifySiteName}
+              onChange={(e) => {
+                onChangeSiteName(e.target.value);
+                onChangeAnswer(q.id, e.target.value);
+              }}
+              placeholder={q.defaultValue || "e.g. Acme Studio"}
+              className="w-full px-3 py-2 rounded-lg border border-[#1B1E24] bg-[#08090B] text-xs text-[#F5F3EF] focus:outline-none focus:border-[#FFC900]"
+            />
+          )}
+
+          {q.type === "design" && (
+            <div className="space-y-3 rounded-lg border border-[#1B1E24] bg-[#08090B] p-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] text-neutral-400 flex items-center gap-1">
+                  <Palette className="w-3.5 h-3.5 text-[#FFC900]" />
+                  Theme Mode
+                </span>
+                <div className="flex gap-1">
+                  {(["system", "light", "dark"] as const).map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => onChangeDesign((prev) => ({ ...prev, themeMode: m }))}
+                      className={`px-2 py-1 rounded text-[11px] capitalize border ${
+                        clarifyDesign.themeMode === m
+                          ? "border-[#FFC900] bg-[#FFC900]/15 text-[#FFC900]"
+                          : "border-[#1B1E24] text-neutral-400 hover:text-white"
+                      }`}
+                    >
+                      {m}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <span className="text-[11px] text-neutral-400 block">Color Palette</span>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {PALETTE_PRESETS.map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() =>
+                        onChangeDesign((prev) => ({ ...prev, palettePreset: preset.id }))
+                      }
+                      className={`flex items-center gap-2 px-2.5 py-1.5 rounded-lg border text-left text-[11px] ${
+                        clarifyDesign.palettePreset === preset.id
+                          ? "border-[#FFC900] bg-[#FFC900]/10 text-[#F5F3EF]"
+                          : "border-[#1B1E24] bg-[#0F1115] text-neutral-300 hover:border-neutral-700"
+                      }`}
+                    >
+                      <span className="flex -space-x-1 shrink-0">
+                        {preset.swatches.map((hex) => (
+                          <span
+                            key={hex}
+                            className="w-3 h-3 rounded-full border border-black/40"
+                            style={{ backgroundColor: hex }}
+                          />
+                        ))}
+                      </span>
+                      <span className="truncate">{preset.label}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {clarifyDesign.palettePreset === "custom" && (
+                <div className="grid grid-cols-3 gap-2 pt-1">
+                  {(
+                    [
+                      { label: "Primary", key: "primaryColor" },
+                      { label: "Accent", key: "accentColor" },
+                      { label: "Background", key: "backgroundColor" },
+                    ] as const
+                  ).map((c) => (
+                    <label
+                      key={c.key}
+                      className="flex items-center gap-1.5 text-[10px] text-neutral-300 bg-[#0F1115] border border-[#1B1E24] rounded px-2 py-1"
+                    >
+                      <input
+                        type="color"
+                        value={clarifyDesign[c.key] ?? "#2563EB"}
+                        onChange={(e) =>
+                          onChangeDesign((prev) => ({ ...prev, [c.key]: e.target.value }))
+                        }
+                        className="w-4 h-4 bg-transparent border-0 cursor-pointer"
+                      />
+                      <span>{c.label}</span>
+                    </label>
+                  ))}
+                </div>
+              )}
+
+              <div className="space-y-1.5">
+                <span className="text-[11px] text-neutral-400 block">Visual Style</span>
+                <div className="flex flex-wrap gap-1.5">
+                  {(["minimal", "saas", "editorial", "playful", "brutalist"] as const).map(
+                    (mood) => (
+                      <button
+                        key={mood}
+                        type="button"
+                        onClick={() => onChangeDesign((prev) => ({ ...prev, styleMood: mood }))}
+                        className={`px-2.5 py-1 rounded text-[11px] capitalize border ${
+                          clarifyDesign.styleMood === mood
+                            ? "border-[#FFC900] bg-[#FFC900]/15 text-[#FFC900]"
+                            : "border-[#1B1E24] text-neutral-400 hover:text-white"
+                        }`}
+                      >
+                        {mood}
+                      </button>
+                    ),
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {q.type === "asset" && (
+            <div className="space-y-2 rounded-lg border border-[#1B1E24] bg-[#08090B] p-3">
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onChangeLogoMode("auto");
+                    onChangeAnswer(q.id, "auto-generate-svg");
+                  }}
+                  className={`px-2.5 py-2 rounded-lg border text-[11px] flex items-center justify-center gap-1.5 ${
+                    logoMode === "auto"
+                      ? "border-[#FFC900] bg-[#FFC900]/15 text-[#FFC900]"
+                      : "border-[#1B1E24] text-neutral-300"
+                  }`}
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  Auto-create SVG
+                </button>
+
+                <label
+                  className={`px-2.5 py-2 rounded-lg border text-[11px] flex items-center justify-center gap-1.5 cursor-pointer ${
+                    logoMode === "upload"
+                      ? "border-[#FFC900] bg-[#FFC900]/15 text-[#FFC900]"
+                      : "border-[#1B1E24] text-neutral-300 hover:border-neutral-600"
+                  }`}
+                >
+                  <ImagePlus className="w-3.5 h-3.5" />
+                  Upload Logo
+                  <input
+                    type="file"
+                    accept="image/*,.svg"
+                    className="sr-only"
+                    onChange={(e) => onLogoUpload(e.target.files)}
+                  />
+                </label>
+              </div>
+
+              {logoMode === "upload" && clarifyAssets[0] && (
+                <div className="flex items-center justify-between gap-2 text-[11px] text-neutral-300 bg-[#0F1115] px-2.5 py-1.5 rounded border border-[#1B1E24]">
+                  <span className="truncate">{clarifyAssets[0].filename} ready</span>
+                  <button
+                    type="button"
+                    onClick={onClearAssets}
+                    className="text-neutral-400 hover:text-white"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {q.type === "choice" && q.options && (
+            <div className="space-y-1.5">
+              {q.options.map((opt) => (
+                <button
+                  key={opt}
+                  type="button"
+                  onClick={() => onChangeAnswer(q.id, opt)}
+                  className={`w-full text-left px-3 py-2 rounded-lg border text-xs flex items-center justify-between gap-2 transition ${
+                    answers[q.id] === opt
+                      ? "border-[#FFC900] bg-[#FFC900]/15 text-[#FFC900]"
+                      : "border-[#1B1E24] bg-[#08090B] text-neutral-300 hover:border-neutral-600"
+                  }`}
+                >
+                  <span>{opt}</span>
+                  {answers[q.id] === opt && <Check className="w-3.5 h-3.5 shrink-0" />}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {q.type === "text" && q.id !== "site_name" && (
+            <input
+              type="text"
+              value={answers[q.id] ?? ""}
+              onChange={(e) => onChangeAnswer(q.id, e.target.value)}
+              placeholder={q.defaultValue ?? "Your answer..."}
+              className="w-full px-3 py-2 rounded-lg border border-[#1B1E24] bg-[#08090B] text-xs text-[#F5F3EF] focus:outline-none focus:border-[#FFC900]"
+            />
+          )}
+
+          {q.type === "secrets" &&
+            (q.envKeys ?? []).map((envKey) => {
+              const revealed = Boolean(revealedSecrets[envKey]);
+              return (
+                <div key={envKey} className="space-y-1">
+                  <span className="text-[11px] font-mono text-neutral-300 flex items-center gap-1">
+                    <KeyRound className="w-3 h-3 text-[#FFC900]" />
+                    {envKey}
+                  </span>
+                  <div className="relative flex items-center">
+                    <input
+                      type={revealed ? "text" : "password"}
+                      autoComplete="new-password"
+                      value={clarifyEnvVars[envKey] ?? ""}
+                      onChange={(e) => {
+                        onChangeEnvVar(envKey, e.target.value);
+                        onChangeAnswer(q.id, "provided");
+                      }}
+                      placeholder={`Enter ${envKey}`}
+                      className="w-full pl-3 pr-9 py-2 rounded-lg border border-[#1B1E24] bg-[#08090B] text-xs font-mono text-[#F5F3EF] focus:outline-none focus:border-[#FFC900]"
+                    />
+                    <button
+                      type="button"
+                      aria-pressed={revealed}
+                      aria-label={revealed ? `Hide ${envKey}` : `Show ${envKey}`}
+                      onClick={() => onToggleRevealSecret(envKey)}
+                      className="absolute right-2.5 text-neutral-400 hover:text-white"
+                    >
+                      {revealed ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+        </div>
+      ))}
+
+      <button
+        type="submit"
+        disabled={submittingClarify}
+        className="w-full py-2.5 rounded-lg bg-[#FFC900] text-[#08090B] text-xs font-semibold hover:brightness-110 disabled:opacity-50 transition"
+      >
+        {submittingClarify ? "Planning Architecture..." : "Continue to Plan →"}
+      </button>
+    </form>
+  );
+}
+
+export function PlanApprovalCard({
+  pendingFollowUpMode,
+  pendingFollowUpPrompt,
+  editedPlan,
+  planFeedback,
+  replanning,
+  submittingPlan,
+  onChangePlan,
+  onChangeFeedback,
+  onReplan,
+  onApprove,
+}: {
+  pendingFollowUpMode: boolean;
+  pendingFollowUpPrompt?: string;
+  editedPlan: HitlAppSpec;
+  planFeedback: string;
+  replanning: boolean;
+  submittingPlan: boolean;
+  onChangePlan: (updater: (prev: HitlAppSpec | null) => HitlAppSpec | null) => void;
+  onChangeFeedback: (val: string) => void;
+  onReplan: (e: FormEvent) => void;
+  onApprove: (approved: boolean) => void;
+}) {
+  return (
+    <div className="rounded-xl border border-[#FFC900]/50 bg-[#0F1115] p-4 space-y-3 font-sans">
+      <div className="flex items-start justify-between gap-2">
+        <div>
+          <p className="text-xs font-semibold text-[#FFC900]">
+            {pendingFollowUpMode
+              ? "Plan Mode: Review Change Plan"
+              : "Plan Mode: Review Architecture Plan"}
+          </p>
+          <p className="text-[11px] text-neutral-400 mt-0.5">
+            {pendingFollowUpPrompt
+              ? `Request: "${pendingFollowUpPrompt}"`
+              : "Inspect routes, Prisma models, and steps before code generation."}
+          </p>
+        </div>
+        <span className="text-[10px] px-2 py-0.5 rounded bg-[#FFC900]/15 text-[#FFC900] border border-[#FFC900]/30 shrink-0">
+          {editedPlan.appName}
+        </span>
+      </div>
+
+      <p className="text-xs text-neutral-200 leading-relaxed">{editedPlan.summary}</p>
+
+      {editedPlan.implementationPlan.length > 0 && (
+        <div className="space-y-1">
+          <span className="text-[11px] font-medium text-neutral-400">
+            Implementation Steps (one per line)
+          </span>
+          <textarea
+            rows={Math.min(7, Math.max(3, editedPlan.implementationPlan.length))}
+            value={editedPlan.implementationPlan.join("\n")}
+            onChange={(e) =>
+              onChangePlan((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      implementationPlan: e.target.value
+                        .split("\n")
+                        .map((s) => s.trim())
+                        .filter(Boolean),
+                    }
+                  : prev,
+              )
+            }
+            className="w-full px-2.5 py-2 rounded-lg border border-[#1B1E24] bg-[#08090B] text-[11px] text-[#F5F3EF] leading-relaxed focus:outline-none focus:border-[#FFC900]"
+          />
+        </div>
+      )}
+
+      <div className="grid grid-cols-2 gap-2 text-[11px]">
+        <div className="space-y-1">
+          <span className="text-neutral-400">Pages / Routes</span>
+          <input
+            type="text"
+            value={editedPlan.routes.join(", ")}
+            onChange={(e) =>
+              onChangePlan((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      routes: e.target.value
+                        .split(",")
+                        .map((s) => s.trim())
+                        .filter(Boolean),
+                    }
+                  : prev,
+              )
+            }
+            className="w-full px-2 py-1.5 rounded border border-[#1B1E24] bg-[#08090B] text-[11px] font-mono text-[#F5F3EF]"
+          />
+        </div>
+        <div className="space-y-1">
+          <span className="text-neutral-400">DB Models</span>
+          <input
+            type="text"
+            value={editedPlan.dbTables.join(", ")}
+            onChange={(e) =>
+              onChangePlan((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      dbTables: e.target.value
+                        .split(",")
+                        .map((s) => s.trim())
+                        .filter(Boolean),
+                    }
+                  : prev,
+              )
+            }
+            className="w-full px-2 py-1.5 rounded border border-[#1B1E24] bg-[#08090B] text-[11px] font-mono text-[#F5F3EF]"
+          />
+        </div>
+      </div>
+
+      {editedPlan.prismaSchema.trim() && (
+        <details className="rounded-lg border border-[#1B1E24] bg-[#08090B] p-2">
+          <summary className="text-[11px] text-neutral-300 cursor-pointer select-none">
+            Edit Prisma 7 Schema
+          </summary>
+          <textarea
+            rows={8}
+            value={editedPlan.prismaSchema}
+            onChange={(e) =>
+              onChangePlan((prev) => (prev ? { ...prev, prismaSchema: e.target.value } : prev))
+            }
+            className="mt-2 w-full px-2 py-1.5 rounded border border-[#1B1E24] bg-[#0F1115] text-[11px] font-mono text-[#F5F3EF]"
+          />
+        </details>
+      )}
+
+      <form onSubmit={onReplan} className="flex gap-1.5 pt-1">
+        <input
+          type="text"
+          value={planFeedback}
+          onChange={(e) => onChangeFeedback(e.target.value)}
+          placeholder="Request change to plan (e.g. add admin role)"
+          className="flex-1 px-2.5 py-1.5 rounded-lg border border-[#1B1E24] bg-[#08090B] text-[11px] text-[#F5F3EF] focus:outline-none focus:border-[#FFC900]"
+        />
+        <button
+          type="submit"
+          disabled={replanning || !planFeedback.trim()}
+          className="px-2.5 py-1.5 rounded-lg border border-[#1B1E24] bg-[#08090B] hover:border-[#FFC900] text-[11px] text-neutral-200 disabled:opacity-40"
+        >
+          {replanning ? "Revising..." : "Revise"}
+        </button>
+      </form>
+
+      <div className="flex gap-2 pt-1">
+        <button
+          type="button"
+          disabled={submittingPlan || replanning}
+          onClick={() => onApprove(true)}
+          className="flex-1 py-2.5 rounded-lg bg-[#FFC900] text-[#08090B] text-xs font-semibold hover:brightness-110 disabled:opacity-50 transition"
+        >
+          {submittingPlan
+            ? "Starting..."
+            : pendingFollowUpMode
+              ? "Approve & Apply Changes →"
+              : "Approve & Build App →"}
+        </button>
+        <button
+          type="button"
+          disabled={submittingPlan}
+          onClick={() => onApprove(false)}
+          className="px-3 py-2 rounded-lg border border-[#1B1E24] text-xs text-neutral-400 hover:text-white"
+        >
+          Cancel
+        </button>
+      </div>
+    </div>
+  );
+}

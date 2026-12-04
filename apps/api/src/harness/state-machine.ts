@@ -1,5 +1,3 @@
-import { existsSync, readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
 import { z } from "zod";
 import { recordUsageEvent, type UsageKind } from "../infra/credits";
 import {
@@ -20,11 +18,11 @@ import {
   verifyPostgresConnection,
   waitForSupabaseProjectReady,
 } from "../infra/supabase";
+import { buildCodebaseContext } from "./codebase-context";
 import { compactVerificationError, type CompactedAttempt } from "./compaction";
 import {
   detectDestructiveIntent,
   detectUiPolicyFromContext,
-  PROTECTED_PACKAGES,
   redactConnectionSecrets,
   sanitizeAssetFilename,
   sanitizeEnvVars,
@@ -34,14 +32,26 @@ import {
 import {
   analyzePreflight,
   DesignPreferencesSchema,
-  resolvePaletteTokens,
   type ClarifyingQuestion,
   type DesignPreferences,
   type PendingConfirmation,
 } from "./preflight";
+import {
+  buildAssetsPromptBlock,
+  buildCoderSystemPrompt,
+  buildDesignCssBlock,
+  buildDesignPromptSummary,
+  buildEnvManifestPrompt,
+  buildFixerSystemPrompt,
+  buildPlannerArchitectureContract,
+  formatConversationMemoryBlock,
+  loadTemplateContext,
+} from "./prompts";
 import type { AgentRole, ChatMessage, MultiModelRouter, StreamTokenChunk } from "./router";
 import { CODING_TOOLS, executeCodingTool, installValidatedPackage } from "./tools";
 import { verifySandbox, type VerificationResult } from "./verifier";
+
+export { formatConversationMemoryBlock };
 
 export const AppSpecSchema = z.object({
   appName: z.string(),
@@ -166,158 +176,91 @@ const DEFAULT_CONFIG: HarnessConfig = {
 
 export type RunListener = (event: RunEvent, state: RunState) => void;
 
-function loadTemplateContext(): { agentsMd: string; dependencies: Record<string, string> } {
-  const templateDir = resolve(import.meta.dir, "../../../../templates/nextjs-supabase-base");
-  let agentsMd = "";
-  let dependencies: Record<string, string> = {};
+function compactToolCallArguments(rawArgs: string): string {
+  if (rawArgs.length <= 600) return rawArgs;
   try {
-    const agentsPath = join(templateDir, "AGENTS.md");
-    if (existsSync(agentsPath)) {
-      agentsMd = readFileSync(agentsPath, "utf8");
-    }
-    const pkgPath = join(templateDir, "package.json");
-    if (existsSync(pkgPath)) {
-      const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as {
-        dependencies?: Record<string, string>;
-      };
-      dependencies = pkg.dependencies ?? {};
-    }
+    const parsed = JSON.parse(rawArgs) as Record<string, unknown>;
+    const summary: Record<string, unknown> = { _compactedChars: rawArgs.length };
+    if (typeof parsed?.path === "string") summary.path = parsed.path;
+    if (typeof parsed?.packageName === "string") summary.packageName = parsed.packageName;
+    return JSON.stringify(summary);
   } catch {
-    // Fallback to sandbox reads later
+    return JSON.stringify({ _compactedChars: rawArgs.length });
   }
-  return { agentsMd, dependencies };
 }
 
-function buildDesignCssBlock(design?: DesignPreferences): string {
-  const tokens = resolvePaletteTokens(design);
-  return `@import "tailwindcss";
-
-:root {
-  --app-bg: ${tokens.background};
-  --app-surface: ${tokens.surface};
-  --app-fg: ${tokens.foreground};
-  --app-muted: ${tokens.muted};
-  --app-primary: ${tokens.primary};
-  --app-accent: ${tokens.accent};
-  --app-border: ${tokens.border};
-}
-
-@theme inline {
-  --color-background: var(--app-bg);
-  --color-surface: var(--app-surface);
-  --color-foreground: var(--app-fg);
-  --color-muted: var(--app-muted);
-  --color-primary: var(--app-primary);
-  --color-accent: var(--app-accent);
-  --color-border: var(--app-border);
-}
-
-body {
-  background-color: var(--app-bg);
-  color: var(--app-fg);
-}
-`;
-}
-
-function buildDesignPromptSummary(design?: DesignPreferences, uiPolicy?: UiGuardPolicy): string {
-  const tokens = resolvePaletteTokens(design);
-  const rules = [
-    `Theme Mode: ${tokens.themeMode}`,
-    `Palette Preset: ${tokens.preset} | Style Mood: ${tokens.styleMood} | Font Style: ${tokens.fontStyle}`,
-    `CSS Tokens already wired in src/app/globals.css: --app-bg=${tokens.background}, --app-surface=${tokens.surface}, --app-fg=${tokens.foreground}, --app-muted=${tokens.muted}, --app-primary=${tokens.primary}, --app-accent=${tokens.accent}, --app-border=${tokens.border}`,
-    `Use these CSS variables (or Tailwind classes bg-[var(--app-bg)], bg-[var(--app-surface)], text-[var(--app-fg)], text-[var(--app-muted)], bg-[var(--app-primary)], text-[var(--app-accent)], border-[var(--app-border)]) consistently across pages.`,
-    `Icon & Emoji Guardrail: NEVER emit Unicode emojis anywhere in JSX, headings, buttons, placeholders, or comments. Always use icons from pre-installed \`lucide-react\`.`,
-  ];
-  if (!uiPolicy?.allowPurple) {
-    rules.push(
-      `Color Guardrail: No purple/violet palette was requested — strictly stay inside the CSS tokens above and clean neutral slate/zinc colors. NEVER use \`purple-*\`, \`violet-*\`, \`indigo-*\`, \`fuchsia-*\` classes or purple hex values.`,
-    );
-  }
-  if (!uiPolicy?.allowGradients) {
-    rules.push(
-      `Surface Guardrail: Build crisp solid surfaces with 1px \`border-[var(--app-border)]\` borders; avoid unrequested CSS/Tailwind hero gradients (\`bg-gradient-to-*\`, \`linear-gradient\`).`,
-    );
-  }
-  return rules.join("\n");
-}
-
-function buildEnvManifestPrompt(envKeys: string[]): string {
-  if (envKeys.length === 0) {
-    return "Configured environment variable keys: NONE (Skip-DB mode — no DATABASE_URL or Supabase keys are provisioned. Build self-contained/local-state or graceful fallback routes without requiring DATABASE_URL or Supabase Auth unless explicitly provided).";
-  }
-  return [
-    `Configured environment variable keys (values are already stored securely in .env.local — NEVER read .env.local and NEVER hardcode secret values):`,
-    ...envKeys.map((k) => `- ${k}`),
-    `Use ONLY these exact env var names via process.env.<KEY>. Keep non-NEXT_PUBLIC_* keys strictly on the server (Route Handlers / Server Components / Server Actions).`,
-  ].join("\n");
-}
-
-function buildPlannerArchitectureContract(hasDatabase: boolean, agentsMd: string, deps: Record<string, string>): string {
-  const protectedList = Array.from(PROTECTED_PACKAGES).join(", ");
-  const dbRules = hasDatabase
-    ? `- Frontend ('use client'): ONLY Supabase Auth, Storage uploads, and fetch('/api/*'). NEVER call supabase.from() or Prisma on the client.
-- Backend (/api/* Route Handlers, Server Components, Server Actions): Verify auth with supabase.auth.getUser() (if auth enabled), then query Postgres via Prisma 7 (getPrisma()).
-- prismaSchema: complete valid Prisma 7 schema starting with generator client { provider = "prisma-client" output = "../src/generated/prisma" } and datasource db { provider = "postgresql" } WITHOUT url = env(...) when dbTables > 0, else "".`
-    : `- Skip-DB mode: NO DATABASE_URL or Supabase project is attached. Set dbTables: [], prismaSchema: "", storageBuckets: [], sqlMigration: "" and avoid requiring Prisma or Supabase Auth credentials at runtime.`;
-
-  return `You are a Next.js 16 App Router + TypeScript + Tailwind v4 architect.
-Architecture contract:
-${dbRules}
-- Output strict JSON with keys:
-  - appName (kebab-case)
-  - summary (1-2 sentences)
-  - implementationPlan (3-6 concise build steps describing pages, APIs, auth/storage, and schema)
-  - routes (array starting with '/')
-  - apiRoutes (array including '/api/health')
-  - dbTables (array of model/table names)
-  - prismaSchema (Prisma 7 schema string or "")
-  - storageBuckets (array of Supabase Storage bucket names if app needs uploads, else [])
-  - sqlMigration (optional extra Postgres DDL/extensions if needed, else "")
-  - packages (extra npm packages ONLY if needed; \`zod\` and \`lucide-react\` are ALREADY pre-installed — NEVER include pinned template packages: ${protectedList}. If UI primitives are needed, use exact npm names like \`@radix-ui/react-dialog\`, \`clsx\`, \`tailwind-merge\` — never \`shadcn\` CLI or native binary packages like \`sharp\`).
-
-Pre-installed template rules:
-${agentsMd}
-
-Pre-installed dependencies: ${Object.keys(deps).join(", ")}`;
-}
-
-function compactLoopHistory(messages: ChatMessage[], maxChars: number): ChatMessage[] {
-  const totalChars = messages.reduce((sum, m) => sum + (m.content?.length ?? 0) + (m.tool_calls ? JSON.stringify(m.tool_calls).length : 0), 0);
+export function compactLoopHistory(messages: ChatMessage[], maxChars: number): ChatMessage[] {
+  const totalChars = messages.reduce(
+    (sum, m) =>
+      sum +
+      (m.content?.length ?? 0) +
+      (m.tool_calls ? JSON.stringify(m.tool_calls).length : 0),
+    0,
+  );
   if (totalChars <= maxChars || messages.length <= 6) {
     return messages;
   }
 
-  // Keep system + initial user prompt (first 2), plus most recent 6 messages; summarize middle tool outputs
+  // Keep system + initial user prompt (first 2), plus most recent 6 messages; compact middle turns
   const head = messages.slice(0, 2);
   const tail = messages.slice(-6);
   const middle = messages.slice(2, -6).map((m) => {
     if (m.role === "tool" && (m.content?.length ?? 0) > 350) {
       return { ...m, content: `${m.content!.slice(0, 300)}\n... [truncated earlier tool output]` };
     }
+    if (m.role === "assistant" && m.tool_calls?.length) {
+      const hasLargeArgs = m.tool_calls.some((tc) => tc.function.arguments.length > 600);
+      if (hasLargeArgs) {
+        return {
+          ...m,
+          tool_calls: m.tool_calls.map((tc) => ({
+            ...tc,
+            function: {
+              ...tc.function,
+              arguments: compactToolCallArguments(tc.function.arguments),
+            },
+          })),
+        };
+      }
+    }
     return m;
   });
   return [...head, ...middle, ...tail];
-}
-
-export function formatConversationMemoryBlock(turns?: ConversationTurn[]): string {
-  if (!turns || turns.length === 0) return "";
-  const recent = turns.slice(-6);
-  const lines = recent.map((t, idx) => {
-    const filesLabel =
-      t.filesChanged.length > 0
-        ? ` | files: ${t.filesChanged.slice(0, 12).join(", ")}${
-            t.filesChanged.length > 12 ? ` (+${t.filesChanged.length - 12} more)` : ""
-          }`
-        : "";
-    return `${idx + 1}. [${t.mode}/${t.status}] "${t.prompt.slice(0, 180)}" -> ${t.summary.slice(0, 200)} | routes: ${t.routes.join(", ") || "/"}${filesLabel}`;
-  });
-  return `\n<conversation_memory>\nPrevious completed turns in this project (preserve existing features unless explicitly changed):\n${lines.join("\n")}\n</conversation_memory>`.slice(0, 3200);
 }
 
 function appendConversationTurn(state: RunState, turn: ConversationTurn): void {
   const existing = state.conversationTurns ?? [];
   existing.push(turn);
   state.conversationTurns = existing.length > 25 ? existing.slice(-25) : existing;
+}
+
+function buildDestructiveSqlConfirmation(
+  sqlMigration: string,
+  reason: string,
+): PendingConfirmation | null {
+  if (!sqlMigration.trim()) return null;
+  const sqlGuard = detectDestructiveIntent(sqlMigration);
+  if (
+    !sqlGuard.isDestructive &&
+    !/\b(DROP\s+(?:DATABASE|SCHEMA|TABLE)|TRUNCATE\s+TABLE)\b/i.test(sqlMigration)
+  ) {
+    return null;
+  }
+  return {
+    id: `confirm-sql-${crypto.randomUUID().slice(0, 8)}`,
+    action: "DESTRUCTIVE_SQL_MIGRATION",
+    severity: "critical",
+    reason,
+    impactSummary: sqlMigration.slice(0, 500),
+    requiredPhrase: "CONFIRM DELETE",
+    matchedSignals: sqlGuard.matches.length > 0 ? sqlGuard.matches : ["destructive SQL"],
+  };
+}
+
+function getGateRank(gate: VerificationResult["failedGate"]): number {
+  if (gate === "GATE_2_RUNTIME") return 2;
+  if (gate === "GATE_1_STATIC") return 1;
+  return 0;
 }
 
 export class HarnessRunner {
@@ -329,6 +272,74 @@ export class HarnessRunner {
     config?: Partial<HarnessConfig>,
   ) {
     this.config = { ...DEFAULT_CONFIG, ...config };
+  }
+
+  private createPhaseTracker(
+    state: RunState,
+    prefix: "phase" | "iterate",
+    onEvent?: RunListener,
+  ) {
+    let spanId = newSpanId();
+    let spanStartedAt = Date.now();
+    let activePhase: RunPhase | null = null;
+    const pendingFlushes = new Set<Promise<void>>();
+
+    const flushPhaseSpan = (status: TraceSpanStatus = "OK", error?: string): Promise<void> => {
+      if (!activePhase) return Promise.resolve();
+      const endedAt = Date.now();
+      const flushedPhase = activePhase;
+      const flushedSpanId = spanId;
+      const flushedStartedAt = spanStartedAt;
+      // Reset synchronously BEFORE awaiting DB write so rapid emit() transitions cannot be clobbered
+      activePhase = null;
+
+      const p = this.recordSpan(state, {
+        spanId: flushedSpanId,
+        kind: "PHASE",
+        name: `${prefix}:${flushedPhase}`,
+        phase: flushedPhase,
+        status,
+        durationMs: endedAt - flushedStartedAt,
+        startedAtMs: flushedStartedAt,
+        error,
+      }).finally(() => {
+        pendingFlushes.delete(p);
+      });
+      pendingFlushes.add(p);
+      return p;
+    };
+
+    const emit = (phase: RunPhase, message: string) => {
+      if (phase !== activePhase && phase !== "READY" && phase !== "FAILED") {
+        void flushPhaseSpan("OK");
+        spanId = newSpanId();
+        spanStartedAt = Date.now();
+        activePhase = phase;
+      }
+      state.phase = phase;
+      state.lastActivityAt = Date.now();
+      const evt: RunEvent = {
+        id: `${state.id}-${state.events.length + 1}`,
+        timestamp: new Date().toISOString(),
+        phase,
+        message,
+      };
+      state.events.push(evt);
+      onEvent?.(evt, state);
+    };
+
+    const flushAll = async (status: TraceSpanStatus = "OK", error?: string): Promise<void> => {
+      await flushPhaseSpan(status, error);
+      if (pendingFlushes.size > 0) {
+        await Promise.allSettled(Array.from(pendingFlushes));
+      }
+    };
+
+    return {
+      emit,
+      flushAll,
+      getCurrentSpanId: () => spanId,
+    };
   }
 
   private emitStreamChunk(
@@ -637,44 +648,11 @@ export class HarnessRunner {
         };
 
     const creditsAtStart = state.creditsUsed ?? 0;
-    let phaseSpanId = newSpanId();
-    let phaseSpanStartedAt = Date.now();
-    let activeSpanPhase: RunPhase | null = null;
-
-    const flushPhaseSpan = async (status: TraceSpanStatus = "OK", error?: string) => {
-      if (!activeSpanPhase) return;
-      const endedAt = Date.now();
-      await this.recordSpan(state, {
-        spanId: phaseSpanId,
-        kind: "PHASE",
-        name: `phase:${activeSpanPhase}`,
-        phase: activeSpanPhase,
-        status,
-        durationMs: endedAt - phaseSpanStartedAt,
-        startedAtMs: phaseSpanStartedAt,
-        error,
-      });
-      activeSpanPhase = null;
-    };
-
-    const emit = (phase: RunPhase, message: string) => {
-      if (phase !== activeSpanPhase && phase !== "READY" && phase !== "FAILED") {
-        void flushPhaseSpan("OK");
-        phaseSpanId = newSpanId();
-        phaseSpanStartedAt = Date.now();
-        activeSpanPhase = phase;
-      }
-      state.phase = phase;
-      state.lastActivityAt = Date.now();
-      const evt: RunEvent = {
-        id: `${state.id}-${state.events.length + 1}`,
-        timestamp: new Date().toISOString(),
-        phase,
-        message,
-      };
-      state.events.push(evt);
-      params.onEvent?.(evt, state);
-    };
+    const { emit, flushAll, getCurrentSpanId } = this.createPhaseTracker(
+      state,
+      "phase",
+      params.onEvent,
+    );
 
     const checkBudget = () => {
       if (params.signal?.aborted) {
@@ -694,8 +672,10 @@ export class HarnessRunner {
           "AWAITING_DB_SETUP",
           "Configure Supabase database & password (or skip DB) in the popup to proceed.",
         );
+        await flushAll("OK");
         return { state };
       }
+      state.requireDbSetup = false;
 
       const templateCtx = loadTemplateContext();
       const envManifest = buildEnvManifestPrompt(state.envKeys);
@@ -714,10 +694,7 @@ export class HarnessRunner {
       const answersBlock = state.clarificationAnswers
         ? `\nUser Clarification Answers:\n${JSON.stringify(state.clarificationAnswers, null, 2)}`
         : "";
-      const assetsBlock =
-        state.assets.length > 0
-          ? `\nUploaded Static Assets already placed in sandbox:\n${state.assets.map((p) => `- ${p} (reference in UI as /${p.replace(/^public\//, "")})`).join("\n")}`
-          : "\nLogo / Brand Asset: No custom logo uploaded — generate a clean custom SVG brand mark at public/assets/logo.svg matching the selected colour palette and reference it as /assets/logo.svg.";
+      const assetsBlock = buildAssetsPromptBlock(state.assets);
 
       let appSpec: AppSpec;
       if (state.appSpec && (state.planApproved || state.confirmDestructive)) {
@@ -757,7 +734,7 @@ export class HarnessRunner {
             totalTokens: preflight.usage.totalTokens,
           });
           await this.recordSpan(state, {
-            parentSpanId: phaseSpanId,
+            parentSpanId: getCurrentSpanId(),
             kind: "LLM_CALL",
             name: "preflight:triage",
             phase: "PREFLIGHT",
@@ -775,7 +752,7 @@ export class HarnessRunner {
         if (preflight.status === "NEEDS_CONFIRMATION") {
           state.pendingConfirmation = preflight.confirmation;
           emit("AWAITING_CONFIRMATION", preflight.confirmation.reason);
-          await flushPhaseSpan("OK");
+          await flushAll("OK");
           return { state };
         }
 
@@ -785,7 +762,7 @@ export class HarnessRunner {
             "AWAITING_CLARIFICATION",
             `Waiting for user input on ${preflight.questions.length} clarifying question(s).`,
           );
-          await flushPhaseSpan("OK");
+          await flushAll("OK");
           return { state };
         }
 
@@ -825,7 +802,7 @@ export class HarnessRunner {
           totalTokens: planRes.totalTokens ?? 0,
         });
         await this.recordSpan(state, {
-          parentSpanId: phaseSpanId,
+          parentSpanId: getCurrentSpanId(),
           kind: "LLM_CALL",
           name: "planner:generateJSON",
           phase: "PLAN",
@@ -842,22 +819,15 @@ export class HarnessRunner {
       }
 
       // Secondary destructive guard on planned SQL migration
-      if (appSpec.sqlMigration.trim() && !state.confirmDestructive) {
-        const sqlGuard = detectDestructiveIntent(appSpec.sqlMigration);
-        if (
-          sqlGuard.isDestructive ||
-          /\b(DROP\s+(?:DATABASE|SCHEMA|TABLE)|TRUNCATE\s+TABLE)\b/i.test(appSpec.sqlMigration)
-        ) {
-          state.pendingConfirmation = {
-            id: `confirm-sql-${crypto.randomUUID().slice(0, 8)}`,
-            action: "DESTRUCTIVE_SQL_MIGRATION",
-            severity: "critical",
-            reason: "The planned SQL migration contains destructive DROP/TRUNCATE statements.",
-            impactSummary: appSpec.sqlMigration.slice(0, 500),
-            requiredPhrase: "CONFIRM DELETE",
-            matchedSignals: sqlGuard.matches.length > 0 ? sqlGuard.matches : ["destructive SQL"],
-          };
-          emit("AWAITING_CONFIRMATION", state.pendingConfirmation.reason);
+      if (!state.confirmDestructive) {
+        const pendingSql = buildDestructiveSqlConfirmation(
+          appSpec.sqlMigration,
+          "The planned SQL migration contains destructive DROP/TRUNCATE statements.",
+        );
+        if (pendingSql) {
+          state.pendingConfirmation = pendingSql;
+          emit("AWAITING_CONFIRMATION", pendingSql.reason);
+          await flushAll("OK");
           return { state };
         }
       }
@@ -868,8 +838,10 @@ export class HarnessRunner {
           "AWAITING_PLAN_APPROVAL",
           "Plan ready for review. Approve, edit, or request revisions before provisioning DB and generating code.",
         );
+        await flushAll("OK");
         return { state };
       }
+      state.planApproved = true;
 
       // 2. PROVISION_DB
       let effectiveEnv: Record<string, string> = { ...cleanEnv };
@@ -922,6 +894,7 @@ export class HarnessRunner {
                 },
               ];
               emit("AWAITING_CLARIFICATION", safeErr);
+              await flushAll("OK");
               return { state };
             }
             throw new Error(safeErr);
@@ -978,7 +951,7 @@ export class HarnessRunner {
       state.sandboxState = "RUNNING";
       const bootCredits = await this.trackCredits(state, { kind: "SANDBOX_BOOT" });
       await this.recordSpan(state, {
-        parentSpanId: phaseSpanId,
+        parentSpanId: getCurrentSpanId(),
         kind: "SANDBOX",
         name: `sandbox:boot:${this.sandboxProvider.name}`,
         phase: "BOOT_SANDBOX",
@@ -1024,7 +997,7 @@ export class HarnessRunner {
       const genRes = await this.runToolLoop({
         role: "coder",
         phase: "GENERATE_CODE",
-        parentSpanId: phaseSpanId,
+        parentSpanId: getCurrentSpanId(),
         state,
         sandbox,
         requireFileMutation: true,
@@ -1035,20 +1008,14 @@ export class HarnessRunner {
         messages: [
           {
             role: "system",
-            content: `You are an expert Next.js 16 + TypeScript + React 19 + Tailwind v4 developer.
-
-${agentsMd}
-
-${designSummary}
-
-${updatedEnvManifest}
-
-Tools & Budget Rules:
-- You have at most ${this.config.maxToolCallsPerPhase} tool steps. Plan efficiently and write all required pages (${appSpec.routes.join(", ")}) and API routes (${appSpec.apiRoutes.join(", ")}).
-- \`zod\` (^4.6.7) and \`lucide-react\` are ALREADY pre-installed in the workspace — use them directly; never put Unicode emojis in UI/code.
-- Use \`listDocs\`, \`grep\`, or \`readFile\` on \`docs/SUPABASE_NEXT16_GUIDE.md\` and \`node_modules/next/dist/docs/*\` if you need exact API signatures.
-- Run \`runTypecheck\` before finishing if you have steps remaining.
-- Do not touch protected config files (package.json, .npmrc, next.config.*, prisma.config.ts, src/lib/prisma.ts, src/lib/supabase/*, src/app/api/health/route.ts).`,
+            content: buildCoderSystemPrompt({
+              agentsMd,
+              designSummary,
+              envManifest: updatedEnvManifest,
+              maxToolCallsPerPhase: this.config.maxToolCallsPerPhase,
+              appSpec,
+              mode: "initial",
+            }),
           },
           {
             role: "user",
@@ -1093,7 +1060,7 @@ Tools & Budget Rules:
         state.previewUrl = server.previewUrl;
       }
       state.finishedAt = Date.now();
-      await flushPhaseSpan("OK");
+      await flushAll("OK");
       appendConversationTurn(state, {
         id: `turn-${(state.conversationTurns?.length ?? 0) + 1}`,
         timestamp: new Date().toISOString(),
@@ -1113,7 +1080,7 @@ Tools & Budget Rules:
         err instanceof Error ? err.message : String(err),
       );
       state.finishedAt = Date.now();
-      await flushPhaseSpan("ERROR", state.error);
+      await flushAll("ERROR", state.error);
       appendConversationTurn(state, {
         id: `turn-${(state.conversationTurns?.length ?? 0) + 1}`,
         timestamp: new Date().toISOString(),
@@ -1146,6 +1113,7 @@ Tools & Budget Rules:
   async replan(params: {
     state: RunState;
     feedback: string;
+    sandbox?: SandboxInstance;
     onEvent?: RunListener;
     onStreamChunk?: (chunk: StreamChunkEvent) => void;
     signal?: AbortSignal;
@@ -1176,6 +1144,12 @@ Tools & Budget Rules:
       });
       const designSummary = buildDesignPromptSummary(state.design, uiPolicy);
       const memoryBlock = formatConversationMemoryBlock(state.conversationTurns);
+      const codebaseContext = params.sandbox
+        ? await buildCodebaseContext(
+            params.sandbox,
+            `${state.pendingFollowUpPrompt ?? ""} ${cleanFeedback}`,
+          ).catch(() => "")
+        : "";
       const hasDatabase = Boolean(
         state.supabaseProjectId ||
           state.envKeys.includes("DATABASE_URL") ||
@@ -1192,15 +1166,15 @@ Tools & Budget Rules:
         messages: [
           {
             role: "system",
-            content: buildPlannerArchitectureContract(
+            content: `${buildPlannerArchitectureContract(
               hasDatabase,
               templateCtx.agentsMd,
               templateCtx.dependencies,
-            ),
+            )}${codebaseContext ? `\n\nWhen modifying an existing codebase, cite exact existing paths in implementationPlan rather than creating duplicate parallel files, and preserve all existing Prisma models unless explicitly removing them (or use prismaSchema: "" if no schema change is needed).` : ""}`,
           },
           {
             role: "user",
-            content: `${state.pendingFollowUpMode && state.pendingFollowUpPrompt ? `Original Prompt: <user_prompt>\n${state.prompt}\n</user_prompt>\nActive Change Request: <user_prompt>\n${state.pendingFollowUpPrompt}\n</user_prompt>` : `Original Prompt: <user_prompt>\n${state.prompt}\n</user_prompt>`}${memoryBlock}\n\nPrevious Plan:\n${JSON.stringify(state.appSpec, null, 2)}\n\nUser Revision Feedback:\n<user_feedback>\n${cleanFeedback}\n</user_feedback>\n\n${designSummary}\n\n${envManifest}`,
+            content: `${state.pendingFollowUpMode && state.pendingFollowUpPrompt ? `Original Prompt: <user_prompt>\n${state.prompt}\n</user_prompt>\nActive Change Request: <user_prompt>\n${state.pendingFollowUpPrompt}\n</user_prompt>` : `Original Prompt: <user_prompt>\n${state.prompt}\n</user_prompt>`}${memoryBlock}${codebaseContext ? `\n\n${codebaseContext}` : ""}\n\nPrevious Plan:\n${JSON.stringify(state.appSpec, null, 2)}\n\nUser Revision Feedback:\n<user_feedback>\n${cleanFeedback}\n</user_feedback>\n\n${designSummary}\n\n${envManifest}`,
           },
         ],
       });
@@ -1229,22 +1203,14 @@ Tools & Budget Rules:
         startedAtMs: planStartMs,
       });
 
-      if (state.appSpec.sqlMigration.trim() && !state.confirmDestructive) {
-        const sqlGuard = detectDestructiveIntent(state.appSpec.sqlMigration);
-        if (
-          sqlGuard.isDestructive ||
-          /\b(DROP\s+(?:DATABASE|SCHEMA|TABLE)|TRUNCATE\s+TABLE)\b/i.test(state.appSpec.sqlMigration)
-        ) {
-          state.pendingConfirmation = {
-            id: `confirm-sql-${crypto.randomUUID().slice(0, 8)}`,
-            action: "DESTRUCTIVE_SQL_MIGRATION",
-            severity: "critical",
-            reason: "The revised SQL migration contains destructive DROP/TRUNCATE statements.",
-            impactSummary: state.appSpec.sqlMigration.slice(0, 500),
-            requiredPhrase: "CONFIRM DELETE",
-            matchedSignals: sqlGuard.matches.length > 0 ? sqlGuard.matches : ["destructive SQL"],
-          };
-          emit("AWAITING_CONFIRMATION", state.pendingConfirmation.reason);
+      if (!state.confirmDestructive) {
+        const pendingSql = buildDestructiveSqlConfirmation(
+          state.appSpec.sqlMigration,
+          "The revised SQL migration contains destructive DROP/TRUNCATE statements.",
+        );
+        if (pendingSql) {
+          state.pendingConfirmation = pendingSql;
+          emit("AWAITING_CONFIRMATION", pendingSql.reason);
           return state;
         }
       }
@@ -1299,43 +1265,11 @@ Tools & Budget Rules:
       };
     }
 
-    let iterPhaseSpanId = newSpanId();
-    let iterPhaseStartedAt = Date.now();
-    let activeIterPhase: RunPhase | null = null;
-    const flushIterPhase = async (status: TraceSpanStatus = "OK", error?: string) => {
-      if (!activeIterPhase) return;
-      const endedAt = Date.now();
-      await this.recordSpan(state, {
-        spanId: iterPhaseSpanId,
-        kind: "PHASE",
-        name: `iterate:${activeIterPhase}`,
-        phase: activeIterPhase,
-        status,
-        durationMs: endedAt - iterPhaseStartedAt,
-        startedAtMs: iterPhaseStartedAt,
-        error,
-      });
-      activeIterPhase = null;
-    };
-
-    const emit = (phase: RunPhase, message: string) => {
-      if (phase !== activeIterPhase && phase !== "READY" && phase !== "FAILED") {
-        void flushIterPhase("OK");
-        iterPhaseSpanId = newSpanId();
-        iterPhaseStartedAt = Date.now();
-        activeIterPhase = phase;
-      }
-      state.phase = phase;
-      state.lastActivityAt = Date.now();
-      const evt: RunEvent = {
-        id: `${state.id}-${state.events.length + 1}`,
-        timestamp: new Date().toISOString(),
-        phase,
-        message,
-      };
-      state.events.push(evt);
-      params.onEvent?.(evt, state);
-    };
+    const { emit, flushAll, getCurrentSpanId } = this.createPhaseTracker(
+      state,
+      "iterate",
+      params.onEvent,
+    );
 
     const checkBudget = () => {
       if (params.signal?.aborted) {
@@ -1404,7 +1338,7 @@ Tools & Budget Rules:
             totalTokens: preflight.usage.totalTokens,
           });
           await this.recordSpan(state, {
-            parentSpanId: iterPhaseSpanId,
+            parentSpanId: getCurrentSpanId(),
             kind: "LLM_CALL",
             name: "iterate:triage",
             phase: "PREFLIGHT",
@@ -1422,7 +1356,7 @@ Tools & Budget Rules:
         if (preflight.status === "NEEDS_CONFIRMATION") {
           state.pendingConfirmation = preflight.confirmation;
           emit("AWAITING_CONFIRMATION", preflight.confirmation.reason);
-          await flushIterPhase("OK");
+          await flushAll("OK");
           return { state };
         }
 
@@ -1432,7 +1366,7 @@ Tools & Budget Rules:
             "AWAITING_CLARIFICATION",
             `Waiting for your answers on ${preflight.questions.length} follow-up question(s).`,
           );
-          await flushIterPhase("OK");
+          await flushAll("OK");
           return { state };
         }
 
@@ -1440,6 +1374,7 @@ Tools & Budget Rules:
         const followUpAnswersBlock = params.clarificationAnswers
           ? `\nUser Clarification Answers:\n${JSON.stringify(params.clarificationAnswers, null, 2)}`
           : "";
+        const codebaseContext = await buildCodebaseContext(sandbox, cleanFollowUp).catch(() => "");
         const iterPlanStart = Date.now();
         const planRes = await this.router.generateJSON({
           role: "planner",
@@ -1454,11 +1389,15 @@ Tools & Budget Rules:
                 hasDatabase,
                 templateCtx.agentsMd,
                 templateCtx.dependencies,
-              )}\n\nYou are planning an incremental update to an existing app: preserve existing working routes/models unless asked to remove them.`,
+              )}\n\nYou are planning an incremental update to an existing app:
+- Inspect <codebase_context> (Prisma schema, module index, and keyword-matched excerpts) BEFORE planning any file edits.
+- Prefer modifying existing API routes, helpers, and UI components shown in <codebase_context> instead of creating duplicate parallel files/endpoints. Cite the exact existing file paths in implementationPlan.
+- Preserve existing working routes and Prisma models unless asked to remove them (set prismaSchema: "" if no DB schema change is needed, or include the full updated schema preserving existing models).
+- Put all new app routes/components strictly under src/ (never root app/ or components/).`,
             },
             {
               role: "user",
-              content: `Follow-up Request: <user_prompt>\n${cleanFollowUp}\n</user_prompt>${followUpAnswersBlock}${memoryBlock}\n\nCurrent AppSpec:\n${JSON.stringify(state.appSpec, null, 2)}\n\nExisting Files:\n${fileTree}\n\n${designSummary}\n\n${envManifest}`,
+              content: `Follow-up Request: <user_prompt>\n${cleanFollowUp}\n</user_prompt>${followUpAnswersBlock}${memoryBlock}${codebaseContext ? `\n\n${codebaseContext}` : ""}\n\nCurrent AppSpec:\n${JSON.stringify(state.appSpec, null, 2)}\n\nExisting Files:\n${fileTree}\n\n${designSummary}\n\n${envManifest}`,
             },
           ],
         });
@@ -1473,7 +1412,7 @@ Tools & Budget Rules:
           totalTokens: planRes.totalTokens ?? 0,
         });
         await this.recordSpan(state, {
-          parentSpanId: iterPhaseSpanId,
+          parentSpanId: getCurrentSpanId(),
           kind: "LLM_CALL",
           name: "iterate:planner",
           phase: "PLAN",
@@ -1488,23 +1427,15 @@ Tools & Budget Rules:
         });
         emit("PLAN", `Planned update "${state.appSpec.appName}" via ${planRes.provider}/${planRes.model}`);
 
-        if (state.appSpec.sqlMigration.trim() && !(params.confirmDestructive ?? state.confirmDestructive)) {
-          const sqlGuard = detectDestructiveIntent(state.appSpec.sqlMigration);
-          if (
-            sqlGuard.isDestructive ||
-            /\b(DROP\s+(?:DATABASE|SCHEMA|TABLE)|TRUNCATE\s+TABLE)\b/i.test(state.appSpec.sqlMigration)
-          ) {
-            state.pendingConfirmation = {
-              id: `confirm-sql-${crypto.randomUUID().slice(0, 8)}`,
-              action: "DESTRUCTIVE_SQL_MIGRATION",
-              severity: "critical",
-              reason: "The planned SQL migration contains destructive DROP/TRUNCATE statements.",
-              impactSummary: state.appSpec.sqlMigration.slice(0, 500),
-              requiredPhrase: "CONFIRM DELETE",
-              matchedSignals: sqlGuard.matches.length > 0 ? sqlGuard.matches : ["destructive SQL"],
-            };
-            emit("AWAITING_CONFIRMATION", state.pendingConfirmation.reason);
-            await flushIterPhase("OK");
+        if (!(params.confirmDestructive ?? state.confirmDestructive)) {
+          const pendingSql = buildDestructiveSqlConfirmation(
+            state.appSpec.sqlMigration,
+            "The planned SQL migration contains destructive DROP/TRUNCATE statements.",
+          );
+          if (pendingSql) {
+            state.pendingConfirmation = pendingSql;
+            emit("AWAITING_CONFIRMATION", pendingSql.reason);
+            await flushAll("OK");
             return { state };
           }
         }
@@ -1514,9 +1445,10 @@ Tools & Budget Rules:
             "AWAITING_PLAN_APPROVAL",
             "Change plan ready for your review. Approve, edit, or revise before modifying code.",
           );
-          await flushIterPhase("OK");
+          await flushAll("OK");
           return { state };
         }
+        state.planApproved = true;
       } else {
         emit("PLAN", "Applying approved follow-up plan...");
       }
@@ -1561,11 +1493,12 @@ Tools & Budget Rules:
         failedIterPackages.length > 0
           ? `\n\n<package_install_warnings>\nThese planned packages failed to install and must NOT be imported unless fixed via \`installPackage\`:\n${failedIterPackages.map((p) => `- ${p}`).join("\n")}\n</package_install_warnings>`
           : "";
+      const coderCodebaseContext = await buildCodebaseContext(sandbox, cleanFollowUp).catch(() => "");
 
       await this.runToolLoop({
         role: "coder",
         phase: "GENERATE_CODE",
-        parentSpanId: iterPhaseSpanId,
+        parentSpanId: getCurrentSpanId(),
         state,
         sandbox,
         requireFileMutation: false,
@@ -1576,11 +1509,18 @@ Tools & Budget Rules:
         messages: [
           {
             role: "system",
-            content: `You are an expert Next.js 16 + TypeScript + Prisma 7 developer updating an existing verified project. \`zod\` (^4.6.7) and \`lucide-react\` are already pre-installed. Never emit Unicode emojis in code/UI.\n\n${agentsMd}\n\n${designSummary}\n\n${envManifest}\n\nPrefer applyPatch for targeted edits. Use grep to locate existing code and runTypecheck before finishing.`,
+            content: buildCoderSystemPrompt({
+              agentsMd,
+              designSummary,
+              envManifest,
+              maxToolCallsPerPhase: this.config.maxToolCallsPerPhase,
+              appSpec: activeSpec,
+              mode: "iterate",
+            }),
           },
           {
             role: "user",
-            content: `Follow-up Request: <user_prompt>\n${cleanFollowUp}\n</user_prompt>${params.clarificationAnswers ? `\nClarification Answers:\n${JSON.stringify(params.clarificationAnswers, null, 2)}` : ""}${memoryBlock}${iterPkgWarning}\n\nApproved Updated AppSpec:\n${JSON.stringify(activeSpec, null, 2)}\n\nExisting Files:\n${updatedFileTree}`,
+            content: `Follow-up Request: <user_prompt>\n${cleanFollowUp}\n</user_prompt>${params.clarificationAnswers ? `\nClarification Answers:\n${JSON.stringify(params.clarificationAnswers, null, 2)}` : ""}${memoryBlock}${coderCodebaseContext ? `\n\n${coderCodebaseContext}` : ""}${iterPkgWarning}\n\nApproved Updated AppSpec:\n${JSON.stringify(activeSpec, null, 2)}\n\nExisting Files:\n${updatedFileTree}`,
           },
         ],
         onTool: (name) => emit("GENERATE_CODE", `Tool: ${name}`),
@@ -1617,7 +1557,7 @@ Tools & Budget Rules:
         state.previewUrl = server.previewUrl;
       }
       state.finishedAt = Date.now();
-      await flushIterPhase("OK");
+      await flushAll("OK");
       appendConversationTurn(state, {
         id: `turn-${(state.conversationTurns?.length ?? 0) + 1}`,
         timestamp: new Date().toISOString(),
@@ -1637,7 +1577,7 @@ Tools & Budget Rules:
         err instanceof Error ? err.message : String(err),
       );
       state.finishedAt = Date.now();
-      await flushIterPhase("ERROR", state.error);
+      await flushAll("ERROR", state.error);
       appendConversationTurn(state, {
         id: `turn-${(state.conversationTurns?.length ?? 0) + 1}`,
         timestamp: new Date().toISOString(),
@@ -1673,6 +1613,7 @@ Tools & Budget Rules:
     const { sandbox, state, appSpec, emit, checkBudget } = params;
     let lastVerification: VerificationResult | undefined;
     let bestGoodCheckpoint = state.checkpoints[state.checkpoints.length - 1] ?? state.checkpoints[0];
+    let bestGateRank = -1;
     let bestErrorCount = Number.POSITIVE_INFINITY;
 
     for (let attempt = 0; attempt <= this.config.maxRepairRetries; attempt++) {
@@ -1752,21 +1693,23 @@ Tools & Budget Rules:
       const prevAttempt = state.attempts[state.attempts.length - 1];
       state.attempts.push(compacted);
 
-      if (compacted.errorCount <= bestErrorCount) {
+      const currentRank = getGateRank(compacted.failedGate);
+      const isProgress =
+        currentRank > bestGateRank ||
+        (currentRank === bestGateRank && compacted.errorCount <= bestErrorCount);
+      const isRegression =
+        bestGateRank >= 0 &&
+        (currentRank < bestGateRank ||
+          (currentRank === bestGateRank && compacted.errorCount > bestErrorCount));
+
+      if (isProgress) {
+        bestGateRank = currentRank;
         bestErrorCount = compacted.errorCount;
         bestGoodCheckpoint = state.checkpoints[state.checkpoints.length - 1] ?? bestGoodCheckpoint;
-      }
-
-      // Regression rollback to the explicit best checkpoint seen so far
-      if (
-        prevAttempt &&
-        prevAttempt.failedGate === compacted.failedGate &&
-        compacted.errorCount > prevAttempt.errorCount &&
-        bestGoodCheckpoint
-      ) {
+      } else if (isRegression && bestGoodCheckpoint) {
         emit(
           "REPAIR",
-          `Regression detected (${compacted.errorCount} > ${prevAttempt.errorCount} errors). Rolling back to ${bestGoodCheckpoint.slice(0, 7)}...`,
+          `Regression detected (gate=${compacted.failedGate}, ${compacted.errorCount} vs best ${bestErrorCount} errors). Rolling back to ${bestGoodCheckpoint.slice(0, 7)}...`,
         );
         const rbStart = Date.now();
         await sandbox.gitRollback(bestGoodCheckpoint);
@@ -1779,7 +1722,7 @@ Tools & Budget Rules:
           attributes: {
             toCheckpoint: bestGoodCheckpoint,
             errorCount: compacted.errorCount,
-            prevErrorCount: prevAttempt.errorCount,
+            bestErrorCount,
           },
         });
       }
@@ -1807,7 +1750,11 @@ Tools & Budget Rules:
         messages: [
           {
             role: "system",
-            content: `You are a Next.js 16 repair specialist. Read target files first, then fix ONLY the reported failure using applyPatch, writeFile, or deleteFile. Never use pages/, next/router, Unicode emojis, or unrequested purple gradients.\n\n${params.agentsMd}\n\n${params.designSummary}\n\n${params.envManifest}`,
+            content: buildFixerSystemPrompt({
+              agentsMd: params.agentsMd,
+              designSummary: params.designSummary,
+              envManifest: params.envManifest,
+            }),
           },
           {
             role: "user",
@@ -1910,13 +1857,6 @@ Tools & Budget Rules:
       }
 
       for (const call of calls) {
-        if (
-          call.function.name === "writeFile" ||
-          call.function.name === "applyPatch" ||
-          call.function.name === "deleteFile"
-        ) {
-          mutatedFiles = true;
-        }
         params.onTool?.(call.function.name);
         const toolStartMs = Date.now();
         const output = await executeCodingTool(
@@ -1927,6 +1867,14 @@ Tools & Budget Rules:
           params.uiPolicy,
         );
         const toolFailed = /^error:/i.test(output);
+        if (
+          !toolFailed &&
+          (call.function.name === "writeFile" ||
+            call.function.name === "applyPatch" ||
+            call.function.name === "deleteFile")
+        ) {
+          mutatedFiles = true;
+        }
         await this.recordSpan(params.state, {
           parentSpanId: params.parentSpanId,
           kind: "TOOL_CALL",

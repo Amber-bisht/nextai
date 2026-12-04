@@ -285,6 +285,7 @@ async function getOrLoadRun(runId: string, ownerEmail: string): Promise<StoredRu
 }
 
 function broadcastEvent(entry: StoredRun, evt: RunEvent, state: RunState) {
+  state.phase = evt.phase;
   entry.state = state;
   void savePersistedRunState(state).catch(() => {});
   void updateProjectByRunId(state.id, { status: state.phase }).catch(() => {});
@@ -1002,6 +1003,7 @@ runsRoute.post("/:id/cancel", async (c) => {
   entry.abortController?.abort();
   entry.transitionBusy = false;
   await entry.server?.stop().catch(() => {});
+  entry.state.phase = "FAILED";
   entry.state.error = "Cancelled by user.";
   entry.state.finishedAt = Date.now();
   broadcastEvent(
@@ -1040,7 +1042,10 @@ runsRoute.post("/:id/confirm", async (c) => {
   }
 
   if (!parsed.data.confirmed) {
+    entry.state.phase = "FAILED";
     entry.state.pendingConfirmation = undefined;
+    entry.state.pendingFollowUpMode = undefined;
+    entry.state.pendingFollowUpPrompt = undefined;
     entry.state.error = "Destructive operation cancelled by user.";
     entry.state.finishedAt = Date.now();
     broadcastEvent(
@@ -1289,6 +1294,7 @@ runsRoute.post("/:id/approve-plan", async (c) => {
   }
 
   if (!parsed.data.approved) {
+    entry.state.phase = "FAILED";
     entry.state.error = "Build cancelled by user during plan review.";
     entry.state.finishedAt = Date.now();
     entry.state.pendingFollowUpMode = undefined;
@@ -1386,6 +1392,7 @@ runsRoute.post("/:id/replan", async (c) => {
     .replan({
       state: entry.state,
       feedback: parsed.data.feedback,
+      sandbox: entry.sandbox,
       signal: ac.signal,
       onEvent: (evt, state) => {
         tokens.flush();

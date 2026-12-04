@@ -21,7 +21,31 @@ export interface EncryptedRunSecrets {
 }
 
 const writeQueues = new Map<string, Promise<void>>();
-const deletedRuns = new Set<string>();
+const DELETED_MARKER_TTL_MS = 10 * 60_000;
+const MAX_DELETED_MARKERS = 500;
+const deletedRuns = new Map<string, number>();
+
+function isRunDeleted(runId: string): boolean {
+  const deletedAt = deletedRuns.get(runId);
+  if (deletedAt === undefined) return false;
+  if (Date.now() - deletedAt > DELETED_MARKER_TTL_MS) {
+    deletedRuns.delete(runId);
+    return false;
+  }
+  return true;
+}
+
+function markRunDeleted(runId: string): void {
+  const now = Date.now();
+  for (const [id, ts] of deletedRuns.entries()) {
+    if (now - ts > DELETED_MARKER_TTL_MS) deletedRuns.delete(id);
+  }
+  if (deletedRuns.size >= MAX_DELETED_MARKERS) {
+    const oldest = deletedRuns.keys().next().value;
+    if (oldest) deletedRuns.delete(oldest);
+  }
+  deletedRuns.set(runId, now);
+}
 
 const ACTIVE_CRASH_PHASES = [
   "QUEUED",
@@ -46,7 +70,7 @@ function toNullableJsonInput(
 }
 
 async function performSaveRunState(state: RunState): Promise<void> {
-  if (!isDatabaseConfigured() || deletedRuns.has(state.id)) return;
+  if (!isDatabaseConfigured() || isRunDeleted(state.id)) return;
 
   const payload = {
     ownerEmail: state.ownerEmail ?? null,
@@ -113,7 +137,7 @@ function enqueueWrite(runId: string, fn: () => Promise<void>): Promise<void> {
  * Serializes writes per runId and cleans completed queue promises to avoid memory leaks.
  */
 export function savePersistedRunState(state: RunState): Promise<void> {
-  if (deletedRuns.has(state.id)) return Promise.resolve();
+  if (isRunDeleted(state.id)) return Promise.resolve();
   const snapshot = JSON.parse(JSON.stringify(state)) as RunState;
   return enqueueWrite(state.id, () => performSaveRunState(snapshot));
 }
@@ -122,9 +146,9 @@ export function saveEncryptedRunSecrets(
   runId: string,
   secrets: EncryptedRunSecrets,
 ): Promise<void> {
-  if (!isDatabaseConfigured() || deletedRuns.has(runId)) return Promise.resolve();
+  if (!isDatabaseConfigured() || isRunDeleted(runId)) return Promise.resolve();
   return enqueueWrite(runId, async () => {
-    if (deletedRuns.has(runId)) return;
+    if (isRunDeleted(runId)) return;
     const cipher = await encryptJson(secrets);
     await getPrisma().harnessRun.updateMany({
       where: { id: runId },
@@ -221,7 +245,7 @@ export async function touchRunActivity(runId: string, sandboxState?: string): Pr
 }
 
 export async function deletePersistedRunState(runId: string): Promise<void> {
-  deletedRuns.add(runId);
+  markRunDeleted(runId);
   const pending = writeQueues.get(runId);
   if (pending) {
     await pending.catch(() => {});
