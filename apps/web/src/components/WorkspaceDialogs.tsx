@@ -7,11 +7,9 @@ import {
   EyeOff,
   Github,
   Loader2,
-  Plus,
   RefreshCw,
   RotateCcw,
   ShieldCheck,
-  Trash2,
   Wand2,
   X,
 } from "lucide-react";
@@ -26,11 +24,6 @@ export interface SupabaseProjectOption {
 export interface SupabaseOrgOption {
   id: string;
   name: string;
-}
-
-export interface EnvEntryItem {
-  key: string;
-  value: string;
 }
 
 export function DbSetupDialog({
@@ -48,7 +41,6 @@ export function DbSetupDialog({
   showDbPassword,
   customDatabaseUrl,
   customDirectUrl,
-  dbExtraEnvs,
   submittingDb,
   dbError,
   onMinimize,
@@ -61,8 +53,6 @@ export function DbSetupDialog({
   onGeneratePassword,
   onSetCustomDatabaseUrl,
   onSetCustomDirectUrl,
-  onAddDbEnvPreset,
-  onSetDbExtraEnvs,
   onSubmit,
 }: {
   open: boolean;
@@ -79,7 +69,6 @@ export function DbSetupDialog({
   showDbPassword: boolean;
   customDatabaseUrl: string;
   customDirectUrl: string;
-  dbExtraEnvs: EnvEntryItem[];
   submittingDb: boolean;
   dbError: string | null;
   onMinimize: () => void;
@@ -92,8 +81,6 @@ export function DbSetupDialog({
   onGeneratePassword: () => void;
   onSetCustomDatabaseUrl: (val: string) => void;
   onSetCustomDirectUrl: (val: string) => void;
-  onAddDbEnvPreset: (keys: string[]) => void;
-  onSetDbExtraEnvs: (updater: (prev: EnvEntryItem[]) => EnvEntryItem[]) => void;
   onSubmit: (skipDb: boolean) => void;
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -120,12 +107,13 @@ export function DbSetupDialog({
             <div className="flex items-center gap-2">
               <Database className="w-4 h-4 text-[#FFC900]" />
               <h1 id="db-setup-modal-title" className="text-base font-semibold text-[#F5F3EF]">
-                Database &amp; Encrypted Secrets Setup
+                Database Setup
               </h1>
             </div>
             <p className="text-xs text-neutral-400 leading-relaxed">
-              Your app keeps all database queries server-side via Prisma 7 + Supabase Postgres.
-              Passwords and API keys are encrypted with AES-256-GCM before saving.
+              Your app keeps all database queries server-side via Prisma 7 + Supabase Postgres
+              (encrypted with AES-256-GCM). App-specific env vars are declared dynamically after AI
+              planning.
             </p>
           </div>
           <button
@@ -349,97 +337,6 @@ export function DbSetupDialog({
             </div>
           </div>
         )}
-
-        <details className="rounded-xl border border-[#1B1E24] bg-[#08090B] p-3 text-xs">
-          <summary className="cursor-pointer select-none font-medium text-neutral-300 flex items-center justify-between">
-            <span className="inline-flex items-center gap-1.5">
-              <Plus className="w-3.5 h-3.5 text-[#FFC900]" />
-              Optional API Secrets (Stripe, AWS S3, Resend)
-            </span>
-            {dbExtraEnvs.length > 0 && (
-              <span className="text-[11px] text-[#FFC900]">{dbExtraEnvs.length} key(s)</span>
-            )}
-          </summary>
-
-          <div className="mt-3 space-y-2.5">
-            <div className="flex flex-wrap gap-1.5">
-              <button
-                type="button"
-                onClick={() =>
-                  onAddDbEnvPreset(["STRIPE_SECRET_KEY", "NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY"])
-                }
-                className="px-2 py-1 rounded bg-[#1B1E24] hover:bg-neutral-700 text-neutral-200"
-              >
-                + Stripe
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  onAddDbEnvPreset([
-                    "S3_BUCKET",
-                    "S3_REGION",
-                    "AWS_ACCESS_KEY_ID",
-                    "AWS_SECRET_ACCESS_KEY",
-                  ])
-                }
-                className="px-2 py-1 rounded bg-[#1B1E24] hover:bg-neutral-700 text-neutral-200"
-              >
-                + AWS S3
-              </button>
-              <button
-                type="button"
-                onClick={() => onAddDbEnvPreset(["RESEND_API_KEY"])}
-                className="px-2 py-1 rounded bg-[#1B1E24] hover:bg-neutral-700 text-neutral-200"
-              >
-                + Resend
-              </button>
-              <button
-                type="button"
-                onClick={() => onSetDbExtraEnvs((prev) => [...prev, { key: "", value: "" }])}
-                className="px-2 py-1 rounded bg-[#1B1E24] hover:bg-neutral-700 text-[#FFC900]"
-              >
-                + Custom Key
-              </button>
-            </div>
-
-            {dbExtraEnvs.map((entry, idx) => (
-              <div key={idx} className="flex items-center gap-2">
-                <input
-                  type="text"
-                  value={entry.key}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    onSetDbExtraEnvs((prev) =>
-                      prev.map((r, i) => (i === idx ? { ...r, key: val } : r)),
-                    );
-                  }}
-                  placeholder="KEY_NAME"
-                  className="w-40 px-2.5 py-1.5 rounded border border-[#1B1E24] bg-[#0F1115] font-mono text-[#F5F3EF]"
-                />
-                <input
-                  type="password"
-                  value={entry.value}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    onSetDbExtraEnvs((prev) =>
-                      prev.map((r, i) => (i === idx ? { ...r, value: val } : r)),
-                    );
-                  }}
-                  placeholder="Secret value"
-                  className="flex-1 px-2.5 py-1.5 rounded border border-[#1B1E24] bg-[#0F1115] font-mono text-[#F5F3EF]"
-                />
-                <button
-                  type="button"
-                  aria-label="Remove secret"
-                  onClick={() => onSetDbExtraEnvs((prev) => prev.filter((_, i) => i !== idx))}
-                  className="text-neutral-500 hover:text-rose-400"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            ))}
-          </div>
-        </details>
 
         {dbError && (
           <p

@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { PROTECTED_PACKAGES, type UiGuardPolicy } from "./guardrails";
+import { PROTECTED_PACKAGES, type EnvVarSpec, type UiGuardPolicy } from "./guardrails";
 import { resolvePaletteTokens, type DesignPreferences } from "./preflight";
 import type { AppSpec, ConversationTurn } from "./state-machine";
 
@@ -87,15 +87,39 @@ export function buildDesignPromptSummary(
   return rules.join("\n");
 }
 
-export function buildEnvManifestPrompt(envKeys: string[]): string {
+export function buildEnvManifestPrompt(envKeys: string[], envSpecs?: EnvVarSpec[]): string {
+  const configuredSet = new Set(envKeys);
+  const unconfigured = (envSpecs ?? []).filter((s) => !configuredSet.has(s.name));
+
+  const sections: string[] = [];
   if (envKeys.length === 0) {
-    return "Configured environment variable keys: NONE (Skip-DB mode — no DATABASE_URL or Supabase keys are provisioned. Build self-contained/local-state or graceful fallback routes without requiring DATABASE_URL or Supabase Auth unless explicitly provided).";
+    sections.push(
+      "Configured environment variable keys: NONE (Skip-DB mode unless DB keys are added — build self-contained/local-state or graceful fallback routes without requiring DATABASE_URL or Supabase Auth).",
+    );
+  } else {
+    sections.push(
+      [
+        `Configured environment variable keys (values are already stored securely in .env.local — NEVER read .env.local and NEVER hardcode secret values):`,
+        ...envKeys.map((k) => `- ${k}`),
+        `Use ONLY these exact env var names via process.env.<KEY>. Keep non-NEXT_PUBLIC_* keys strictly on the server (Route Handlers / Server Components / Server Actions).`,
+      ].join("\n"),
+    );
   }
-  return [
-    `Configured environment variable keys (values are already stored securely in .env.local — NEVER read .env.local and NEVER hardcode secret values):`,
-    ...envKeys.map((k) => `- ${k}`),
-    `Use ONLY these exact env var names via process.env.<KEY>. Keep non-NEXT_PUBLIC_* keys strictly on the server (Route Handlers / Server Components / Server Actions).`,
-  ].join("\n");
+
+  if (unconfigured.length > 0) {
+    sections.push(
+      [
+        `Declared plan env vars currently UNCONFIGURED (user left blank/deferred — NEVER crash when missing):`,
+        ...unconfigured.map(
+          (s) =>
+            `- ${s.name} (${s.valueType}${s.required ? ", required" : ", optional"})${s.description ? `: ${s.description}` : ""}`,
+        ),
+        `For unconfigured optional env vars, ALWAYS check \`process.env.<KEY>\` at runtime and render a clean demo/fallback mode or disabled/setup-required state without throwing unhandled errors or hardcoding dummy keys.`,
+      ].join("\n"),
+    );
+  }
+
+  return sections.join("\n\n");
 }
 
 export function buildPlannerArchitectureContract(
@@ -123,6 +147,7 @@ ${dbRules}
   - prismaSchema (Prisma 7 schema string or "")
   - storageBuckets (array of Supabase Storage bucket names if app needs uploads, else [])
   - sqlMigration (optional extra Postgres DDL/extensions if needed, else "")
+  - envSpecs (array of typed non-DB environment variables required or optionally used by the app so the UI can dynamically ask the user for Name : Value inputs after planning, else []). Each item: { "name": "UPPER_SNAKE_CASE", "valueType": "secret" | "public" | "url" | "string" | "number" | "boolean", "required": boolean, "description": "concise reason", "example": "short format hint (optional)" }. NEVER include platform-provisioned DB/Supabase keys (DATABASE_URL, DIRECT_URL, NEXT_PUBLIC_SUPABASE_URL, NEXT_PUBLIC_SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY) or keys already listed as configured. Use "secret" for API keys/tokens/webhook secrets, "public" for NEXT_PUBLIC_* values, "url" for HTTP/webhook/service URLs, "number" for numeric limits, "boolean" for true/false flags, and "string" for general config strings. Prefer required: false when graceful demo/test-mode fallback works; set required: true ONLY when the core feature cannot run without user-provided config.
   - packages (extra npm packages ONLY if needed; \`zod\` and \`lucide-react\` are ALREADY pre-installed — NEVER include pinned template packages: ${protectedList}. If UI primitives are needed, use exact npm names like \`@radix-ui/react-dialog\`, \`clsx\`, \`tailwind-merge\` — never \`shadcn\` CLI or native binary packages like \`sharp\`).
 
 Pre-installed template rules:

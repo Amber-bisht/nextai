@@ -25,7 +25,6 @@ import {
   DbSetupDialog,
   ExportGithubDialog,
   RollbackConfirmDialog,
-  type EnvEntryItem,
   type SupabaseOrgOption,
   type SupabaseProjectOption,
 } from "@/components/WorkspaceDialogs";
@@ -216,7 +215,6 @@ export default function WorkspacePage() {
   const [showDbPassword, setShowDbPassword] = useState(false);
   const [customDatabaseUrl, setCustomDatabaseUrl] = useState("");
   const [customDirectUrl, setCustomDirectUrl] = useState("");
-  const [dbExtraEnvs, setDbExtraEnvs] = useState<EnvEntryItem[]>([]);
   const [submittingDb, setSubmittingDb] = useState(false);
   const [dbError, setDbError] = useState<string | null>(null);
 
@@ -241,6 +239,8 @@ export default function WorkspacePage() {
 
   // Plan Mode + Iterate + Export states
   const [editedPlan, setEditedPlan] = useState<HitlAppSpec | null>(null);
+  const [planEnvVars, setPlanEnvVars] = useState<Record<string, string>>({});
+  const [revealedPlanSecrets, setRevealedPlanSecrets] = useState<Record<string, boolean>>({});
   const [planFeedback, setPlanFeedback] = useState("");
   const [submittingPlan, setSubmittingPlan] = useState(false);
   const [replanning, setReplanning] = useState(false);
@@ -336,7 +336,19 @@ export default function WorkspacePage() {
       setRunState(snap);
       setCurrentPhase(snap.phase);
       setPreviewUrl(snap.previewUrl ?? null);
-      if (snap.appSpec) setEditedPlan(snap.appSpec);
+      if (snap.appSpec) {
+        setEditedPlan(snap.appSpec);
+        const plannedSpecs = snap.appSpec.envSpecs ?? [];
+        if (snap.phase === "AWAITING_PLAN_APPROVAL" && plannedSpecs.length > 0) {
+          setPlanEnvVars((prev) => {
+            const next: Record<string, string> = {};
+            for (const spec of plannedSpecs) {
+              next[spec.name] = prev[spec.name] ?? "";
+            }
+            return next;
+          });
+        }
+      }
       if (snap.design) {
         setClarifyDesign((prev) => ({ ...prev, ...snap.design }));
       }
@@ -573,26 +585,12 @@ export default function WorkspacePage() {
     setFileContent(data.content ?? data.error ?? "");
   }
 
-  function addDbEnvPreset(keys: string[]) {
-    setDbExtraEnvs((prev) => {
-      const seen = new Set(prev.map((e) => e.key));
-      return [...prev, ...keys.filter((k) => !seen.has(k)).map((k) => ({ key: k, value: "" }))];
-    });
-  }
-
   async function handleDbSetupSubmit(skipDb: boolean) {
     if (!project) return;
     setDbError(null);
     setSubmittingDb(true);
 
     try {
-      const envVars: Record<string, string> = {};
-      for (const item of dbExtraEnvs) {
-        const k = item.key.trim();
-        const v = item.value.trim();
-        if (k && v) envVars[k] = v;
-      }
-
       let finalSupaId: string | undefined;
       let finalSupaName: string | undefined;
       let effectivePassword = dbPassword.trim();
@@ -651,7 +649,6 @@ export default function WorkspacePage() {
           dbPassword: effectivePassword || undefined,
           customDatabaseUrl: !skipDb && dbMode === "custom" ? customDatabaseUrl.trim() : undefined,
           customDirectUrl: !skipDb && dbMode === "custom" ? customDirectUrl.trim() : undefined,
-          envVars: Object.keys(envVars).length > 0 ? envVars : undefined,
         }),
       });
 
@@ -804,6 +801,28 @@ export default function WorkspacePage() {
   async function handleApprovePlan(approved: boolean) {
     if (!project) return;
     setActionError(null);
+
+    let envPayload: Record<string, string> | undefined;
+    if (approved && editedPlan?.envSpecs && editedPlan.envSpecs.length > 0) {
+      const configuredSet = new Set([...(runState?.envKeys ?? []), ...(project.envKeys ?? [])]);
+      const collected: Record<string, string> = {};
+      for (const spec of editedPlan.envSpecs) {
+        const raw = (planEnvVars[spec.name] ?? "").trim();
+        if (raw.length > 0) {
+          collected[spec.name] = raw;
+        } else if (spec.required && !configuredSet.has(spec.name)) {
+          setActionError(
+            `Required environment variable "${spec.name}" (${spec.valueType}) must be provided before building.`,
+          );
+          document.getElementById(`plan-env-${spec.name}`)?.focus();
+          return;
+        }
+      }
+      if (Object.keys(collected).length > 0) {
+        envPayload = collected;
+      }
+    }
+
     setSubmittingPlan(true);
     try {
       const res = await fetch(`${API_URL}/api/runs/${project.runId}/approve-plan`, {
@@ -813,6 +832,7 @@ export default function WorkspacePage() {
         body: JSON.stringify({
           approved,
           appSpec: approved ? (editedPlan ?? undefined) : undefined,
+          envVars: approved ? envPayload : undefined,
         }),
       });
       const data = (await res.json().catch(() => ({}))) as { error?: string };
@@ -820,8 +840,10 @@ export default function WorkspacePage() {
         setActionError(data.error ?? "Failed to approve plan");
         return;
       }
+      setPlanEnvVars({});
+      setRevealedPlanSecrets({});
       if (approved) openRunEventStream(project.runId);
-      await syncRunState(project.runId);
+      await Promise.all([refreshProjectMeta(project.id), syncRunState(project.runId)]);
     } catch {
       setActionError("Network error while approving plan.");
     } finally {
@@ -876,6 +898,8 @@ export default function WorkspacePage() {
       setPreviewUrl(null);
       setAnswers({});
       setClarifyEnvVars({});
+      setPlanEnvVars({});
+      setRevealedPlanSecrets({});
       setClarifyAssets([]);
       setCurrentPhase("PREFLIGHT");
       openRunEventStream(project.runId);
@@ -1203,10 +1227,19 @@ export default function WorkspacePage() {
                 pendingFollowUpMode={Boolean(runState?.pendingFollowUpMode)}
                 pendingFollowUpPrompt={runState?.pendingFollowUpPrompt}
                 editedPlan={editedPlan}
+                configuredEnvKeys={runState?.envKeys ?? project?.envKeys ?? []}
+                planEnvVars={planEnvVars}
+                revealedPlanSecrets={revealedPlanSecrets}
                 planFeedback={planFeedback}
                 replanning={replanning}
                 submittingPlan={submittingPlan}
                 onChangePlan={setEditedPlan}
+                onChangePlanEnvVar={(name, value) =>
+                  setPlanEnvVars((prev) => ({ ...prev, [name]: value }))
+                }
+                onToggleRevealPlanSecret={(name) =>
+                  setRevealedPlanSecrets((prev) => ({ ...prev, [name]: !prev[name] }))
+                }
                 onChangeFeedback={setPlanFeedback}
                 onReplan={handleReplan}
                 onApprove={(approved) => void handleApprovePlan(approved)}
@@ -1543,7 +1576,6 @@ export default function WorkspacePage() {
         showDbPassword={showDbPassword}
         customDatabaseUrl={customDatabaseUrl}
         customDirectUrl={customDirectUrl}
-        dbExtraEnvs={dbExtraEnvs}
         submittingDb={submittingDb}
         dbError={dbError}
         onMinimize={() => {
@@ -1568,8 +1600,6 @@ export default function WorkspacePage() {
           if (dbError) setDbError(null);
         }}
         onSetCustomDirectUrl={setCustomDirectUrl}
-        onAddDbEnvPreset={addDbEnvPreset}
-        onSetDbExtraEnvs={setDbExtraEnvs}
         onSubmit={(skipDb) => void handleDbSetupSubmit(skipDb)}
       />
 

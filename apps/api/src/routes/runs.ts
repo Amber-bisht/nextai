@@ -9,12 +9,14 @@ import {
   sanitizeAssetFilename,
   sanitizeEnvVars,
   scanAntiLegacyAndSecrets,
+  validateEnvVarsAgainstSpecs,
 } from "../harness/guardrails";
 import { DesignPreferencesSchema, type DesignPreferences } from "../harness/preflight";
 import { MultiModelRouter } from "../harness/router";
 import {
   AppSpecSchema,
   HarnessRunner,
+  type AppSpec,
   type RunEvent,
   type RunState,
   type StreamChunkEvent,
@@ -79,7 +81,6 @@ const CreateRunSchema = z.object({
   supabaseProjectId: z.string().optional(),
   supabaseProjectName: z.string().optional(),
   supabaseDbPassword: z.string().max(128).optional(),
-  envVars: z.record(z.string(), z.string()).optional(),
   assets: z.array(UploadedAssetSchema).max(5).optional(),
   confirmDestructive: z.boolean().optional(),
   requirePlanApproval: z.boolean().optional(),
@@ -94,7 +95,6 @@ const DbConfigSchema = z.object({
   dbPassword: z.string().max(128).optional(),
   customDatabaseUrl: z.string().max(2000).optional(),
   customDirectUrl: z.string().max(2000).optional(),
-  envVars: z.record(z.string(), z.string()).optional(),
 });
 
 const ConfirmSchema = z.object({
@@ -105,6 +105,7 @@ const ConfirmSchema = z.object({
 const ApprovePlanSchema = z.object({
   approved: z.boolean(),
   appSpec: AppSpecSchema.optional(),
+  envVars: z.record(z.string(), z.string()).optional(),
 });
 
 const ReplanSchema = z.object({
@@ -149,7 +150,7 @@ type BusEnvelope =
   | { kind: "phase"; event: RunEvent; phase: RunState["phase"]; previewUrl?: string }
   | { kind: "token"; chunk: StreamChunkEvent };
 
-interface StoredRun {
+export interface StoredRun {
   state: RunState;
   sandbox?: SandboxInstance;
   server?: RunningServer;
@@ -680,13 +681,6 @@ runsRoute.post("/", async (c) => {
     return c.json({ error: parsed.error.flatten() }, 400);
   }
 
-  let cleanEnv: Record<string, string> = {};
-  try {
-    cleanEnv = sanitizeEnvVars(parsed.data.envVars);
-  } catch (err) {
-    return c.json({ error: err instanceof Error ? err.message : "Invalid envVars" }, 400);
-  }
-
   const supabaseToken = await getValidSupabaseToken(c);
   const runId = await startHarnessRun({
     ownerEmail: session.googleUser.email,
@@ -696,7 +690,7 @@ runsRoute.post("/", async (c) => {
     supabaseProjectName: parsed.data.supabaseProjectName,
     supabaseDbPassword: parsed.data.supabaseDbPassword,
     supabaseToken,
-    envVars: cleanEnv,
+    envVars: {},
     assets: parsed.data.assets,
     confirmDestructive: parsed.data.confirmDestructive,
     requirePlanApproval: parsed.data.requirePlanApproval ?? true,
@@ -812,21 +806,11 @@ runsRoute.post("/:id/db-config", async (c) => {
     return c.json({ error: parsed.error.flatten() }, 400);
   }
 
-  let extraEnv: Record<string, string> = {};
-  try {
-    extraEnv = sanitizeEnvVars(parsed.data.envVars);
-  } catch (err) {
-    return c.json({ error: err instanceof Error ? err.message : "Invalid envVars" }, 400);
-  }
-
-  const submittedDbPass =
-    parsed.data.dbPassword?.trim() || extraEnv.SUPABASE_DB_PASSWORD?.trim();
-  delete extraEnv.SUPABASE_DB_PASSWORD;
+  const submittedDbPass = parsed.data.dbPassword?.trim();
 
   const prevSecrets = await loadEncryptedRunSecrets(id);
   const mergedEnv: Record<string, string> = {
     ...(prevSecrets?.envVars ?? entry.pendingEnvVars ?? {}),
-    ...extraEnv,
   };
 
   let finalDbPass: string | undefined =
@@ -1145,11 +1129,18 @@ runsRoute.post("/:id/resume", async (c) => {
 
   const submittedDbPass = extraEnv.SUPABASE_DB_PASSWORD?.trim();
   delete extraEnv.SUPABASE_DB_PASSWORD;
+  if (Object.keys(extraEnv).length > 0) {
+    return c.json(
+      {
+        error: `Integration environment variables (${Object.keys(extraEnv).join(", ")}) must be provided during plan review after the AI declares typed envSpecs.`,
+      },
+      400,
+    );
+  }
 
   const existingSecrets = await loadEncryptedRunSecrets(id);
   const mergedEnv: Record<string, string> = {
     ...(existingSecrets?.envVars ?? entry.pendingEnvVars ?? {}),
-    ...extraEnv,
   };
   const mergedDbPass =
     submittedDbPass || existingSecrets?.dbPassword || entry.pendingDbPassword;
@@ -1220,10 +1211,6 @@ runsRoute.post("/:id/resume", async (c) => {
     entry.state.assets = Array.from(assetPaths);
   }
 
-  if (entry.sandbox && Object.keys(extraEnv).length > 0) {
-    await entry.sandbox.writeEnvFiles(extraEnv);
-  }
-
   await savePersistedRunState(entry.state);
   await updateProjectByRunId(id, {
     name: cleanSiteName || undefined,
@@ -1270,6 +1257,79 @@ runsRoute.post("/:id/resume", async (c) => {
   return c.json({ ok: true, status: "RESUMED" });
 });
 
+/**
+ * Validates submitted typed `envVars` against server-stored `appSpec.envSpecs`,
+ * preserves declared `envSpecs` against client tampering, persists encrypted
+ * secrets + `envKeys`, and syncs `.env.local` into a live sandbox if present.
+ */
+export async function applyApprovedPlanSubmission(params: {
+  runId: string;
+  entry: StoredRun;
+  appSpec?: AppSpec;
+  envVars?: Record<string, string>;
+}): Promise<
+  | { ok: true; mergedEnv: Record<string, string>; dbPassword?: string }
+  | { ok: false; error: string }
+> {
+  const { runId, entry } = params;
+  const serverEnvSpecs = entry.state.appSpec?.envSpecs ?? [];
+  const existingSecrets = await loadEncryptedRunSecrets(runId);
+  const existingEnv = existingSecrets?.envVars ?? entry.pendingEnvVars ?? {};
+  const existingKeys = new Set([
+    ...entry.state.envKeys,
+    ...Object.keys(existingEnv),
+  ]);
+
+  let validatedPlanEnv: Record<string, string> = {};
+  try {
+    validatedPlanEnv = validateEnvVarsAgainstSpecs(
+      params.envVars,
+      serverEnvSpecs,
+      existingKeys,
+    );
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : "Invalid environment variables",
+    };
+  }
+
+  const mergedEnv: Record<string, string> = {
+    ...existingEnv,
+    ...validatedPlanEnv,
+  };
+  const dbPassword = existingSecrets?.dbPassword ?? entry.pendingDbPassword;
+
+  if (params.appSpec) {
+    entry.state.appSpec = {
+      ...params.appSpec,
+      envSpecs: serverEnvSpecs,
+    };
+  }
+  if (Object.keys(validatedPlanEnv).length > 0) {
+    await saveEncryptedRunSecrets(runId, {
+      envVars: mergedEnv,
+      dbPassword,
+    });
+    entry.pendingEnvVars = mergedEnv;
+    entry.state.envKeys = Array.from(
+      new Set([...entry.state.envKeys, ...Object.keys(mergedEnv)]),
+    );
+    if (isDatabaseConfigured()) {
+      await updateProjectByRunId(runId, { envKeys: entry.state.envKeys });
+    }
+    if (entry.sandbox) {
+      await entry.sandbox.writeEnvFiles(mergedEnv);
+    }
+  }
+
+  entry.state.planApproved = true;
+  entry.state.phase = "PROVISION_DB";
+  await savePersistedRunState(entry.state);
+
+  return { ok: true, mergedEnv, dbPassword };
+}
+
 runsRoute.post("/:id/approve-plan", async (c) => {
   const session = await getSession(c);
   if (!session.googleUser) {
@@ -1312,14 +1372,17 @@ runsRoute.post("/:id/approve-plan", async (c) => {
     return c.json({ ok: true, state: entry.state });
   }
 
-  entry.transitionBusy = true;
-  if (parsed.data.appSpec) {
-    entry.state.appSpec = parsed.data.appSpec;
+  const applied = await applyApprovedPlanSubmission({
+    runId: id,
+    entry,
+    appSpec: parsed.data.appSpec,
+    envVars: parsed.data.envVars,
+  });
+  if (!applied.ok) {
+    return c.json({ error: applied.error }, 400);
   }
-  entry.state.planApproved = true;
-  entry.state.phase = "PROVISION_DB";
-  await savePersistedRunState(entry.state);
 
+  entry.transitionBusy = true;
   const supabaseToken = await getValidSupabaseToken(c);
 
   if (entry.state.pendingFollowUpMode && entry.state.pendingFollowUpPrompt && entry.sandbox) {
@@ -1334,15 +1397,14 @@ runsRoute.post("/:id/approve-plan", async (c) => {
     return c.json({ ok: true, status: "PLAN_APPROVED" });
   }
 
-  const secrets = await loadEncryptedRunSecrets(entry.state.id);
   launchRunExecution(entry, {
     prompt: entry.state.prompt,
     design: entry.state.design,
-    envVars: secrets?.envVars ?? entry.pendingEnvVars,
+    envVars: applied.mergedEnv,
     assets: entry.pendingAssets,
     supabaseProjectId: entry.state.supabaseProjectId,
     supabaseProjectName: entry.state.supabaseProjectName,
-    supabaseDbPassword: secrets?.dbPassword ?? entry.pendingDbPassword,
+    supabaseDbPassword: applied.dbPassword,
     supabaseToken: supabaseToken ?? entry.pendingSupabaseToken,
     clarificationAnswers: entry.state.clarificationAnswers,
     confirmDestructive: entry.state.confirmDestructive,

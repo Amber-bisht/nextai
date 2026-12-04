@@ -56,6 +56,16 @@ export interface HitlPendingConfirmation {
   matchedSignals: string[];
 }
 
+export type HitlEnvVarValueType = "secret" | "public" | "url" | "string" | "number" | "boolean";
+
+export interface HitlEnvVarSpec {
+  name: string;
+  valueType: HitlEnvVarValueType;
+  required?: boolean;
+  description?: string;
+  example?: string;
+}
+
 export interface HitlAppSpec {
   appName: string;
   summary: string;
@@ -65,6 +75,7 @@ export interface HitlAppSpec {
   prismaSchema: string;
   storageBuckets: string[];
   sqlMigration: string;
+  envSpecs?: HitlEnvVarSpec[];
   packages: string[];
   implementationPlan: string[];
 }
@@ -93,7 +104,7 @@ export function DbSetupBannerCard({
         <Database className="w-4 h-4 text-[#FFC900] shrink-0 mt-0.5" />
         <div>
           <p className="text-xs font-semibold text-[#F5F3EF]">
-            Step 1: Connect Database &amp; Secrets
+            Step 1: Connect Database
           </p>
           <p className="text-xs text-neutral-400 mt-1">
             Select a Supabase project + enter your DB password (encrypted at rest via
@@ -491,10 +502,15 @@ export function PlanApprovalCard({
   pendingFollowUpMode,
   pendingFollowUpPrompt,
   editedPlan,
+  configuredEnvKeys = [],
+  planEnvVars,
+  revealedPlanSecrets,
   planFeedback,
   replanning,
   submittingPlan,
   onChangePlan,
+  onChangePlanEnvVar,
+  onToggleRevealPlanSecret,
   onChangeFeedback,
   onReplan,
   onApprove,
@@ -502,14 +518,22 @@ export function PlanApprovalCard({
   pendingFollowUpMode: boolean;
   pendingFollowUpPrompt?: string;
   editedPlan: HitlAppSpec;
+  configuredEnvKeys?: string[];
+  planEnvVars: Record<string, string>;
+  revealedPlanSecrets: Record<string, boolean>;
   planFeedback: string;
   replanning: boolean;
   submittingPlan: boolean;
   onChangePlan: (updater: (prev: HitlAppSpec | null) => HitlAppSpec | null) => void;
+  onChangePlanEnvVar: (name: string, value: string) => void;
+  onToggleRevealPlanSecret: (name: string) => void;
   onChangeFeedback: (val: string) => void;
   onReplan: (e: FormEvent) => void;
   onApprove: (approved: boolean) => void;
 }) {
+  const configuredSet = new Set(configuredEnvKeys);
+  const envSpecs = editedPlan.envSpecs ?? [];
+
   return (
     <div className="rounded-xl border border-[#FFC900]/50 bg-[#0F1115] p-4 space-y-3 font-sans">
       <div className="flex items-start justify-between gap-2">
@@ -617,6 +641,152 @@ export function PlanApprovalCard({
             className="mt-2 w-full px-2 py-1.5 rounded border border-[#1B1E24] bg-[#0F1115] text-[11px] font-mono text-[#F5F3EF]"
           />
         </details>
+      )}
+
+      {envSpecs.length > 0 && (
+        <fieldset className="rounded-lg border border-[#FFC900]/30 bg-[#08090B] p-3 space-y-2.5">
+          <legend className="px-1.5 text-[11px] font-semibold text-[#FFC900] inline-flex items-center gap-1.5">
+            <KeyRound className="w-3.5 h-3.5" />
+            Environment Vault (Name : Value)
+          </legend>
+          <p className="text-[11px] text-neutral-400">
+            AI declared these typed keys for your planned architecture. Values are encrypted at rest
+            with AES-256-GCM before sandbox injection.
+          </p>
+
+          <div className="space-y-3">
+            {envSpecs.map((spec) => {
+              const inputId = `plan-env-${spec.name}`;
+              const descId = `plan-env-desc-${spec.name}`;
+              const isConfigured = configuredSet.has(spec.name);
+              const isSecret = spec.valueType === "secret";
+              const revealed = Boolean(revealedPlanSecrets[spec.name]);
+              const val = planEnvVars[spec.name] ?? "";
+              const typePlaceholder =
+                spec.example ||
+                (spec.valueType === "url"
+                  ? "https://example.com"
+                  : spec.valueType === "number"
+                    ? "100"
+                    : spec.valueType === "public"
+                      ? `Enter public value for ${spec.name}`
+                      : `Enter ${spec.valueType} value`);
+
+              return (
+                <div
+                  key={spec.name}
+                  className="rounded-lg border border-[#1B1E24] bg-[#0F1115] p-2.5 space-y-1.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <label
+                      htmlFor={inputId}
+                      className="text-[11px] font-mono font-medium text-[#F5F3EF] flex items-center gap-1.5"
+                    >
+                      <span>{spec.name}</span>
+                      <span className="text-neutral-500" aria-hidden="true">
+                        :
+                      </span>
+                      {spec.required && !isConfigured && (
+                        <span className="text-rose-400 font-sans font-semibold">
+                          * Required
+                        </span>
+                      )}
+                    </label>
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/5 border border-white/10 text-neutral-300 font-mono">
+                        {spec.valueType}
+                      </span>
+                      {isConfigured ? (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-950/60 border border-emerald-500/35 text-emerald-300">
+                          Configured (leave blank to keep)
+                        </span>
+                      ) : !spec.required ? (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-neutral-900 border border-[#1B1E24] text-neutral-400">
+                          Optional (fallback if blank)
+                        </span>
+                      ) : null}
+                    </div>
+                  </div>
+
+                  {spec.description && (
+                    <p id={descId} className="text-[11px] text-neutral-400 leading-snug">
+                      {spec.description}
+                    </p>
+                  )}
+
+                  {spec.valueType === "boolean" ? (
+                    <select
+                      id={inputId}
+                      value={val}
+                      required={Boolean(spec.required && !isConfigured)}
+                      aria-describedby={spec.description ? descId : undefined}
+                      onChange={(e) => onChangePlanEnvVar(spec.name, e.target.value)}
+                      className="w-full px-2.5 py-2 rounded-lg border border-[#1B1E24] bg-[#08090B] text-xs font-mono text-[#F5F3EF] focus:outline-none focus:border-[#FFC900]"
+                    >
+                      <option value="">
+                        {isConfigured ? "Keep current value" : "Not set (use default fallback)"}
+                      </option>
+                      <option value="true">true</option>
+                      <option value="false">false</option>
+                    </select>
+                  ) : isSecret ? (
+                    <div className="relative flex items-center">
+                      <input
+                        id={inputId}
+                        type={revealed ? "text" : "password"}
+                        autoComplete="new-password"
+                        autoCorrect="off"
+                        autoCapitalize="none"
+                        spellCheck={false}
+                        required={Boolean(spec.required && !isConfigured)}
+                        aria-describedby={spec.description ? descId : undefined}
+                        value={val}
+                        onChange={(e) => onChangePlanEnvVar(spec.name, e.target.value)}
+                        placeholder={isConfigured ? "•••••••• (leave blank to keep)" : typePlaceholder}
+                        className="w-full pl-2.5 pr-9 py-2 rounded-lg border border-[#1B1E24] bg-[#08090B] text-xs font-mono text-[#F5F3EF] placeholder:text-neutral-600 focus:outline-none focus:border-[#FFC900]"
+                      />
+                      <button
+                        type="button"
+                        aria-pressed={revealed}
+                        aria-label={revealed ? `Hide ${spec.name}` : `Show ${spec.name}`}
+                        onClick={() => onToggleRevealPlanSecret(spec.name)}
+                        className="absolute right-2.5 p-1 text-neutral-400 hover:text-white"
+                      >
+                        {revealed ? (
+                          <EyeOff className="w-3.5 h-3.5" />
+                        ) : (
+                          <Eye className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                    </div>
+                  ) : (
+                    <input
+                      id={inputId}
+                      type={
+                        spec.valueType === "url"
+                          ? "url"
+                          : spec.valueType === "number"
+                            ? "number"
+                            : "text"
+                      }
+                      step={spec.valueType === "number" ? "any" : undefined}
+                      inputMode={spec.valueType === "number" ? "decimal" : undefined}
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      required={Boolean(spec.required && !isConfigured)}
+                      aria-describedby={spec.description ? descId : undefined}
+                      value={val}
+                      onChange={(e) => onChangePlanEnvVar(spec.name, e.target.value)}
+                      placeholder={isConfigured ? "(configured — enter value to replace)" : typePlaceholder}
+                      className="w-full px-2.5 py-2 rounded-lg border border-[#1B1E24] bg-[#08090B] text-xs font-mono text-[#F5F3EF] placeholder:text-neutral-600 focus:outline-none focus:border-[#FFC900]"
+                    />
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </fieldset>
       )}
 
       <form onSubmit={onReplan} className="flex gap-1.5 pt-1">

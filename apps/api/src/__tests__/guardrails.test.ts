@@ -11,7 +11,11 @@ import {
   redactConnectionSecrets,
   sanitizeAssetFilename,
   scanAntiLegacyAndSecrets,
+  validateEnvVarsAgainstSpecs,
 } from "../harness/guardrails";
+import { analyzePreflight } from "../harness/preflight";
+import { buildEnvManifestPrompt } from "../harness/prompts";
+import { normalizePlannedEnvSpecs } from "../harness/state-machine";
 
 describe("Guardrails security suite", () => {
   test("assertSafePackage blocks CLI flag injection, pinned template packages, and native hooks", () => {
@@ -175,5 +179,127 @@ export async function GET() {
     expect(layoutViolations.some((v) => v.file === "middleware.js" && v.rule === "no-legacy-middleware")).toBe(true);
     expect(layoutViolations.some((v) => v.file === "src/app/api/pricing/route.ts")).toBe(false);
     expect(layoutViolations.some((v) => v.file === "prisma/schema.prisma")).toBe(false);
+  });
+
+  test("validateEnvVarsAgainstSpecs enforces AI-declared envSpecs, typed values, and required keys", () => {
+    const specs = [
+      { name: "STRIPE_SECRET_KEY", valueType: "secret" as const, required: true },
+      { name: "NEXT_PUBLIC_APP_URL", valueType: "url" as const, required: true },
+      { name: "MAX_UPLOAD_MB", valueType: "number" as const, required: false },
+      { name: "ENABLE_WEBHOOKS", valueType: "boolean" as const, required: false },
+      { name: "RESEND_API_KEY", valueType: "secret" as const, required: false },
+    ];
+
+    expect(() =>
+      validateEnvVarsAgainstSpecs(
+        {
+          STRIPE_SECRET_KEY: "sk_test_123",
+          NEXT_PUBLIC_APP_URL: "https://myapp.example.com",
+          UNDECLARED_VAR: "nope",
+        },
+        specs,
+      ),
+    ).toThrow("not declared");
+
+    expect(() =>
+      validateEnvVarsAgainstSpecs(
+        {
+          STRIPE_SECRET_KEY: "sk_test_123",
+          NEXT_PUBLIC_APP_URL: "javascript:alert(1)",
+        },
+        specs,
+      ),
+    ).toThrow("disallowed URL scheme");
+
+    expect(() =>
+      validateEnvVarsAgainstSpecs(
+        {
+          STRIPE_SECRET_KEY: "sk_test_123",
+          NEXT_PUBLIC_APP_URL: "https://myapp.example.com",
+          MAX_UPLOAD_MB: "not-a-number",
+        },
+        specs,
+      ),
+    ).toThrow("finite number");
+
+    expect(() =>
+      validateEnvVarsAgainstSpecs(
+        {
+          STRIPE_SECRET_KEY: "sk_test_123",
+          NEXT_PUBLIC_APP_URL: "https://myapp.example.com",
+          ENABLE_WEBHOOKS: "yes",
+        },
+        specs,
+      ),
+    ).toThrow('"true" or "false"');
+
+    expect(() =>
+      validateEnvVarsAgainstSpecs({ STRIPE_SECRET_KEY: "sk_test_123" }, specs),
+    ).toThrow('required environment variable "NEXT_PUBLIC_APP_URL"');
+
+    // Required key already configured in existingKeys passes without re-entry
+    const valid = validateEnvVarsAgainstSpecs(
+      {
+        NEXT_PUBLIC_APP_URL: " https://myapp.example.com ",
+        MAX_UPLOAD_MB: "25",
+        ENABLE_WEBHOOKS: "TRUE",
+        RESEND_API_KEY: "   ",
+      },
+      specs,
+      ["STRIPE_SECRET_KEY"],
+    );
+    expect(valid).toEqual({
+      NEXT_PUBLIC_APP_URL: "https://myapp.example.com",
+      MAX_UPLOAD_MB: "25",
+      ENABLE_WEBHOOKS: "true",
+    });
+  });
+
+  test("normalizePlannedEnvSpecs strips DB-managed keys, promotes NEXT_PUBLIC_* secrets to public, and preflight omits upfront secret prompts", async () => {
+    const normalized = normalizePlannedEnvSpecs([
+      { name: "database_url", valueType: "url", required: true, description: "DB" },
+      { name: "NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY", valueType: "secret", required: true, description: "PK" },
+      { name: " stripe_secret_key ", valueType: "secret", required: false, description: "SK" },
+      { name: "STRIPE_SECRET_KEY", valueType: "secret", required: true, description: "Duplicate" },
+      { name: "bad key!", valueType: "string", required: false, description: "Invalid" },
+    ]);
+
+    expect(normalized).toEqual([
+      {
+        name: "NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY",
+        valueType: "public",
+        required: true,
+        description: "PK",
+        example: undefined,
+      },
+      {
+        name: "STRIPE_SECRET_KEY",
+        valueType: "secret",
+        required: true,
+        description: "SK",
+        example: undefined,
+      },
+    ]);
+
+    const preflight = await analyzePreflight({
+      prompt: "Build AcmeShop SaaS with Stripe subscriptions and avatar file uploads",
+      envKeys: [],
+      hasSupabase: true,
+      hasDbConnectionCredentials: true,
+      interactiveMode: true,
+      hasUserProvidedSiteName: true,
+      hasUserProvidedDesign: true,
+    });
+    expect(preflight.status).toBe("NEEDS_CLARIFICATION");
+    if (preflight.status === "NEEDS_CLARIFICATION") {
+      expect(preflight.questions.some((q) => q.type === "secrets")).toBe(false);
+      expect(preflight.questions.some((q) => q.id === "asset_storage" && q.type === "choice")).toBe(true);
+      expect(preflight.questions.some((q) => q.id === "billing_config" && q.type === "choice")).toBe(true);
+    }
+
+    const manifest = buildEnvManifestPrompt(["NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY"], normalized);
+    expect(manifest).toContain("NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY");
+    expect(manifest).toContain("UNCONFIGURED");
+    expect(manifest).toContain("STRIPE_SECRET_KEY (secret, required)");
   });
 });

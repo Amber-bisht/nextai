@@ -357,13 +357,12 @@ export async function analyzePreflight(params: {
       id: "asset_storage",
       question: "Which asset storage backend should file/image uploads use?",
       why: "Prevents the agent from guessing between Supabase Storage and AWS S3.",
-      type: "secrets",
+      type: "choice",
       options: [
         "Supabase Storage (Recommended — uses connected Supabase)",
-        "AWS S3 (provide S3 credentials below)",
+        "AWS S3 (AI planner will request S3 env vars after planning)",
         "Local metadata / URL-only placeholder",
       ],
-      envKeys: ["AWS_REGION", "AWS_S3_BUCKET", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"],
       defaultValue: "Supabase Storage (Recommended — uses connected Supabase)",
     });
   }
@@ -417,12 +416,11 @@ export async function analyzePreflight(params: {
       id: "billing_config",
       question: "Stripe keys are not configured yet. How should checkout/billing be built?",
       why: "Avoids runtime crashes when STRIPE_SECRET_KEY is absent.",
-      type: "secrets",
+      type: "choice",
       options: [
         "Build full Stripe API routes with graceful test-mode fallback (Recommended)",
-        "Provide Stripe env keys now",
+        "Connect live Stripe checkout (AI planner will request Stripe env vars after planning)",
       ],
-      envKeys: ["STRIPE_SECRET_KEY", "NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY", "STRIPE_WEBHOOK_SECRET"],
       defaultValue: "Build full Stripe API routes with graceful test-mode fallback (Recommended)",
     });
   }

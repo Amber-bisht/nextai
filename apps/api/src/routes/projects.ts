@@ -1,6 +1,5 @@
 import { Hono } from "hono";
 import { z } from "zod";
-import { sanitizeEnvVars } from "../harness/guardrails";
 import { DesignPreferencesSchema, suggestSiteName } from "../harness/preflight";
 import { getAccountUsageSummary, MAX_PROJECTS_PER_ACCOUNT } from "../infra/credits";
 import {
@@ -25,7 +24,6 @@ const CreateProjectSchema = z.object({
   name: z.string().min(2).max(60).optional(),
   prompt: z.string().min(3).max(4000),
   design: DesignPreferencesSchema.optional(),
-  envVars: z.record(z.string(), z.string()).optional(),
   assets: z.array(UploadedAssetSchema).max(5).optional(),
   confirmDestructive: z.boolean().optional(),
   requirePlanApproval: z.boolean().default(true),
@@ -77,21 +75,13 @@ projectsRoute.post("/", async (c) => {
     return c.json({ error: parsed.error.flatten() }, 400);
   }
 
-  let cleanEnv: Record<string, string> = {};
-  try {
-    cleanEnv = sanitizeEnvVars(parsed.data.envVars);
-  } catch (err) {
-    return c.json({ error: err instanceof Error ? err.message : "Invalid envVars" }, 400);
-  }
-
-  const dbPass = parsed.data.supabaseDbPassword?.trim() || cleanEnv.SUPABASE_DB_PASSWORD;
-  delete cleanEnv.SUPABASE_DB_PASSWORD;
+  const dbPass = parsed.data.supabaseDbPassword?.trim();
 
   const explicitName = parsed.data.name?.trim();
   const siteNameProvided = Boolean(explicitName);
   const projectName = explicitName || suggestSiteName(parsed.data.prompt);
   const dbSetupCompleted = Boolean(
-    !parsed.data.requireDbSetup || parsed.data.supabaseProjectId || cleanEnv.DATABASE_URL,
+    !parsed.data.requireDbSetup || parsed.data.supabaseProjectId,
   );
   const supabaseToken = await getValidSupabaseToken(c);
 
@@ -99,7 +89,7 @@ projectsRoute.post("/", async (c) => {
     ownerEmail: session.googleUser.email,
     prompt: parsed.data.prompt,
     design: parsed.data.design,
-    envVars: cleanEnv,
+    envVars: {},
     assets: parsed.data.assets,
     confirmDestructive: parsed.data.confirmDestructive,
     requirePlanApproval: parsed.data.requirePlanApproval,
@@ -122,7 +112,7 @@ projectsRoute.post("/", async (c) => {
     prompt: parsed.data.prompt,
     runId,
     design: parsed.data.design,
-    envKeys: Object.keys(cleanEnv),
+    envKeys: [],
     assets: (parsed.data.assets ?? []).map((a) => a.filename),
     supabaseProjectId: parsed.data.supabaseProjectId,
     supabaseProjectName: parsed.data.supabaseProjectName,
@@ -149,7 +139,7 @@ projectsRoute.post("/", async (c) => {
     ownerEmail: session.googleUser.email,
     prompt: parsed.data.prompt,
     design: parsed.data.design,
-    envVars: cleanEnv,
+    envVars: {},
     assets: parsed.data.assets,
     confirmDestructive: parsed.data.confirmDestructive,
     requirePlanApproval: parsed.data.requirePlanApproval,

@@ -23,10 +23,12 @@ import { compactVerificationError, type CompactedAttempt } from "./compaction";
 import {
   detectDestructiveIntent,
   detectUiPolicyFromContext,
+  ENV_KEY_RE,
   redactConnectionSecrets,
   sanitizeAssetFilename,
   sanitizeEnvVars,
   sanitizePromptInput,
+  type EnvVarSpec,
   type UiGuardPolicy,
 } from "./guardrails";
 import {
@@ -53,6 +55,83 @@ import { verifySandbox, type VerificationResult } from "./verifier";
 
 export { formatConversationMemoryBlock };
 
+export const EnvVarValueTypeSchema = z.enum([
+  "secret",
+  "public",
+  "url",
+  "string",
+  "number",
+  "boolean",
+]);
+
+export const EnvVarSpecSchema = z.object({
+  name: z.string(),
+  valueType: EnvVarValueTypeSchema.default("secret"),
+  required: z.boolean().default(false),
+  description: z.string().default(""),
+  example: z.string().optional(),
+});
+
+export type PlannedEnvVarSpec = z.infer<typeof EnvVarSpecSchema>;
+
+const PLATFORM_MANAGED_ENV_KEYS = new Set([
+  "DATABASE_URL",
+  "DIRECT_URL",
+  "NEXT_PUBLIC_SUPABASE_URL",
+  "NEXT_PUBLIC_SUPABASE_ANON_KEY",
+  "SUPABASE_SERVICE_ROLE_KEY",
+  "SUPABASE_URL",
+  "SUPABASE_ANON_KEY",
+  "SUPABASE_DB_PASSWORD",
+]);
+
+/**
+ * Normalizes AI-planned `envSpecs`: enforces valid UPPER_SNAKE_CASE names,
+ * strips platform-managed DB/Supabase keys, promotes `NEXT_PUBLIC_*` `"secret"`
+ * fields to `"public"`, and deduplicates by key name.
+ */
+export function normalizePlannedEnvSpecs(specs?: EnvVarSpec[]): PlannedEnvVarSpec[] {
+  if (!specs || specs.length === 0) return [];
+  const seen = new Map<string, PlannedEnvVarSpec>();
+  for (const spec of specs) {
+    const name = String(spec.name ?? "").trim().toUpperCase();
+    if (!ENV_KEY_RE.test(name) || PLATFORM_MANAGED_ENV_KEYS.has(name)) {
+      continue;
+    }
+    const normalizedType =
+      name.startsWith("NEXT_PUBLIC_") && spec.valueType === "secret"
+        ? "public"
+        : spec.valueType;
+    const prev = seen.get(name);
+    if (prev) {
+      seen.set(name, {
+        ...prev,
+        required: Boolean(prev.required || spec.required),
+        description: prev.description || spec.description?.trim() || "",
+        example: prev.example ?? (spec.example?.trim() || undefined),
+      });
+    } else {
+      seen.set(name, {
+        name,
+        valueType: normalizedType,
+        required: Boolean(spec.required),
+        description: spec.description?.trim() ?? "",
+        example: spec.example?.trim() || undefined,
+      });
+    }
+  }
+  return Array.from(seen.values());
+}
+
+export function getUnconfiguredRequiredEnvSpecs(
+  envSpecs: EnvVarSpec[] | undefined,
+  envKeys: Iterable<string>,
+): EnvVarSpec[] {
+  if (!envSpecs || envSpecs.length === 0) return [];
+  const configured = new Set(envKeys);
+  return envSpecs.filter((spec) => Boolean(spec.required) && !configured.has(spec.name));
+}
+
 export const AppSpecSchema = z.object({
   appName: z.string(),
   summary: z.string(),
@@ -62,6 +141,7 @@ export const AppSpecSchema = z.object({
   prismaSchema: z.string().default(""),
   storageBuckets: z.array(z.string()).default([]),
   sqlMigration: z.string().default(""),
+  envSpecs: z.array(EnvVarSpecSchema).default([]),
   packages: z.array(z.string()).default([]),
   implementationPlan: z.array(z.string()).default([]),
 });
@@ -791,7 +871,11 @@ export class HarnessRunner {
             },
           ],
         });
-        appSpec = AppSpecSchema.parse(planRes.data);
+        const rawPlan = AppSpecSchema.parse(planRes.data);
+        appSpec = {
+          ...rawPlan,
+          envSpecs: normalizePlannedEnvSpecs(rawPlan.envSpecs),
+        };
         state.appSpec = appSpec;
         const planCredits = await this.trackCredits(state, {
           kind: "LLM_PLANNER",
@@ -832,11 +916,21 @@ export class HarnessRunner {
         }
       }
 
-      // 1b. PLAN APPROVAL GATE
-      if (state.requirePlanApproval && !state.planApproved) {
+      // 1b. PLAN APPROVAL GATE (or Fast-Build pause when required env vars are unconfigured)
+      const unconfiguredRequired = getUnconfiguredRequiredEnvSpecs(
+        appSpec.envSpecs,
+        state.envKeys,
+      );
+      if (
+        (state.requirePlanApproval ||
+          (params.interactiveMode && unconfiguredRequired.length > 0)) &&
+        !state.planApproved
+      ) {
         emit(
           "AWAITING_PLAN_APPROVAL",
-          "Plan ready for review. Approve, edit, or request revisions before provisioning DB and generating code.",
+          unconfiguredRequired.length > 0 && !state.requirePlanApproval
+            ? `AI plan requires environment variable(s) (${unconfiguredRequired.map((s) => s.name).join(", ")}). Provide them below to continue.`
+            : "Plan ready for review. Approve, edit, or request revisions before provisioning DB and generating code.",
         );
         await flushAll("OK");
         return { state };
@@ -988,7 +1082,7 @@ export class HarnessRunner {
       emit("GENERATE_CODE", "Generating Next.js App Router code...");
       const agentsMd = await sandbox.readFile("AGENTS.md").catch(() => templateCtx.agentsMd);
       const fileTree = (await sandbox.listFiles()).join("\n");
-      const updatedEnvManifest = buildEnvManifestPrompt(state.envKeys);
+      const updatedEnvManifest = buildEnvManifestPrompt(state.envKeys, appSpec.envSpecs);
       const pkgWarningBlock =
         failedPackages.length > 0
           ? `\n\n<package_install_warnings>\nThe following planned npm packages failed to install and MUST NOT be imported unless you install a valid replacement with \`installPackage\`:\n${failedPackages.map((p) => `- ${p}`).join("\n")}\n</package_install_warnings>`
@@ -1179,7 +1273,12 @@ export class HarnessRunner {
         ],
       });
 
-      state.appSpec = AppSpecSchema.parse(planRes.data);
+      const rawRevisedPlan = AppSpecSchema.parse(planRes.data);
+      const nextRevisedPlan: AppSpec = {
+        ...rawRevisedPlan,
+        envSpecs: normalizePlannedEnvSpecs(rawRevisedPlan.envSpecs),
+      };
+      state.appSpec = nextRevisedPlan;
       state.planApproved = false;
       const credits = await this.trackCredits(state, {
         kind: "LLM_PLANNER",
@@ -1205,7 +1304,7 @@ export class HarnessRunner {
 
       if (!state.confirmDestructive) {
         const pendingSql = buildDestructiveSqlConfirmation(
-          state.appSpec.sqlMigration,
+          nextRevisedPlan.sqlMigration,
           "The revised SQL migration contains destructive DROP/TRUNCATE statements.",
         );
         if (pendingSql) {
@@ -1215,7 +1314,7 @@ export class HarnessRunner {
         }
       }
 
-      emit("PLAN", `Revised plan "${state.appSpec.appName}" via ${planRes.provider}/${planRes.model}`);
+      emit("PLAN", `Revised plan "${nextRevisedPlan.appName}" via ${planRes.provider}/${planRes.model}`);
       emit("AWAITING_PLAN_APPROVAL", "Revised plan ready for your review.");
       return state;
     } catch (err) {
@@ -1401,7 +1500,12 @@ export class HarnessRunner {
             },
           ],
         });
-        state.appSpec = AppSpecSchema.parse(planRes.data);
+        const rawIterPlan = AppSpecSchema.parse(planRes.data);
+        const nextIterPlan: AppSpec = {
+          ...rawIterPlan,
+          envSpecs: normalizePlannedEnvSpecs(rawIterPlan.envSpecs),
+        };
+        state.appSpec = nextIterPlan;
         state.planApproved = false;
         const planCredits = await this.trackCredits(state, {
           kind: "LLM_PLANNER",
@@ -1425,11 +1529,11 @@ export class HarnessRunner {
           durationMs: Date.now() - iterPlanStart,
           startedAtMs: iterPlanStart,
         });
-        emit("PLAN", `Planned update "${state.appSpec.appName}" via ${planRes.provider}/${planRes.model}`);
+        emit("PLAN", `Planned update "${nextIterPlan.appName}" via ${planRes.provider}/${planRes.model}`);
 
         if (!(params.confirmDestructive ?? state.confirmDestructive)) {
           const pendingSql = buildDestructiveSqlConfirmation(
-            state.appSpec.sqlMigration,
+            nextIterPlan.sqlMigration,
             "The planned SQL migration contains destructive DROP/TRUNCATE statements.",
           );
           if (pendingSql) {
@@ -1440,10 +1544,20 @@ export class HarnessRunner {
           }
         }
 
-        if (state.requirePlanApproval && !params.planApproved) {
+        const unconfiguredIterRequired = getUnconfiguredRequiredEnvSpecs(
+          nextIterPlan.envSpecs,
+          state.envKeys,
+        );
+        if (
+          (state.requirePlanApproval ||
+            (params.interactiveMode && unconfiguredIterRequired.length > 0)) &&
+          !params.planApproved
+        ) {
           emit(
             "AWAITING_PLAN_APPROVAL",
-            "Change plan ready for your review. Approve, edit, or revise before modifying code.",
+            unconfiguredIterRequired.length > 0 && !state.requirePlanApproval
+              ? `Change plan requires environment variable(s) (${unconfiguredIterRequired.map((s) => s.name).join(", ")}). Provide them below to continue.`
+              : "Change plan ready for your review. Approve, edit, or revise before modifying code.",
           );
           await flushAll("OK");
           return { state };
@@ -1460,6 +1574,7 @@ export class HarnessRunner {
           summary: cleanFollowUp,
           routes: ["/"],
         });
+      const updatedIterEnvManifest = buildEnvManifestPrompt(state.envKeys, activeSpec.envSpecs);
 
       const failedIterPackages = await this.provisionWorkspaceResources({
         sandbox,
@@ -1512,7 +1627,7 @@ export class HarnessRunner {
             content: buildCoderSystemPrompt({
               agentsMd,
               designSummary,
-              envManifest,
+              envManifest: updatedIterEnvManifest,
               maxToolCallsPerPhase: this.config.maxToolCallsPerPhase,
               appSpec: activeSpec,
               mode: "iterate",
@@ -1532,7 +1647,7 @@ export class HarnessRunner {
         state,
         appSpec: activeSpec,
         agentsMd,
-        envManifest,
+        envManifest: updatedIterEnvManifest,
         designSummary,
         emit,
         checkBudget,

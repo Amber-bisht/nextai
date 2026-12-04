@@ -13,7 +13,6 @@ import {
   FolderGit2,
   Github,
   ImagePlus,
-  KeyRound,
   LogOut,
   Plus,
   RefreshCw,
@@ -67,11 +66,6 @@ interface AccountUsageInfo {
   maxProjects: number;
   totalCreditsUsed: number;
   totalTokensUsed: number;
-}
-
-interface EnvEntry {
-  key: string;
-  value: string;
 }
 
 interface AssetUpload {
@@ -207,7 +201,6 @@ export default function DashboardPage() {
   const [requireDbSetup, setRequireDbSetup] = useState(true);
   const [githubVisibility, setGithubVisibility] = useState<"public" | "private">("public");
   const [optionalName, setOptionalName] = useState("");
-  const [envEntries, setEnvEntries] = useState<EnvEntry[]>([]);
   const [assets, setAssets] = useState<AssetUpload[]>([]);
   const [creating, setCreating] = useState(false);
   const [composerError, setComposerError] = useState<string | null>(null);
@@ -323,14 +316,6 @@ export default function DashboardPage() {
     router.replace("/");
   }
 
-  function addEnvPreset(keys: string[]) {
-    setEnvEntries((prev) => {
-      const existing = new Set(prev.map((e) => e.key));
-      const added = keys.filter((k) => !existing.has(k)).map((k) => ({ key: k, value: "" }));
-      return [...prev, ...added];
-    });
-  }
-
   function handleAssetFiles(filesList: FileList | null) {
     if (!filesList) return;
     Array.from(filesList)
@@ -375,13 +360,6 @@ export default function DashboardPage() {
 
     setCreating(true);
     try {
-      const envVars: Record<string, string> = {};
-      for (const item of envEntries) {
-        const k = item.key.trim();
-        const v = item.value.trim();
-        if (k && v) envVars[k] = v;
-      }
-
       const res = await fetch(`${API_URL}/api/projects`, {
         method: "POST",
         credentials: "include",
@@ -389,7 +367,6 @@ export default function DashboardPage() {
         body: JSON.stringify({
           name: optionalName.trim().length >= 2 ? optionalName.trim() : undefined,
           prompt: trimmedPrompt,
-          envVars: Object.keys(envVars).length > 0 ? envVars : undefined,
           assets: assets.length > 0 ? assets : undefined,
           requirePlanApproval,
           requireDbSetup,
@@ -439,7 +416,6 @@ export default function DashboardPage() {
 
   const firstName = (auth.user?.name || "Builder").split(/\s+/)[0] || "Builder";
   const userInitial = firstName[0]?.toUpperCase() || "A";
-  const configuredEnvCount = envEntries.filter((e) => e.key.trim() && e.value.trim()).length;
 
   return (
     <div className="min-h-screen bg-[#08090B] text-[#F5F3EF] flex flex-col">
@@ -558,10 +534,7 @@ export default function DashboardPage() {
                 />
 
                 {/* Optional attachment summary pills */}
-                {(assets.length > 0 ||
-                  configuredEnvCount > 0 ||
-                  optionalName.trim() ||
-                  !requireDbSetup) && (
+                {(assets.length > 0 || optionalName.trim() || !requireDbSetup) && (
                   <div className="flex flex-wrap items-center gap-1.5 pb-3">
                     {optionalName.trim() && (
                       <span className="inline-flex items-center gap-1.5 text-[11px] px-2.5 py-1 rounded-full bg-white/5 border border-white/10 text-neutral-200">
@@ -595,16 +568,6 @@ export default function DashboardPage() {
                         </button>
                       </span>
                     ))}
-                    {configuredEnvCount > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => setShowPreConfigModal(true)}
-                        className="inline-flex items-center gap-1 text-[11px] px-2.5 py-1 rounded-full bg-white/5 border border-white/10 text-neutral-200 hover:border-white/25"
-                      >
-                        <KeyRound className="w-3 h-3 text-[#FFC900]" />
-                        {configuredEnvCount} secret(s) attached
-                      </button>
-                    )}
                     {!requireDbSetup && (
                       <button
                         type="button"
@@ -663,8 +626,8 @@ export default function DashboardPage() {
                             }}
                             className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-left text-neutral-200 hover:bg-white/5"
                           >
-                            <KeyRound className="w-3.5 h-3.5 text-[#FFC900]" />
-                            <span>Add Optional Env Secrets / Name</span>
+                            <Sparkles className="w-3.5 h-3.5 text-[#FFC900]" />
+                            <span>Set Optional Site Name</span>
                           </button>
                           <hr className="border-[#1B1E24] my-1" />
                           <button
@@ -1139,7 +1102,7 @@ export default function DashboardPage() {
         </div>
       </dialog>
 
-      {/* Native Pre-Attach Env Vars & Optional Site Name Dialog */}
+      {/* Native Optional Site Name Dialog */}
       <dialog
         ref={preConfigDialogRef}
         aria-labelledby="preconfig-title"
@@ -1148,7 +1111,7 @@ export default function DashboardPage() {
         <div className="w-[min(92vw,34rem)] rounded-2xl border border-[#1B1E24] bg-[#0F1115] p-6 space-y-5 shadow-2xl">
           <div className="flex items-center justify-between">
             <h1 id="preconfig-title" className="text-base font-semibold text-[#F5F3EF]">
-              Optional Project Settings &amp; Env Secrets
+              Optional Project Settings
             </h1>
             <button
               type="button"
@@ -1176,102 +1139,10 @@ export default function DashboardPage() {
               />
             </div>
 
-            <div className="space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-neutral-300 font-medium">Environment Secrets</span>
-                <div className="flex flex-wrap gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      addEnvPreset([
-                        "STRIPE_SECRET_KEY",
-                        "NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY",
-                      ])
-                    }
-                    className="px-2 py-1 rounded bg-[#1B1E24] hover:bg-neutral-700 text-neutral-200"
-                  >
-                    + Stripe
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      addEnvPreset([
-                        "S3_BUCKET",
-                        "S3_REGION",
-                        "AWS_ACCESS_KEY_ID",
-                        "AWS_SECRET_ACCESS_KEY",
-                      ])
-                    }
-                    className="px-2 py-1 rounded bg-[#1B1E24] hover:bg-neutral-700 text-neutral-200"
-                  >
-                    + AWS S3
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => addEnvPreset(["RESEND_API_KEY"])}
-                    className="px-2 py-1 rounded bg-[#1B1E24] hover:bg-neutral-700 text-neutral-200"
-                  >
-                    + Resend
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setEnvEntries((prev) => [...prev, { key: "", value: "" }])
-                    }
-                    className="px-2 py-1 rounded bg-[#1B1E24] hover:bg-neutral-700 text-[#FFC900]"
-                  >
-                    + Custom
-                  </button>
-                </div>
-              </div>
-
-              {envEntries.length === 0 ? (
-                <p className="text-neutral-500 py-2">
-                  Optional. You can also enter these in the DB &amp; Secrets popup once the
-                  workspace opens.
-                </p>
-              ) : (
-                <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
-                  {envEntries.map((item, idx) => (
-                    <div key={idx} className="flex items-center gap-2">
-                      <input
-                        type="text"
-                        value={item.key}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          setEnvEntries((prev) =>
-                            prev.map((row, i) => (i === idx ? { ...row, key: val } : row)),
-                          );
-                        }}
-                        placeholder="ENV_KEY"
-                        className="w-44 px-2.5 py-2 rounded-lg border border-[#1B1E24] bg-[#08090B] text-xs font-mono text-[#F5F3EF] focus:outline-none focus:border-[#FFC900]"
-                      />
-                      <input
-                        type="password"
-                        value={item.value}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          setEnvEntries((prev) =>
-                            prev.map((row, i) => (i === idx ? { ...row, value: val } : row)),
-                          );
-                        }}
-                        placeholder="Secret value"
-                        className="flex-1 px-2.5 py-2 rounded-lg border border-[#1B1E24] bg-[#08090B] text-xs font-mono text-[#F5F3EF] focus:outline-none focus:border-[#FFC900]"
-                      />
-                      <button
-                        type="button"
-                        aria-label="Remove secret"
-                        onClick={() =>
-                          setEnvEntries((prev) => prev.filter((_, i) => i !== idx))
-                        }
-                        className="p-1.5 text-neutral-500 hover:text-rose-400"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
+            <div className="rounded-xl border border-[#1B1E24] bg-[#08090B] p-3 text-neutral-400 leading-relaxed">
+              App environment variables (API keys, webhook secrets, public URLs, numeric or
+              boolean flags) are automatically declared with their types after AI planning so you
+              only fill in what your app actually needs.
             </div>
           </div>
 

@@ -78,7 +78,7 @@ export interface UiGuardPolicy {
 // Strictly require alphanumeric start (no leading '-' CLI flags or '~' shell expansion)
 const NPM_NAME_RE =
   /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*(?:@[0-9a-zA-Z._^~-]+)?$/;
-const ENV_KEY_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
+export const ENV_KEY_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
 const ALLOWED_ASSET_EXT_RE = /\.(png|jpe?g|webp|gif|ico|svg)$/i;
 
 export interface GuardViolation {
@@ -175,6 +175,27 @@ export function sanitizeAssetFilename(rawFilename: string): string {
   return base;
 }
 
+export type EnvVarValueType = "secret" | "public" | "url" | "string" | "number" | "boolean";
+
+export interface EnvVarSpec {
+  name: string;
+  valueType: EnvVarValueType;
+  required?: boolean;
+  description?: string;
+  example?: string;
+}
+
+const ALLOWED_URL_PROTOCOLS = new Set([
+  "http:",
+  "https:",
+  "ws:",
+  "wss:",
+  "postgres:",
+  "postgresql:",
+  "redis:",
+  "rediss:",
+]);
+
 /**
  * Validates and sanitizes user-provided environment variables.
  */
@@ -194,6 +215,95 @@ export function sanitizeEnvVars(raw?: Record<string, string>): Record<string, st
     }
   }
   return clean;
+}
+
+/**
+ * Validates submitted environment variables strictly against the AI-declared
+ * `envSpecs` (plus any already-configured keys on the project/run) and checks
+ * each key's declared `valueType` and `required` status.
+ */
+export function validateEnvVarsAgainstSpecs(
+  rawEnvVars: Record<string, string> | undefined,
+  envSpecs: EnvVarSpec[] = [],
+  existingKeys: Iterable<string> = [],
+): Record<string, string> {
+  const sanitized = sanitizeEnvVars(rawEnvVars);
+  const specMap = new Map<string, EnvVarSpec>();
+  for (const spec of envSpecs) {
+    specMap.set(spec.name.trim(), spec);
+  }
+  const existingSet = new Set(Array.from(existingKeys, (k) => k.trim()));
+
+  const validated: Record<string, string> = {};
+
+  for (const [key, rawVal] of Object.entries(sanitized)) {
+    const spec = specMap.get(key);
+    if (!spec && !existingSet.has(key)) {
+      throw new Error(
+        `Guardrail: "${key}" was not declared in the current plan's envSpecs. Re-plan first if a new environment variable is needed.`,
+      );
+    }
+
+    const trimmed = rawVal.trim();
+    if (trimmed.length === 0) {
+      // Treat whitespace-only submission for an optional field as omitted.
+      continue;
+    }
+
+    const valueType: EnvVarValueType = spec?.valueType ?? "secret";
+    switch (valueType) {
+      case "url": {
+        let parsed: URL;
+        try {
+          parsed = new URL(trimmed);
+        } catch {
+          throw new Error(`Guardrail: "${key}" must be a valid URL (e.g. https://example.com).`);
+        }
+        if (!ALLOWED_URL_PROTOCOLS.has(parsed.protocol)) {
+          throw new Error(
+            `Guardrail: "${key}" uses disallowed URL scheme "${parsed.protocol}". Use http(s) or a supported service URL.`,
+          );
+        }
+        validated[key] = trimmed;
+        break;
+      }
+      case "number": {
+        const num = Number(trimmed);
+        if (!Number.isFinite(num)) {
+          throw new Error(`Guardrail: "${key}" must be a valid finite number.`);
+        }
+        validated[key] = trimmed;
+        break;
+      }
+      case "boolean": {
+        const lower = trimmed.toLowerCase();
+        if (lower !== "true" && lower !== "false") {
+          throw new Error(`Guardrail: "${key}" must be "true" or "false".`);
+        }
+        validated[key] = lower;
+        break;
+      }
+      case "public":
+      case "string":
+      case "secret":
+      default: {
+        validated[key] = valueType === "public" || valueType === "string" ? trimmed : rawVal;
+        break;
+      }
+    }
+  }
+
+  for (const spec of envSpecs) {
+    if (!spec.required) continue;
+    const key = spec.name.trim();
+    if (!validated[key] && !existingSet.has(key)) {
+      throw new Error(
+        `Guardrail: required environment variable "${key}" (${spec.valueType}) must be provided before build.`,
+      );
+    }
+  }
+
+  return validated;
 }
 
 export function sanitizePromptInput(prompt: string): string {

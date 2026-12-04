@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import { Hono } from "hono";
 import { MultiModelRouter, type ChatMessage, type RouterCompletionResult } from "../harness/router";
@@ -5,7 +7,7 @@ import { compactLoopHistory, HarnessRunner } from "../harness/state-machine";
 import { clearMemoryTracesForRun, listTraceSpans } from "../infra/observability";
 import { LocalSandboxProvider } from "../infra/sandbox";
 import { saveSession } from "../infra/session";
-import { cancelAndDestroyRun, runsRoute, startHarnessRun } from "../routes/runs";
+import { applyApprovedPlanSubmission, cancelAndDestroyRun, runsRoute, startHarnessRun, type StoredRun } from "../routes/runs";
 
 describe("Reliability & Lifecycle Regression Fixes", () => {
   test("POST /cancel and /confirm reject persist FAILED phase and emit DONE on SSE", async () => {
@@ -319,4 +321,208 @@ describe("Reliability & Lifecycle Regression Fixes", () => {
       if (prevDb !== undefined) process.env.DATABASE_URL = prevDb;
     }
   }, 60_000);
+
+  test("Fast-Build pauses at AWAITING_PLAN_APPROVAL on required envSpecs and plan approval validates + writes .env.local", async () => {
+    const prevDb = process.env.DATABASE_URL;
+    delete process.env.DATABASE_URL;
+
+    class PlanEnvMockRouter extends MultiModelRouter {
+      override async generateJSON<T>(params: {
+        role: "planner" | "coder" | "triage" | "fixer";
+      }): Promise<{ data: T; provider: "nvidia"; model: string; totalTokens: number }> {
+        if (params.role === "planner") {
+          return {
+            data: {
+              appName: "typed-env-saas",
+              summary: "Webhook SaaS requiring webhook URL and secret",
+              routes: ["/"],
+              apiRoutes: ["/api/health", "/api/webhook"],
+              dbTables: [],
+              prismaSchema: "",
+              storageBuckets: [],
+              sqlMigration: "",
+              envSpecs: [
+                {
+                  name: "WEBHOOK_TARGET_URL",
+                  valueType: "url",
+                  required: true,
+                  description: "Destination webhook URL",
+                  example: "https://hooks.example.com/events",
+                },
+                {
+                  name: "STRIPE_SECRET_KEY",
+                  valueType: "secret",
+                  required: true,
+                  description: "Stripe secret API key",
+                },
+                {
+                  name: "ENABLE_SANDBOX_FALLBACK",
+                  valueType: "boolean",
+                  required: false,
+                  description: "Enable mock fallback when Stripe is disabled",
+                },
+              ],
+              packages: [],
+              implementationPlan: ["Build webhook handler"],
+            } as T,
+            provider: "nvidia",
+            model: "mock-planner",
+            totalTokens: 20,
+          };
+        }
+        return {
+          data: { status: "CLEAR", summary: "ok", questions: [] } as T,
+          provider: "nvidia",
+          model: "mock-triage",
+          totalTokens: 5,
+        };
+      }
+    }
+
+    const runId = `run-env-${crypto.randomUUID().slice(0, 8)}`;
+    const sandboxProvider = new LocalSandboxProvider();
+    let liveSandbox: Awaited<ReturnType<LocalSandboxProvider["boot"]>> | undefined;
+
+    try {
+      const runner = new HarnessRunner(new PlanEnvMockRouter(), sandboxProvider, {
+        maxRepairRetries: 0,
+      });
+
+      // Even with requirePlanApproval: false (Fast Build), interactiveMode pauses because required envSpecs are unconfigured
+      const fastPauseRes = await runner.run({
+        runId,
+        prompt: "Build AcmeFlow webhook hub with dark minimal layout",
+        requirePlanApproval: false,
+        interactiveMode: true,
+        siteNameProvided: true,
+        clarificationAnswers: { site_name: "AcmeFlow", brand_logo: "auto-generate-svg" },
+        design: {
+          themeMode: "dark",
+          palettePreset: "modern-slate",
+          styleMood: "minimal",
+          fontStyle: "sans",
+        },
+      });
+
+      expect(fastPauseRes.state.phase).toBe("AWAITING_PLAN_APPROVAL");
+      expect(fastPauseRes.state.appSpec?.envSpecs?.map((s) => s.name)).toEqual([
+        "WEBHOOK_TARGET_URL",
+        "STRIPE_SECRET_KEY",
+        "ENABLE_SANDBOX_FALLBACK",
+      ]);
+
+      // Non-DB integration secrets sent early to /resume are rejected cleanly with 400
+      const app = new Hono();
+      app.get("/test-login", async (c) => {
+        await saveSession(c, {
+          googleUser: { id: "u-env", email: "env@example.com", name: "Env Tester" },
+        });
+        return c.json({ ok: true });
+      });
+      app.route("/api/runs", runsRoute);
+      const login = await app.request("/test-login");
+      const cookie = login.headers.get("set-cookie")!.split(";")[0]!;
+      const createClarifyRes = await app.request("/api/runs", {
+        method: "POST",
+        headers: { Cookie: cookie, "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt: "Build a clean SaaS invoice portal" }),
+      });
+      expect(createClarifyRes.status).toBe(202);
+      const { runId: clarifyId } = (await createClarifyRes.json()) as { runId: string };
+      for (let i = 0; i < 40; i++) {
+        const snapRes = await app.request(`/api/runs/${clarifyId}`, {
+          headers: { Cookie: cookie },
+        });
+        const snap = (await snapRes.json()) as { phase: string };
+        if (snap.phase === "AWAITING_CLARIFICATION") break;
+        await Bun.sleep(25);
+      }
+      const earlyResumeRes = await app.request(`/api/runs/${clarifyId}/resume`, {
+        method: "POST",
+        headers: { Cookie: cookie, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          answers: { site_name: "InvoiceHub" },
+          envVars: { STRIPE_SECRET_KEY: "sk_test_too_early" },
+        }),
+      });
+      expect(earlyResumeRes.status).toBe(400);
+      const earlyErr = (await earlyResumeRes.json()) as { error?: string };
+      expect(earlyErr.error).toContain("typed envSpecs");
+      await cancelAndDestroyRun(clarifyId).catch(() => {});
+
+      // Apply plan approval against an iterate sandbox; rejects bad types, then persists & syncs .env.local
+      liveSandbox = await sandboxProvider.boot(`${runId}-iter`, {
+        NEXT_PUBLIC_EXISTING: "keep-me",
+      });
+      const storedEntry: StoredRun = {
+        state: fastPauseRes.state,
+        sandbox: liveSandbox,
+        activeStreams: 0,
+      };
+
+      const badUrl = await applyApprovedPlanSubmission({
+        runId,
+        entry: storedEntry,
+        envVars: {
+          WEBHOOK_TARGET_URL: "not-a-valid-url",
+          STRIPE_SECRET_KEY: "sk_test_999",
+        },
+      });
+      expect(badUrl.ok).toBe(false);
+      if (!badUrl.ok) {
+        expect(badUrl.error).toContain("valid URL");
+      }
+
+      // Attempt client tamper trying to inject undeclared key in appSpec.envSpecs must fail
+      const tampered = await applyApprovedPlanSubmission({
+        runId,
+        entry: storedEntry,
+        appSpec: {
+          ...fastPauseRes.state.appSpec!,
+          envSpecs: [
+            ...fastPauseRes.state.appSpec!.envSpecs,
+            { name: "MALICIOUS_EXTRA", valueType: "string", required: false, description: "" },
+          ],
+        },
+        envVars: {
+          WEBHOOK_TARGET_URL: "https://hooks.example.com/v1",
+          STRIPE_SECRET_KEY: "sk_test_999",
+          MALICIOUS_EXTRA: "injected",
+        },
+      });
+      expect(tampered.ok).toBe(false);
+      if (!tampered.ok) {
+        expect(tampered.error).toContain("not declared");
+      }
+
+      const okRes = await applyApprovedPlanSubmission({
+        runId,
+        entry: storedEntry,
+        envVars: {
+          WEBHOOK_TARGET_URL: "https://hooks.example.com/v1",
+          STRIPE_SECRET_KEY: "sk_test_999",
+          ENABLE_SANDBOX_FALLBACK: "True",
+        },
+      });
+      expect(okRes.ok).toBe(true);
+      expect(storedEntry.state.planApproved).toBe(true);
+      expect(storedEntry.state.envKeys).toEqual(
+        expect.arrayContaining([
+          "WEBHOOK_TARGET_URL",
+          "STRIPE_SECRET_KEY",
+          "ENABLE_SANDBOX_FALLBACK",
+        ]),
+      );
+
+      const envLocal = readFileSync(join(liveSandbox.workDir, ".env.local"), "utf8");
+      expect(envLocal).toContain("NEXT_PUBLIC_EXISTING=keep-me");
+      expect(envLocal).toContain("WEBHOOK_TARGET_URL=https://hooks.example.com/v1");
+      expect(envLocal).toContain("STRIPE_SECRET_KEY=sk_test_999");
+      expect(envLocal).toContain("ENABLE_SANDBOX_FALLBACK=true");
+    } finally {
+      clearMemoryTracesForRun(runId);
+      await liveSandbox?.destroy().catch(() => {});
+      if (prevDb !== undefined) process.env.DATABASE_URL = prevDb;
+    }
+  }, 30_000);
 });
