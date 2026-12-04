@@ -444,6 +444,14 @@ export default function DashboardPage() {
             </Link>
 
             <div className="flex items-center gap-2.5">
+              <Link
+                href="/session"
+                title="View all sessions, prompts, models, latency & code diffs"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-white/10 bg-[#0F1115]/80 text-xs text-neutral-200 hover:border-[#FFC900]/50 hover:text-[#FFC900] transition"
+              >
+                <Terminal className="w-3.5 h-3.5 text-[#FFC900]" />
+                <span>Sessions</span>
+              </Link>
               <div
                 title="Usage credits consumed across all runs (informational only)"
                 className="hidden md:flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-white/10 bg-[#0F1115]/80 text-xs text-neutral-300"

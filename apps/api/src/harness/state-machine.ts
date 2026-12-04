@@ -25,9 +25,11 @@ import {
   detectUiPolicyFromContext,
   ENV_KEY_RE,
   redactConnectionSecrets,
+  redactTelemetryText,
   sanitizeAssetFilename,
   sanitizeEnvVars,
   sanitizePromptInput,
+  truncateBoundedText,
   type EnvVarSpec,
   type UiGuardPolicy,
 } from "./guardrails";
@@ -49,7 +51,13 @@ import {
   formatConversationMemoryBlock,
   loadTemplateContext,
 } from "./prompts";
-import type { AgentRole, ChatMessage, MultiModelRouter, StreamTokenChunk } from "./router";
+import type {
+  AgentRole,
+  ChatMessage,
+  MultiModelRouter,
+  RouterAttemptRecord,
+  StreamTokenChunk,
+} from "./router";
 import { CODING_TOOLS, executeCodingTool, installValidatedPackage } from "./tools";
 import { verifySandbox, type VerificationResult } from "./verifier";
 
@@ -345,6 +353,7 @@ function getGateRank(gate: VerificationResult["failedGate"]): number {
 
 export class HarnessRunner {
   private readonly config: HarnessConfig;
+  private readonly seenSystemHashesByRun = new Map<string, Set<string>>();
 
   constructor(
     private readonly router: MultiModelRouter,
@@ -352,6 +361,173 @@ export class HarnessRunner {
     config?: Partial<HarnessConfig>,
   ) {
     this.config = { ...DEFAULT_CONFIG, ...config };
+  }
+
+  private buildLlmSpanAttributes(params: {
+    runId: string;
+    role: AgentRole;
+    messages: ChatMessage[];
+    responseText?: string | null;
+    toolCalls?: ChatMessage["tool_calls"];
+    ttftMs?: number;
+    attempts?: RouterAttemptRecord[];
+  }): Record<string, unknown> {
+    const sysText = params.messages
+      .filter((m) => m.role === "system" && m.content)
+      .map((m) => m.content ?? "")
+      .join("\n\n");
+
+    let systemPromptHash: string | undefined;
+    let systemPrompt: string | undefined;
+    if (sysText) {
+      const hasher = new Bun.CryptoHasher("sha256");
+      hasher.update(`${params.role}:${sysText}`);
+      systemPromptHash = hasher.digest("hex").slice(0, 16);
+
+      let seen = this.seenSystemHashesByRun.get(params.runId);
+      if (!seen) {
+        if (this.seenSystemHashesByRun.size >= 200) {
+          const oldest = this.seenSystemHashesByRun.keys().next().value;
+          if (oldest) this.seenSystemHashesByRun.delete(oldest);
+        }
+        seen = new Set<string>();
+        this.seenSystemHashesByRun.set(params.runId, seen);
+      }
+      if (!seen.has(systemPromptHash)) {
+        seen.add(systemPromptHash);
+        systemPrompt = truncateBoundedText(redactTelemetryText(sysText), 32_000).text;
+      }
+    }
+
+    const messages = params.messages
+      .filter((m) => m.role !== "system")
+      .map((m) => ({
+        role: m.role,
+        ...(m.content
+          ? { content: truncateBoundedText(redactTelemetryText(m.content), 16_000).text }
+          : { content: null }),
+        ...(m.tool_call_id ? { tool_call_id: m.tool_call_id } : {}),
+        ...(m.tool_calls && m.tool_calls.length > 0
+          ? {
+              tool_calls: m.tool_calls.map((tc) => ({
+                id: tc.id,
+                name: tc.function.name,
+                arguments: truncateBoundedText(
+                  redactTelemetryText(tc.function.arguments),
+                  12_000,
+                ).text,
+              })),
+            }
+          : {}),
+      }));
+
+    const outToolCalls = params.toolCalls?.map((tc) => ({
+      id: tc.id,
+      name: tc.function.name,
+      arguments: truncateBoundedText(redactTelemetryText(tc.function.arguments), 16_000).text,
+    }));
+
+    return {
+      role: params.role,
+      ...(systemPromptHash ? { systemPromptHash } : {}),
+      ...(systemPrompt ? { systemPrompt } : {}),
+      messages,
+      ...(params.responseText
+        ? {
+            responseText: truncateBoundedText(
+              redactTelemetryText(params.responseText),
+              24_000,
+            ).text,
+          }
+        : {}),
+      ...(outToolCalls && outToolCalls.length > 0 ? { toolCalls: outToolCalls } : {}),
+      ...(params.ttftMs !== undefined ? { ttftMs: Math.round(params.ttftMs) } : {}),
+      ...(params.attempts && params.attempts.length > 0
+        ? {
+            attempts: params.attempts.map((a) => ({
+              ...a,
+              ...(a.error ? { error: redactTelemetryText(a.error).slice(0, 240) } : {}),
+            })),
+            fallbackCount: Math.max(0, params.attempts.length - 1),
+          }
+        : {}),
+    };
+  }
+
+  private async runPlannerWithTelemetry(params: {
+    state: RunState;
+    spanName: string;
+    parentSpanId?: string;
+    messages: ChatMessage[];
+    signal?: AbortSignal;
+    onStreamChunk?: (chunk: StreamChunkEvent) => void;
+  }): Promise<{ appSpec: AppSpec; provider: string; model: string }> {
+    const startMs = Date.now();
+    try {
+      const planRes = await this.router.generateJSON({
+        role: "planner",
+        schema: AppSpecSchema,
+        signal: params.signal,
+        onToken: (chunk) =>
+          this.emitStreamChunk(params.state, "PLAN", "planner", chunk, params.onStreamChunk),
+        messages: params.messages,
+      });
+      const rawPlan = AppSpecSchema.parse(planRes.data);
+      const appSpec: AppSpec = {
+        ...rawPlan,
+        envSpecs: normalizePlannedEnvSpecs(rawPlan.envSpecs),
+      };
+      const credits = await this.trackCredits(params.state, {
+        kind: "LLM_PLANNER",
+        provider: planRes.provider,
+        model: planRes.model,
+        promptTokens: planRes.promptTokens ?? 0,
+        completionTokens: planRes.completionTokens ?? 0,
+        totalTokens: planRes.totalTokens ?? 0,
+      });
+      await this.recordSpan(params.state, {
+        parentSpanId: params.parentSpanId,
+        kind: "LLM_CALL",
+        name: params.spanName,
+        phase: "PLAN",
+        provider: planRes.provider,
+        model: planRes.model,
+        promptTokens: planRes.promptTokens ?? 0,
+        completionTokens: planRes.completionTokens ?? 0,
+        totalTokens: planRes.totalTokens ?? 0,
+        credits,
+        durationMs: Date.now() - startMs,
+        startedAtMs: startMs,
+        attributes: this.buildLlmSpanAttributes({
+          runId: params.state.id,
+          role: "planner",
+          messages: planRes.finalMessages ?? params.messages,
+          responseText: planRes.rawText ?? JSON.stringify(planRes.data, null, 2),
+          ttftMs: planRes.ttftMs,
+          attempts: planRes.attempts,
+        }),
+      });
+      return { appSpec, provider: planRes.provider, model: planRes.model };
+    } catch (err) {
+      const failedAttempts = (err as { routerAttempts?: RouterAttemptRecord[] }).routerAttempts;
+      await this.recordSpan(params.state, {
+        parentSpanId: params.parentSpanId,
+        kind: "LLM_CALL",
+        name: params.spanName,
+        phase: "PLAN",
+        status: "ERROR",
+        durationMs: Date.now() - startMs,
+        startedAtMs: startMs,
+        error: err instanceof Error ? err.message : String(err),
+        attributes: this.buildLlmSpanAttributes({
+          runId: params.state.id,
+          role: "planner",
+          messages: params.messages,
+          attempts: failedAttempts,
+        }),
+      });
+      throw err;
+    }
   }
 
   private createPhaseTracker(
@@ -826,6 +1002,16 @@ export class HarnessRunner {
             credits: addedCredits,
             durationMs: Date.now() - preflightStartMs,
             startedAtMs: preflightStartMs,
+            attributes: preflight.telemetry
+              ? this.buildLlmSpanAttributes({
+                  runId: state.id,
+                  role: "triage",
+                  messages: preflight.telemetry.messages,
+                  responseText: preflight.telemetry.responseText,
+                  ttftMs: preflight.telemetry.ttftMs,
+                  attempts: preflight.telemetry.attempts,
+                })
+              : undefined,
           });
         }
 
@@ -849,13 +1035,12 @@ export class HarnessRunner {
         // 1. PLAN
         emit("PLAN", "Planning architecture, routes, Prisma schema, and storage buckets...");
         const memoryBlock = formatConversationMemoryBlock(state.conversationTurns);
-        const planStartMs = Date.now();
-        const planRes = await this.router.generateJSON({
-          role: "planner",
-          schema: AppSpecSchema,
+        const planned = await this.runPlannerWithTelemetry({
+          state,
+          spanName: "planner:generateJSON",
+          parentSpanId: getCurrentSpanId(),
           signal: params.signal,
-          onToken: (chunk) =>
-            this.emitStreamChunk(state, "PLAN", "planner", chunk, params.onStreamChunk),
+          onStreamChunk: params.onStreamChunk,
           messages: [
             {
               role: "system",
@@ -871,35 +1056,9 @@ export class HarnessRunner {
             },
           ],
         });
-        const rawPlan = AppSpecSchema.parse(planRes.data);
-        appSpec = {
-          ...rawPlan,
-          envSpecs: normalizePlannedEnvSpecs(rawPlan.envSpecs),
-        };
+        appSpec = planned.appSpec;
         state.appSpec = appSpec;
-        const planCredits = await this.trackCredits(state, {
-          kind: "LLM_PLANNER",
-          provider: planRes.provider,
-          model: planRes.model,
-          promptTokens: planRes.promptTokens ?? 0,
-          completionTokens: planRes.completionTokens ?? 0,
-          totalTokens: planRes.totalTokens ?? 0,
-        });
-        await this.recordSpan(state, {
-          parentSpanId: getCurrentSpanId(),
-          kind: "LLM_CALL",
-          name: "planner:generateJSON",
-          phase: "PLAN",
-          provider: planRes.provider,
-          model: planRes.model,
-          promptTokens: planRes.promptTokens ?? 0,
-          completionTokens: planRes.completionTokens ?? 0,
-          totalTokens: planRes.totalTokens ?? 0,
-          credits: planCredits,
-          durationMs: Date.now() - planStartMs,
-          startedAtMs: planStartMs,
-        });
-        emit("PLAN", `Planned "${appSpec.appName}" via ${planRes.provider}/${planRes.model}`);
+        emit("PLAN", `Planned "${appSpec.appName}" via ${planned.provider}/${planned.model}`);
       }
 
       // Secondary destructive guard on planned SQL migration
@@ -1251,12 +1410,11 @@ export class HarnessRunner {
       );
       emit("PLAN", `Revising plan with feedback: "${cleanFeedback.slice(0, 80)}"...`);
 
-      const planStartMs = Date.now();
-      const planRes = await this.router.generateJSON({
-        role: "planner",
-        schema: AppSpecSchema,
+      const plannedRevision = await this.runPlannerWithTelemetry({
+        state,
+        spanName: "planner:replan",
         signal: params.signal,
-        onToken: (chunk) => this.emitStreamChunk(state, "PLAN", "planner", chunk, params.onStreamChunk),
+        onStreamChunk: params.onStreamChunk,
         messages: [
           {
             role: "system",
@@ -1272,35 +1430,9 @@ export class HarnessRunner {
           },
         ],
       });
-
-      const rawRevisedPlan = AppSpecSchema.parse(planRes.data);
-      const nextRevisedPlan: AppSpec = {
-        ...rawRevisedPlan,
-        envSpecs: normalizePlannedEnvSpecs(rawRevisedPlan.envSpecs),
-      };
+      const nextRevisedPlan = plannedRevision.appSpec;
       state.appSpec = nextRevisedPlan;
       state.planApproved = false;
-      const credits = await this.trackCredits(state, {
-        kind: "LLM_PLANNER",
-        provider: planRes.provider,
-        model: planRes.model,
-        promptTokens: planRes.promptTokens ?? 0,
-        completionTokens: planRes.completionTokens ?? 0,
-        totalTokens: planRes.totalTokens ?? 0,
-      });
-      await this.recordSpan(state, {
-        kind: "LLM_CALL",
-        name: "planner:replan",
-        phase: "PLAN",
-        provider: planRes.provider,
-        model: planRes.model,
-        promptTokens: planRes.promptTokens ?? 0,
-        completionTokens: planRes.completionTokens ?? 0,
-        totalTokens: planRes.totalTokens ?? 0,
-        credits,
-        durationMs: Date.now() - planStartMs,
-        startedAtMs: planStartMs,
-      });
 
       if (!state.confirmDestructive) {
         const pendingSql = buildDestructiveSqlConfirmation(
@@ -1314,7 +1446,7 @@ export class HarnessRunner {
         }
       }
 
-      emit("PLAN", `Revised plan "${nextRevisedPlan.appName}" via ${planRes.provider}/${planRes.model}`);
+      emit("PLAN", `Revised plan "${nextRevisedPlan.appName}" via ${plannedRevision.provider}/${plannedRevision.model}`);
       emit("AWAITING_PLAN_APPROVAL", "Revised plan ready for your review.");
       return state;
     } catch (err) {
@@ -1449,6 +1581,16 @@ export class HarnessRunner {
             credits,
             durationMs: Date.now() - iterPreflightStart,
             startedAtMs: iterPreflightStart,
+            attributes: preflight.telemetry
+              ? this.buildLlmSpanAttributes({
+                  runId: state.id,
+                  role: "triage",
+                  messages: preflight.telemetry.messages,
+                  responseText: preflight.telemetry.responseText,
+                  ttftMs: preflight.telemetry.ttftMs,
+                  attempts: preflight.telemetry.attempts,
+                })
+              : undefined,
           });
         }
 
@@ -1474,13 +1616,12 @@ export class HarnessRunner {
           ? `\nUser Clarification Answers:\n${JSON.stringify(params.clarificationAnswers, null, 2)}`
           : "";
         const codebaseContext = await buildCodebaseContext(sandbox, cleanFollowUp).catch(() => "");
-        const iterPlanStart = Date.now();
-        const planRes = await this.router.generateJSON({
-          role: "planner",
-          schema: AppSpecSchema,
+        const plannedIter = await this.runPlannerWithTelemetry({
+          state,
+          spanName: "iterate:planner",
+          parentSpanId: getCurrentSpanId(),
           signal: params.signal,
-          onToken: (chunk) =>
-            this.emitStreamChunk(state, "PLAN", "planner", chunk, params.onStreamChunk),
+          onStreamChunk: params.onStreamChunk,
           messages: [
             {
               role: "system",
@@ -1500,36 +1641,10 @@ export class HarnessRunner {
             },
           ],
         });
-        const rawIterPlan = AppSpecSchema.parse(planRes.data);
-        const nextIterPlan: AppSpec = {
-          ...rawIterPlan,
-          envSpecs: normalizePlannedEnvSpecs(rawIterPlan.envSpecs),
-        };
+        const nextIterPlan = plannedIter.appSpec;
         state.appSpec = nextIterPlan;
         state.planApproved = false;
-        const planCredits = await this.trackCredits(state, {
-          kind: "LLM_PLANNER",
-          provider: planRes.provider,
-          model: planRes.model,
-          promptTokens: planRes.promptTokens ?? 0,
-          completionTokens: planRes.completionTokens ?? 0,
-          totalTokens: planRes.totalTokens ?? 0,
-        });
-        await this.recordSpan(state, {
-          parentSpanId: getCurrentSpanId(),
-          kind: "LLM_CALL",
-          name: "iterate:planner",
-          phase: "PLAN",
-          provider: planRes.provider,
-          model: planRes.model,
-          promptTokens: planRes.promptTokens ?? 0,
-          completionTokens: planRes.completionTokens ?? 0,
-          totalTokens: planRes.totalTokens ?? 0,
-          credits: planCredits,
-          durationMs: Date.now() - iterPlanStart,
-          startedAtMs: iterPlanStart,
-        });
-        emit("PLAN", `Planned update "${nextIterPlan.appName}" via ${planRes.provider}/${planRes.model}`);
+        emit("PLAN", `Planned update "${nextIterPlan.appName}" via ${plannedIter.provider}/${plannedIter.model}`);
 
         if (!(params.confirmDestructive ?? state.confirmDestructive)) {
           const pendingSql = buildDestructiveSqlConfirmation(
@@ -1801,6 +1916,16 @@ export class HarnessRunner {
           credits: triageCredits,
           durationMs: Date.now() - triageStartMs,
           startedAtMs: triageStartMs,
+          attributes: triageOut.telemetry
+            ? this.buildLlmSpanAttributes({
+                runId: state.id,
+                role: "triage",
+                messages: triageOut.telemetry.messages,
+                responseText: triageOut.telemetry.responseText,
+                ttftMs: triageOut.telemetry.ttftMs,
+                attempts: triageOut.telemetry.attempts,
+              })
+            : undefined,
         });
       }
 
@@ -1914,20 +2039,42 @@ export class HarnessRunner {
       history = compactLoopHistory(history, this.config.maxLoopContextChars);
 
       const llmStartMs = Date.now();
-      const res = await this.router.chatCompletion({
-        role: params.role,
-        messages: history,
-        tools: CODING_TOOLS,
-        signal: params.signal,
-        onToken: (chunk) =>
-          this.emitStreamChunk(
-            params.state,
-            params.phase,
-            params.role,
-            chunk,
-            params.onStreamChunk,
-          ),
-      });
+      let res;
+      try {
+        res = await this.router.chatCompletion({
+          role: params.role,
+          messages: history,
+          tools: CODING_TOOLS,
+          signal: params.signal,
+          onToken: (chunk) =>
+            this.emitStreamChunk(
+              params.state,
+              params.phase,
+              params.role,
+              chunk,
+              params.onStreamChunk,
+            ),
+        });
+      } catch (err) {
+        const failedAttempts = (err as { routerAttempts?: RouterAttemptRecord[] }).routerAttempts;
+        await this.recordSpan(params.state, {
+          parentSpanId: params.parentSpanId,
+          kind: "LLM_CALL",
+          name: `${params.role}:step-${step + 1}`,
+          phase: params.phase,
+          status: "ERROR",
+          durationMs: Date.now() - llmStartMs,
+          startedAtMs: llmStartMs,
+          error: err instanceof Error ? err.message : String(err),
+          attributes: this.buildLlmSpanAttributes({
+            runId: params.state.id,
+            role: params.role,
+            messages: history,
+            attempts: failedAttempts,
+          }),
+        });
+        throw err;
+      }
 
       const credits = await this.trackCredits(params.state, {
         kind: params.role === "coder" ? "LLM_CODER" : "LLM_FIXER",
@@ -1950,6 +2097,15 @@ export class HarnessRunner {
         credits,
         durationMs: Date.now() - llmStartMs,
         startedAtMs: llmStartMs,
+        attributes: this.buildLlmSpanAttributes({
+          runId: params.state.id,
+          role: params.role,
+          messages: history,
+          responseText: res.message.content,
+          toolCalls: res.message.tool_calls,
+          ttftMs: res.ttftMs,
+          attempts: res.attempts,
+        }),
       });
 
       history.push(res.message);
@@ -1990,6 +2146,11 @@ export class HarnessRunner {
         ) {
           mutatedFiles = true;
         }
+        const boundedArgs = truncateBoundedText(
+          redactTelemetryText(call.function.arguments ?? ""),
+          24_000,
+        );
+        const boundedOut = truncateBoundedText(redactTelemetryText(output), 16_000);
         await this.recordSpan(params.state, {
           parentSpanId: params.parentSpanId,
           kind: "TOOL_CALL",
@@ -1999,6 +2160,12 @@ export class HarnessRunner {
           durationMs: Date.now() - toolStartMs,
           startedAtMs: toolStartMs,
           error: toolFailed ? output.slice(0, 300) : undefined,
+          attributes: {
+            toolArgs: boundedArgs.text,
+            argsTruncated: boundedArgs.truncated,
+            toolOutput: boundedOut.text,
+            outputTruncated: boundedOut.truncated,
+          },
         });
         history.push({
           role: "tool",

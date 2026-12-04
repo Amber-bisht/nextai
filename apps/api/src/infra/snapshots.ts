@@ -1,8 +1,11 @@
 import { gunzipSync, gzipSync } from "node:zlib";
 import { getPrisma, isDatabaseConfigured } from "./db";
-import type { SandboxInstance } from "./sandbox";
+import type { GitCheckpointInfo, GitDiffResult, SandboxInstance } from "./sandbox";
 
 const BINARY_EXT_RE = /\.(png|jpe?g|webp|gif|ico|woff2?|ttf|eot|pdf|zip|mp4|mp3)$/i;
+const MAX_PERSISTED_DIFFS = 15;
+const MAX_DIFF_BUNDLE_GZIP_BYTES = 512 * 1024;
+const MAX_MEMORY_SNAPSHOTS = 50;
 
 export interface SnapshotFileEntry {
   path: string;
@@ -24,6 +27,87 @@ export interface WorkspaceSnapshotRecord {
 
 interface SerializedBundle {
   files: SnapshotFileEntry[];
+}
+
+export interface PersistedDiffBundle {
+  checkpoints: GitCheckpointInfo[];
+  diffs: GitDiffResult[];
+}
+
+interface MemorySnapshotEntry {
+  metadata: WorkspaceSnapshotRecord;
+  files: SnapshotFileEntry[];
+  diffBundle?: PersistedDiffBundle;
+}
+
+const memorySnapshotStore = new Map<string, MemorySnapshotEntry>();
+
+function setMemorySnapshot(runId: string, entry: MemorySnapshotEntry): void {
+  if (memorySnapshotStore.size >= MAX_MEMORY_SNAPSHOTS) {
+    const oldest = memorySnapshotStore.keys().next().value;
+    if (oldest) memorySnapshotStore.delete(oldest);
+  }
+  memorySnapshotStore.set(runId, entry);
+}
+
+async function collectSandboxDiffBundle(sandbox: SandboxInstance): Promise<PersistedDiffBundle> {
+  const checkpoints = await sandbox.gitCheckpoints().catch(() => []);
+  const diffs: GitDiffResult[] = [];
+  const seenPairs = new Set<string>();
+
+  const addDiff = async (fromHash: string | undefined, toHash: string | undefined) => {
+    if (diffs.length >= MAX_PERSISTED_DIFFS) return;
+    const key = `${fromHash ?? ""}:${toHash ?? ""}`;
+    if (seenPairs.has(key)) return;
+    seenPairs.add(key);
+    const diff = await sandbox.gitDiff(fromHash, toHash).catch(() => undefined);
+    if (diff) diffs.push(diff);
+  };
+
+  if (checkpoints.length >= 2) {
+    const first = checkpoints[0]!.hash;
+    const last = checkpoints[checkpoints.length - 1]!.hash;
+    await addDiff(first, last);
+    for (let i = checkpoints.length - 1; i >= 1 && diffs.length < MAX_PERSISTED_DIFFS; i--) {
+      await addDiff(checkpoints[i - 1]!.hash, checkpoints[i]!.hash);
+    }
+  } else if (checkpoints.length === 1) {
+    await addDiff(undefined, checkpoints[0]!.hash);
+  } else {
+    await addDiff(undefined, undefined);
+  }
+
+  return { checkpoints, diffs };
+}
+
+function encodeDiffBundle(bundle: PersistedDiffBundle): string {
+  let payload: PersistedDiffBundle = bundle;
+  let compressed = gzipSync(Buffer.from(JSON.stringify(payload), "utf8"));
+  if (compressed.byteLength > MAX_DIFF_BUNDLE_GZIP_BYTES) {
+    payload = {
+      checkpoints: bundle.checkpoints,
+      diffs: bundle.diffs.slice(0, 4).map((d) => ({
+        ...d,
+        rawPatch: d.rawPatch.slice(0, 64_000),
+        files: d.files.map((f) => ({ ...f, patch: f.patch.slice(0, 16_000) })),
+      })),
+    };
+    compressed = gzipSync(Buffer.from(JSON.stringify(payload), "utf8"));
+  }
+  return compressed.toString("base64");
+}
+
+function decodeDiffBundle(base64: string): PersistedDiffBundle | undefined {
+  try {
+    const gz = Buffer.from(base64, "base64");
+    const parsed = JSON.parse(gunzipSync(gz).toString("utf8")) as PersistedDiffBundle;
+    return {
+      checkpoints: Array.isArray(parsed.checkpoints) ? parsed.checkpoints : [],
+      diffs: Array.isArray(parsed.diffs) ? parsed.diffs : [],
+    };
+  } catch {
+    return undefined;
+  }
 }
 
 export async function captureSandboxSnapshot(
@@ -55,6 +139,9 @@ export async function captureSandboxSnapshot(
     }
   }
 
+  const diffBundle = await collectSandboxDiffBundle(sandbox);
+  const diffBundlesBase64 = encodeDiffBundle(diffBundle);
+
   const rawJson = JSON.stringify({ files } satisfies SerializedBundle);
   const compressed = gzipSync(Buffer.from(rawJson, "utf8"));
   const bundleBase64 = compressed.toString("base64");
@@ -69,6 +156,7 @@ export async function captureSandboxSnapshot(
         fileCount: files.length,
         bundleBytes: compressed.byteLength,
         bundleBase64,
+        diffBundlesBase64,
         manifest,
       },
       update: {
@@ -76,11 +164,12 @@ export async function captureSandboxSnapshot(
         fileCount: files.length,
         bundleBytes: compressed.byteLength,
         bundleBase64,
+        diffBundlesBase64,
         manifest,
       },
     });
 
-    return {
+    const record: WorkspaceSnapshotRecord = {
       runId: row.runId,
       commitHash: row.commitHash ?? undefined,
       fileCount: row.fileCount,
@@ -91,9 +180,11 @@ export async function captureSandboxSnapshot(
       pushError: row.pushError ?? undefined,
       updatedAt: row.updatedAt.toISOString(),
     };
+    setMemorySnapshot(runId, { metadata: record, files, diffBundle });
+    return record;
   }
 
-  return {
+  const record: WorkspaceSnapshotRecord = {
     runId,
     commitHash,
     fileCount: files.length,
@@ -102,6 +193,8 @@ export async function captureSandboxSnapshot(
     pushedToGithub: false,
     updatedAt: new Date().toISOString(),
   };
+  setMemorySnapshot(runId, { metadata: record, files, diffBundle });
+  return record;
 }
 
 export async function markSnapshotGithubStatus(
@@ -122,7 +215,9 @@ export async function markSnapshotGithubStatus(
 export async function loadSnapshotMetadata(
   runId: string,
 ): Promise<WorkspaceSnapshotRecord | undefined> {
-  if (!isDatabaseConfigured()) return undefined;
+  if (!isDatabaseConfigured()) {
+    return memorySnapshotStore.get(runId)?.metadata;
+  }
   const row = await getPrisma().workspaceSnapshot.findUnique({
     where: { runId },
     select: {
@@ -137,7 +232,7 @@ export async function loadSnapshotMetadata(
       updatedAt: true,
     },
   });
-  if (!row) return undefined;
+  if (!row) return memorySnapshotStore.get(runId)?.metadata;
   return {
     runId: row.runId,
     commitHash: row.commitHash ?? undefined,
@@ -152,16 +247,32 @@ export async function loadSnapshotMetadata(
 }
 
 export async function loadSnapshotFiles(runId: string): Promise<SnapshotFileEntry[] | undefined> {
-  if (!isDatabaseConfigured()) return undefined;
+  if (!isDatabaseConfigured()) {
+    return memorySnapshotStore.get(runId)?.files;
+  }
   const row = await getPrisma().workspaceSnapshot.findUnique({
     where: { runId },
     select: { bundleBase64: true },
   });
-  if (!row) return undefined;
+  if (!row) return memorySnapshotStore.get(runId)?.files;
   const gz = Buffer.from(row.bundleBase64, "base64");
   const jsonText = gunzipSync(gz).toString("utf8");
   const parsed = JSON.parse(jsonText) as SerializedBundle;
   return parsed.files ?? [];
+}
+
+export async function loadSnapshotDiffs(runId: string): Promise<PersistedDiffBundle | undefined> {
+  if (!isDatabaseConfigured()) {
+    return memorySnapshotStore.get(runId)?.diffBundle;
+  }
+  const row = await getPrisma().workspaceSnapshot.findUnique({
+    where: { runId },
+    select: { diffBundlesBase64: true },
+  });
+  if (!row?.diffBundlesBase64) {
+    return memorySnapshotStore.get(runId)?.diffBundle;
+  }
+  return decodeDiffBundle(row.diffBundlesBase64);
 }
 
 export async function restoreSnapshotToSandbox(

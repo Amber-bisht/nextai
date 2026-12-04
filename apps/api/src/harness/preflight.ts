@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { detectDestructiveIntent } from "./guardrails";
-import type { MultiModelRouter } from "./router";
+import type { ChatMessage, MultiModelRouter, RouterAttemptRecord } from "./router";
 
 export const DesignPreferencesSchema = z.object({
   themeMode: z.enum(["light", "dark", "system"]).default("system"),
@@ -225,6 +225,12 @@ export type PreflightOutcome = (
     completionTokens: number;
     totalTokens: number;
   };
+  telemetry?: {
+    messages: ChatMessage[];
+    responseText: string;
+    ttftMs?: number;
+    attempts?: RouterAttemptRecord[];
+  };
 };
 
 const LLMQuestionsSchema = z.object({
@@ -429,27 +435,29 @@ export async function analyzePreflight(params: {
   const wordCount = params.prompt.trim().split(/\s+/).filter(Boolean).length;
   const existingIds = new Set(questions.map((q) => q.id));
   let usage: PreflightOutcome["usage"];
+  let telemetry: PreflightOutcome["telemetry"];
   if (params.router && wordCount >= 3) {
+    const preflightMessages: ChatMessage[] = [
+      {
+        role: "system",
+        content: `You are a pre-flight requirements analyst for a Next.js 16 + Prisma 7 + Supabase builder.
+Output JSON \`{ "questions": [...] }\` with 0 to 2 ONLY genuinely important architectural/product questions tailored to the prompt (e.g., whether access is RBAC vs normal, key workflow rules, public vs private sharing, payment tiers).
+NEVER duplicate questions already asked (${Array.from(existingIds).join(", ") || "none"}).
+NEVER ask about site name, colors, logo, or DB password (handled separately).
+If the request is already completely clear, return \`{ "questions": [] }\`.`,
+      },
+      {
+        role: "user",
+        content: `${params.isFollowUp ? "Follow-up Change Request" : "Initial Prompt"}: <user_prompt>\n${params.prompt}\n</user_prompt>\n${params.existingAppSpec ? `Existing AppSpec: ${JSON.stringify(params.existingAppSpec)}\n` : ""}Supabase connected: ${params.hasSupabase}\nConfigured env keys: ${params.envKeys.join(", ") || "none"}`,
+      },
+    ];
     try {
       const llmRes = await params.router.generateJSON({
         role: "triage",
         schema: LLMQuestionsSchema,
         timeoutMs: 8_000,
         signal: params.signal,
-        messages: [
-          {
-            role: "system",
-            content: `You are a pre-flight requirements analyst for a Next.js 16 + Prisma 7 + Supabase builder.
-Output JSON \`{ "questions": [...] }\` with 0 to 2 ONLY genuinely important architectural/product questions tailored to the prompt (e.g., whether access is RBAC vs normal, key workflow rules, public vs private sharing, payment tiers).
-NEVER duplicate questions already asked (${Array.from(existingIds).join(", ") || "none"}).
-NEVER ask about site name, colors, logo, or DB password (handled separately).
-If the request is already completely clear, return \`{ "questions": [] }\`.`,
-          },
-          {
-            role: "user",
-            content: `${params.isFollowUp ? "Follow-up Change Request" : "Initial Prompt"}: <user_prompt>\n${params.prompt}\n</user_prompt>\n${params.existingAppSpec ? `Existing AppSpec: ${JSON.stringify(params.existingAppSpec)}\n` : ""}Supabase connected: ${params.hasSupabase}\nConfigured env keys: ${params.envKeys.join(", ") || "none"}`,
-          },
-        ],
+        messages: preflightMessages,
       });
       usage = {
         provider: llmRes.provider,
@@ -457,6 +465,12 @@ If the request is already completely clear, return \`{ "questions": [] }\`.`,
         promptTokens: llmRes.promptTokens ?? 0,
         completionTokens: llmRes.completionTokens ?? 0,
         totalTokens: llmRes.totalTokens ?? 0,
+      };
+      telemetry = {
+        messages: llmRes.finalMessages ?? preflightMessages,
+        responseText: llmRes.rawText ?? JSON.stringify(llmRes.data, null, 2),
+        ttftMs: llmRes.ttftMs,
+        attempts: llmRes.attempts,
       };
       for (const q of llmRes.data.questions) {
         if (!existingIds.has(q.id) && questions.length < 7) {
@@ -477,8 +491,8 @@ If the request is already completely clear, return \`{ "questions": [] }\`.`,
   }
 
   if (questions.length > 0) {
-    return { status: "NEEDS_CLARIFICATION", questions, usage };
+    return { status: "NEEDS_CLARIFICATION", questions, usage, telemetry };
   }
 
-  return { status: "PROCEED", usage };
+  return { status: "PROCEED", usage, telemetry };
 }

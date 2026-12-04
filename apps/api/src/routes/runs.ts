@@ -38,6 +38,7 @@ import {
   newTraceId,
   recordTraceSpan,
   runEventBus,
+  stripHeavyTracePayloads,
   summarizeRunTraces,
 } from "../infra/observability";
 import {
@@ -253,12 +254,15 @@ async function pushFilesToUserGithubIfAvailable(params: {
   }
 }
 
-async function getOrLoadRun(runId: string, ownerEmail: string): Promise<StoredRun | undefined> {
+async function loadRunEntryInternal(
+  runId: string,
+  opts: { loadSecrets: boolean },
+): Promise<StoredRun | undefined> {
   let entry = runStore.get(runId);
   if (!entry) {
     const persisted = await loadPersistedRunState(runId);
     if (!persisted) return undefined;
-    const encryptedSecrets = await loadEncryptedRunSecrets(runId);
+    const encryptedSecrets = opts.loadSecrets ? await loadEncryptedRunSecrets(runId) : undefined;
     const rehydratedSandbox =
       persisted.sandboxState !== "DESTROYED" && persisted.workDir && sandboxProvider.rehydrate
         ? (sandboxProvider.rehydrate(runId, persisted.workDir) ?? undefined)
@@ -272,17 +276,35 @@ async function getOrLoadRun(runId: string, ownerEmail: string): Promise<StoredRu
       activeStreams: 0,
     };
     runStore.set(runId, entry);
-  } else if (!entry.pendingEnvVars && !entry.pendingDbPassword) {
+  } else if (opts.loadSecrets && !entry.pendingEnvVars && !entry.pendingDbPassword) {
     const encryptedSecrets = await loadEncryptedRunSecrets(runId);
     if (encryptedSecrets) {
       entry.pendingEnvVars = encryptedSecrets.envVars;
       entry.pendingDbPassword = encryptedSecrets.dbPassword;
     }
   }
+  return entry;
+}
+
+async function getOrLoadRun(runId: string, ownerEmail: string): Promise<StoredRun | undefined> {
+  const entry = await loadRunEntryInternal(runId, { loadSecrets: true });
+  if (!entry) return undefined;
   if (entry.state.ownerEmail && entry.state.ownerEmail !== ownerEmail) {
     return undefined;
   }
   return entry;
+}
+
+/**
+ * Read-only session lookup across owners for `/api/sessions*` debug inspection.
+ * Never loads or attaches encrypted run secrets.
+ */
+export async function loadRunEntryAnyOwner(runId: string): Promise<StoredRun | undefined> {
+  return loadRunEntryInternal(runId, { loadSecrets: false });
+}
+
+export function listCachedRuns(): StoredRun[] {
+  return Array.from(runStore.values());
 }
 
 function broadcastEvent(entry: StoredRun, evt: RunEvent, state: RunState) {
@@ -1899,7 +1921,8 @@ runsRoute.get("/:id/traces", async (c) => {
     return c.json({ error: "Run not found" }, 404);
   }
 
-  const spans = await listTraceSpans(id);
+  const allSpans = await listTraceSpans(id);
+  const spans = stripHeavyTracePayloads(allSpans);
   const summary = summarizeRunTraces(spans);
   let usageEvents: Array<{
     id: string;

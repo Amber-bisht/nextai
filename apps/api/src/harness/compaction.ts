@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { redactConnectionSecrets } from "./guardrails";
-import type { MultiModelRouter, ProviderId } from "./router";
+import type { ChatMessage, MultiModelRouter, ProviderId, RouterAttemptRecord } from "./router";
 import type { VerificationResult } from "./verifier";
 
 export interface CompactedAttempt {
@@ -21,6 +21,12 @@ export interface CompactionOutput {
     promptTokens: number;
     completionTokens: number;
     totalTokens: number;
+  };
+  telemetry?: {
+    messages: ChatMessage[];
+    responseText: string;
+    ttftMs?: number;
+    attempts?: RouterAttemptRecord[];
   };
 }
 
@@ -68,22 +74,24 @@ export async function compactVerificationError(
   const errorHash = hashLogs(safeLogs);
   const fallbackFiles = extractTargetFiles(safeLogs);
 
+  const triageMessages: ChatMessage[] = [
+    {
+      role: "system",
+      content:
+        "You are a build-log triage assistant. Compress the error log into concise JSON with keys: rootCauseSummary (max 3 sentences), targetFiles (array of relative paths), minimalFixHint (concrete diagnostic guidance—tell the fixer which files/lines to inspect before editing).",
+    },
+    {
+      role: "user",
+      content: `Failed Gate: ${failedGate}\n\nLogs:\n${safeLogs.slice(0, 6000)}`,
+    },
+  ];
+
   try {
     const triaged = await router.generateJSON({
       role: "triage",
       schema: TriageSchema,
       signal,
-      messages: [
-        {
-          role: "system",
-          content:
-            "You are a build-log triage assistant. Compress the error log into concise JSON with keys: rootCauseSummary (max 3 sentences), targetFiles (array of relative paths), minimalFixHint (concrete diagnostic guidance—tell the fixer which files/lines to inspect before editing).",
-        },
-        {
-          role: "user",
-          content: `Failed Gate: ${failedGate}\n\nLogs:\n${safeLogs.slice(0, 6000)}`,
-        },
-      ],
+      messages: triageMessages,
     });
 
     return {
@@ -103,6 +111,12 @@ export async function compactVerificationError(
         promptTokens: triaged.promptTokens ?? 0,
         completionTokens: triaged.completionTokens ?? 0,
         totalTokens: triaged.totalTokens,
+      },
+      telemetry: {
+        messages: triaged.finalMessages ?? triageMessages,
+        responseText: triaged.rawText ?? JSON.stringify(triaged.data, null, 2),
+        ttftMs: triaged.ttftMs,
+        attempts: triaged.attempts,
       },
     };
   } catch {

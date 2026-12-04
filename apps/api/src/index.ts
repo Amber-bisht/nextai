@@ -6,6 +6,7 @@ import { reconcileStaleActiveRuns } from "./infra/runs-store";
 import { authRoute } from "./routes/auth";
 import { projectsRoute } from "./routes/projects";
 import { runsRoute, shutdownAllActiveSandboxes } from "./routes/runs";
+import { sessionsRoute } from "./routes/sessions";
 import { supabaseRoute } from "./routes/supabase";
 
 const app = new Hono();
@@ -59,6 +60,7 @@ app.route("/api/auth", authRoute);
 app.route("/api/supabase", supabaseRoute);
 app.route("/api/projects", projectsRoute);
 app.route("/api/runs", runsRoute);
+app.route("/api/sessions", sessionsRoute);
 
 // Reconcile any runs left active by a previous crash/restart
 void reconcileStaleActiveRuns().catch(() => {});

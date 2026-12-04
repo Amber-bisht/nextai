@@ -1029,6 +1029,17 @@ export default function WorkspacePage() {
             {displayCredits.toFixed(2)} cr
           </span>
 
+          {project?.runId && (
+            <Link
+              href={`/session/${project.runId}`}
+              title="Inspect full prompts, model breakdown, latency, diffs & traces"
+              className="text-xs px-2.5 py-1 rounded-md border border-[#1B1E24] bg-[#0F1115] text-neutral-300 hover:text-[#FFC900] hover:border-[#FFC900]/40 inline-flex items-center gap-1.5 transition"
+            >
+              <Activity className="w-3.5 h-3.5 text-[#FFC900]" />
+              <span>Debug Session</span>
+            </Link>
+          )}
+
           {isActiveBuild && (
             <button
               type="button"

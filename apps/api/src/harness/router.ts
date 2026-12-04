@@ -44,11 +44,25 @@ export interface StreamTokenChunk {
   channel: "content" | "tool_args";
 }
 
+export interface RouterAttemptRecord {
+  provider: ProviderId;
+  model: string;
+  keyIndex: number;
+  status: "OK" | "HTTP_ERROR" | "EMPTY" | "NETWORK_ERROR" | "SCHEMA_ERROR";
+  httpStatus?: number;
+  durationMs: number;
+  ttftMs?: number;
+  error?: string;
+}
+
 export interface RouterCompletionResult {
   message: ChatMessage;
   provider: ProviderId;
   model: string;
   usage?: TokenUsage;
+  durationMs?: number;
+  ttftMs?: number;
+  attempts?: RouterAttemptRecord[];
 }
 
 const PROVIDER_ENDPOINTS: Record<ProviderId, string> = {
@@ -185,7 +199,8 @@ interface OpenAiStreamDeltaChunk {
 async function readOpenAiSseCompletion(
   res: Response,
   onToken: (chunk: StreamTokenChunk) => void,
-): Promise<{ message: ChatMessage; usage?: TokenUsage }> {
+  streamStartMs = Date.now(),
+): Promise<{ message: ChatMessage; usage?: TokenUsage; ttftMs?: number }> {
   const body = res.body;
   if (!body) {
     throw new Error("Streaming response had no body.");
@@ -197,6 +212,13 @@ async function readOpenAiSseCompletion(
   let content = "";
   const toolCallsByIdx = new Map<number, ToolCall>();
   let usage: TokenUsage | undefined;
+  let ttftMs: number | undefined;
+
+  const markFirstToken = () => {
+    if (ttftMs === undefined) {
+      ttftMs = Math.max(0, Date.now() - streamStartMs);
+    }
+  };
 
   const processLine = (rawLine: string) => {
     const line = rawLine.trim();
@@ -217,6 +239,7 @@ async function readOpenAiSseCompletion(
       if (!delta) return;
 
       if (typeof delta.content === "string" && delta.content.length > 0) {
+        markFirstToken();
         content += delta.content;
         onToken({ delta: delta.content, channel: "content" });
       }
@@ -231,10 +254,12 @@ async function readOpenAiSseCompletion(
           };
           if (tc.id) existing.id = tc.id;
           if (tc.function?.name) {
+            markFirstToken();
             existing.function.name += tc.function.name;
             onToken({ delta: `${tc.function.name}(`, channel: "tool_args" });
           }
           if (tc.function?.arguments) {
+            markFirstToken();
             existing.function.arguments += tc.function.arguments;
             onToken({ delta: tc.function.arguments, channel: "tool_args" });
           }
@@ -271,6 +296,7 @@ async function readOpenAiSseCompletion(
       ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
     },
     usage,
+    ttftMs,
   };
 }
 
@@ -300,6 +326,8 @@ export class MultiModelRouter {
     }
 
     const errors: string[] = [];
+    const attempts: RouterAttemptRecord[] = [];
+    const callStartedAt = Date.now();
 
     for (const target of available) {
       const keys = getRotatedProviderKeys(target.provider);
@@ -310,6 +338,7 @@ export class MultiModelRouter {
           throw new Error("Run cancelled by user.");
         }
 
+        const attemptStartedAt = Date.now();
         const apiKey = keys[keyIdx]!;
         const headers: Record<string, string> = {
           "Content-Type": "application/json",
@@ -372,9 +401,17 @@ export class MultiModelRouter {
 
           if (!res.ok) {
             const errText = await res.text().catch(() => "");
-            errors.push(
-              `${target.provider}/${target.model} (key #${keyIdx + 1}) HTTP ${res.status}: ${errText.slice(0, 200)}`,
-            );
+            const summaryErr = `${target.provider}/${target.model} (key #${keyIdx + 1}) HTTP ${res.status}: ${errText.slice(0, 200)}`;
+            errors.push(summaryErr);
+            attempts.push({
+              provider: target.provider,
+              model: target.model,
+              keyIndex: keyIdx + 1,
+              status: "HTTP_ERROR",
+              httpStatus: res.status,
+              durationMs: Date.now() - attemptStartedAt,
+              error: errText.slice(0, 200) || `HTTP ${res.status}`,
+            });
             if (res.status === 429 || res.status >= 500) {
               const retryAfter = Number(res.headers.get("retry-after"));
               const delayMs = Number.isFinite(retryAfter) && retryAfter > 0
@@ -390,16 +427,39 @@ export class MultiModelRouter {
 
           const contentType = res.headers.get("content-type") ?? "";
           if (wantStream && contentType.includes("text/event-stream") && params.onToken) {
-            const streamed = await readOpenAiSseCompletion(res, params.onToken);
+            const streamed = await readOpenAiSseCompletion(res, params.onToken, attemptStartedAt);
             if (!streamed.message.content && !streamed.message.tool_calls?.length) {
               errors.push(`${target.provider}/${target.model}: empty stream output`);
+              attempts.push({
+                provider: target.provider,
+                model: target.model,
+                keyIndex: keyIdx + 1,
+                status: "EMPTY",
+                httpStatus: res.status,
+                durationMs: Date.now() - attemptStartedAt,
+                ttftMs: streamed.ttftMs,
+                error: "empty stream output",
+              });
               continue;
             }
+            const attemptMs = Date.now() - attemptStartedAt;
+            attempts.push({
+              provider: target.provider,
+              model: target.model,
+              keyIndex: keyIdx + 1,
+              status: "OK",
+              httpStatus: res.status,
+              durationMs: attemptMs,
+              ttftMs: streamed.ttftMs,
+            });
             return {
               message: streamed.message,
               provider: target.provider,
               model: target.model,
               usage: streamed.usage,
+              durationMs: Date.now() - callStartedAt,
+              ttftMs: streamed.ttftMs,
+              attempts,
             };
           }
 
@@ -410,12 +470,31 @@ export class MultiModelRouter {
           const msg = data.choices?.[0]?.message;
           if (!msg) {
             errors.push(`${target.provider}/${target.model}: empty choices`);
+            attempts.push({
+              provider: target.provider,
+              model: target.model,
+              keyIndex: keyIdx + 1,
+              status: "EMPTY",
+              httpStatus: res.status,
+              durationMs: Date.now() - attemptStartedAt,
+              error: "empty choices",
+            });
             continue;
           }
           if (params.onToken && msg.content) {
             params.onToken({ delta: msg.content, channel: "content" });
           }
 
+          const attemptMs = Date.now() - attemptStartedAt;
+          attempts.push({
+            provider: target.provider,
+            model: target.model,
+            keyIndex: keyIdx + 1,
+            status: "OK",
+            httpStatus: res.status,
+            durationMs: attemptMs,
+            ttftMs: attemptMs,
+          });
           return {
             message: msg,
             provider: target.provider,
@@ -427,21 +506,33 @@ export class MultiModelRouter {
                   totalTokens: data.usage.total_tokens ?? 0,
                 }
               : undefined,
+            durationMs: Date.now() - callStartedAt,
+            ttftMs: attemptMs,
+            attempts,
           };
         } catch (err) {
           if (params.signal?.aborted) {
             throw new Error("Run cancelled by user.");
           }
-          errors.push(
-            `${target.provider}/${target.model} (key #${keyIdx + 1}): ${
-              err instanceof Error ? err.message : String(err)
-            }`,
-          );
+          const msg = err instanceof Error ? err.message : String(err);
+          errors.push(`${target.provider}/${target.model} (key #${keyIdx + 1}): ${msg}`);
+          attempts.push({
+            provider: target.provider,
+            model: target.model,
+            keyIndex: keyIdx + 1,
+            status: "NETWORK_ERROR",
+            durationMs: Date.now() - attemptStartedAt,
+            error: msg.slice(0, 200),
+          });
         }
       }
     }
 
-    throw new Error(`All providers failed for role "${params.role}":\n${errors.join("\n")}`);
+    const fatal = new Error(`All providers failed for role "${params.role}":\n${errors.join("\n")}`) as Error & {
+      routerAttempts?: RouterAttemptRecord[];
+    };
+    fatal.routerAttempts = attempts;
+    throw fatal;
   }
 
   async generateJSON<T>(params: {
@@ -459,25 +550,44 @@ export class MultiModelRouter {
     promptTokens?: number;
     completionTokens?: number;
     totalTokens: number;
+    durationMs?: number;
+    ttftMs?: number;
+    attempts?: RouterAttemptRecord[];
+    rawText?: string;
+    finalMessages?: ChatMessage[];
   }> {
     let promptTokens = 0;
     let completionTokens = 0;
     let totalTokens = 0;
     let attemptMessages = [...params.messages];
     let lastError: unknown;
+    const allAttempts: RouterAttemptRecord[] = [];
+    const jsonStartedAt = Date.now();
 
     for (let attempt = 0; attempt < 2; attempt++) {
-      const res = await this.chatCompletion({
-        role: params.role,
-        messages: attemptMessages,
-        responseFormatJson: true,
-        temperature: 0.1,
-        maxTokens: params.maxTokens ?? 8192,
-        timeoutMs: params.timeoutMs,
-        signal: params.signal,
-        onToken: params.onToken,
-      });
+      let res: RouterCompletionResult;
+      try {
+        res = await this.chatCompletion({
+          role: params.role,
+          messages: attemptMessages,
+          responseFormatJson: true,
+          temperature: 0.1,
+          maxTokens: params.maxTokens ?? 8192,
+          timeoutMs: params.timeoutMs,
+          signal: params.signal,
+          onToken: params.onToken,
+        });
+      } catch (err) {
+        const failedAttempts = (err as { routerAttempts?: RouterAttemptRecord[] }).routerAttempts;
+        if (failedAttempts) allAttempts.push(...failedAttempts);
+        const wrapped = err as Error & { routerAttempts?: RouterAttemptRecord[] };
+        if (allAttempts.length > 0) wrapped.routerAttempts = allAttempts;
+        throw err;
+      }
 
+      if (res.attempts) {
+        allAttempts.push(...res.attempts);
+      }
       promptTokens += res.usage?.promptTokens ?? 0;
       completionTokens += res.usage?.completionTokens ?? 0;
       totalTokens += res.usage?.totalTokens ?? 0;
@@ -494,9 +604,23 @@ export class MultiModelRouter {
           promptTokens,
           completionTokens,
           totalTokens,
+          durationMs: Date.now() - jsonStartedAt,
+          ttftMs: res.ttftMs,
+          attempts: allAttempts,
+          rawText: raw,
+          finalMessages: attemptMessages,
         };
       } catch (err) {
         lastError = err;
+        allAttempts.push({
+          provider: res.provider,
+          model: res.model,
+          keyIndex: 1,
+          status: "SCHEMA_ERROR",
+          durationMs: res.durationMs ?? 0,
+          ttftMs: res.ttftMs,
+          error: (err instanceof Error ? err.message : String(err)).slice(0, 200),
+        });
         attemptMessages = [
           ...params.messages,
           { role: "assistant", content: raw.slice(0, 3000) },
@@ -510,6 +634,10 @@ export class MultiModelRouter {
       }
     }
 
-    throw lastError instanceof Error ? lastError : new Error(String(lastError));
+    const fatal = (lastError instanceof Error ? lastError : new Error(String(lastError))) as Error & {
+      routerAttempts?: RouterAttemptRecord[];
+    };
+    if (allAttempts.length > 0) fatal.routerAttempts = allAttempts;
+    throw fatal;
   }
 }

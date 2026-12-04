@@ -1,5 +1,5 @@
 import { connect, type Socket } from "node:net";
-import { redactConnectionSecrets } from "../harness/guardrails";
+import { redactConnectionSecrets, redactTelemetryText } from "../harness/guardrails";
 import { Prisma } from "../generated/prisma/client";
 import { getPrisma, isDatabaseConfigured } from "./db";
 
@@ -45,8 +45,57 @@ export interface TraceSummary {
 }
 
 const MAX_RUNS_IN_MEMORY = 150;
-const MAX_SPANS_PER_RUN = 250;
+const MAX_SPANS_PER_RUN = 400;
 const memoryTraceStore = new Map<string, TraceSpanRecord[]>();
+
+function sanitizeAttributeValue(val: unknown, depth = 0): unknown {
+  if (val === null || val === undefined) return val;
+  if (typeof val === "string") return redactTelemetryText(val);
+  if (typeof val === "number" || typeof val === "boolean") return val;
+  if (depth >= 5) return "[max-depth]";
+  if (Array.isArray(val)) {
+    return val.slice(0, 120).map((item) => sanitizeAttributeValue(item, depth + 1));
+  }
+  if (typeof val === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      if (v !== undefined) {
+        out[k] = sanitizeAttributeValue(v, depth + 1);
+      }
+    }
+    return out;
+  }
+  return String(val);
+}
+
+const HEAVY_ATTRIBUTE_KEYS = new Set([
+  "systemPrompt",
+  "messages",
+  "responseText",
+  "toolCalls",
+  "toolArgs",
+  "toolOutput",
+]);
+
+/**
+ * Removes heavy LLM prompt/response & tool payload blobs for lightweight trace waterfalls
+ * while keeping latency, TTFT, fallback metadata, and gate diagnostics intact.
+ */
+export function stripHeavyTracePayloads(spans: TraceSpanRecord[]): TraceSpanRecord[] {
+  return spans.map((sp) => {
+    if (!sp.attributes) return sp;
+    const slim: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(sp.attributes)) {
+      if (!HEAVY_ATTRIBUTE_KEYS.has(k)) {
+        slim[k] = v;
+      }
+    }
+    return {
+      ...sp,
+      attributes: Object.keys(slim).length > 0 ? slim : undefined,
+    };
+  });
+}
 
 export function newTraceId(): string {
   return crypto.randomUUID().replace(/-/g, "");
@@ -129,6 +178,10 @@ export async function recordTraceSpan(params: {
   const totalTokens = Math.max(0, params.totalTokens ?? promptTokens + completionTokens);
   const credits = Math.round(Math.max(0, params.credits ?? 0) * 1000) / 1000;
 
+  const sanitizedAttributes = params.attributes
+    ? (sanitizeAttributeValue(params.attributes) as Record<string, unknown>)
+    : undefined;
+
   const span: TraceSpanRecord = {
     id: `sp-${crypto.randomUUID().slice(0, 12)}`,
     runId: params.runId,
@@ -147,8 +200,8 @@ export async function recordTraceSpan(params: {
     totalTokens,
     credits,
     durationMs,
-    attributes: params.attributes,
-    error: params.error ? redactConnectionSecrets(params.error).slice(0, 500) : undefined,
+    attributes: sanitizedAttributes,
+    error: params.error ? redactTelemetryText(params.error).slice(0, 500) : undefined,
     startedAt: new Date(startedMs).toISOString(),
     finishedAt: new Date(finishedMs).toISOString(),
   };

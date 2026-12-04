@@ -143,9 +143,10 @@ model WorkspaceSnapshot {
   runId          String   @unique
   commitHash     String?
   fileCount      Int      @default(0)
-  bundleBytes    Int      @default(0)
-  bundleBase64   String
-  manifest       Json     @default("[]")
+  bundleBytes       Int      @default(0)
+  bundleBase64      String
+  diffBundlesBase64 String?
+  manifest          Json     @default("[]")
   pushedToGithub Boolean  @default(false)
   githubRepoUrl  String?
   pushError      String?

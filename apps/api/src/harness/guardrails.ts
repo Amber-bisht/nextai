@@ -317,6 +317,47 @@ export function redactConnectionSecrets(text: string): string {
   );
 }
 
+/**
+ * Scrubs database passwords, Bearer tokens, common third-party API key prefixes,
+ * and inline `.env`-style secret assignments before persisting trace/debug logs.
+ */
+export function redactTelemetryText(text: string): string {
+  if (!text) return "";
+  let clean = redactConnectionSecrets(text);
+  // Bearer / Basic / token headers
+  clean = clean.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{10,}/gi, "$1 ***REDACTED***");
+  // Common provider & cloud token prefixes
+  clean = clean.replace(
+    /\b(?:nvapi-|gsk_|sk-or-v1-|sk_live_|sk_test_|rk_live_|rk_test_|whsec_|ghp_|gho_|ghs_|github_pat_|sbp_|re_[A-Za-z0-9_]{8,}|AIza[0-9A-Za-z_-]{16,}|AKIA[0-9A-Z]{12,})[A-Za-z0-9._-]{4,}/g,
+    (match) => `${match.slice(0, 6)}***REDACTED***`,
+  );
+  // Inline ENV_KEY=VALUE or SECRET_KEY: "value" assignments (skip empty or ***REDACTED***)
+  clean = clean.replace(
+    /\b([A-Z][A-Z0-9_]*(?:_KEY|_SECRET|_TOKEN|_PASSWORD|_URL)|DATABASE_URL|DIRECT_URL|SUPABASE_SERVICE_ROLE_KEY|NVIDIA_API_KEY|OPENROUTER_API_KEY|GROQ_API_KEY)\b(\s*[:=]\s*["']?)([^\s"'`,;}\n]{6,})/g,
+    (_full, key: string, sep: string, val: string) => {
+      if (val.includes("REDACTED") || val.startsWith("process.env") || val === "***") {
+        return `${key}${sep}${val}`;
+      }
+      return `${key}${sep}***REDACTED***`;
+    },
+  );
+  return clean;
+}
+
+export function truncateBoundedText(
+  text: string,
+  maxChars: number,
+): { text: string; truncated: boolean } {
+  if (text.length <= maxChars) {
+    return { text, truncated: false };
+  }
+  const omitted = text.length - maxChars;
+  return {
+    text: `${text.slice(0, maxChars)}\n...[truncated ${omitted} chars]`,
+    truncated: true,
+  };
+}
+
 function isPrivateOrReservedIp(ip: string): boolean {
   const kind = isIP(ip);
   if (kind === 4) {
