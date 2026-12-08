@@ -9,8 +9,9 @@
   "scripts": {
     "dev:api": "bun --cwd apps/api dev",
     "dev:web": "npm --prefix apps/web run dev",
+    "typecheck": "bun run --cwd apps/api typecheck && bun run --cwd apps/sandbox-vps typecheck && npm --prefix apps/web run typecheck",
     "test": "bun test apps/api/src/__tests__",
-    "test:m1": "bun --cwd apps/api run src/scripts/test-m1.ts",
+    "test:m1": "bun run --cwd apps/api src/scripts/test-m1.ts",
     "dev": "concurrently -n \"API,WEB\" -c \"cyan,magenta\" \"bun run dev:api\" \"bun run dev:web\""
   }
 }

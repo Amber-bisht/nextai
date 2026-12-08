@@ -1,12 +1,4 @@
-import { z } from "zod";
-import { recordUsageEvent, type UsageKind } from "../infra/credits";
-import {
-  newSpanId,
-  newTraceId,
-  recordTraceSpan,
-  type TraceSpanKind,
-  type TraceSpanStatus,
-} from "../infra/observability";
+import { newSpanId, newTraceId, type TraceSpanStatus } from "../infra/observability";
 import type { RunningServer, SandboxInstance, SandboxProvider } from "../infra/sandbox";
 import { captureSandboxSnapshot } from "../infra/snapshots";
 import {
@@ -18,721 +10,374 @@ import {
   verifyPostgresConnection,
   waitForSupabaseProjectReady,
 } from "../infra/supabase";
-import { buildCodebaseContext } from "./codebase-context";
-import { compactVerificationError, type CompactedAttempt } from "./compaction";
+import { buildCodebaseContext, diffPrismaModels, toModelFileList } from "./codebase-context";
+import { classifyFollowUp, type FollowUpIntent } from "./followup-triage";
 import {
+  analyzeSqlSafety,
   detectDestructiveIntent,
   detectUiPolicyFromContext,
-  ENV_KEY_RE,
   redactConnectionSecrets,
-  redactTelemetryText,
   sanitizeAssetFilename,
   sanitizeEnvVars,
   sanitizePromptInput,
-  truncateBoundedText,
-  type EnvVarSpec,
-  type UiGuardPolicy,
 } from "./guardrails";
 import {
   analyzePreflight,
   DesignPreferencesSchema,
-  type ClarifyingQuestion,
   type DesignPreferences,
   type PendingConfirmation,
+  type PreflightOutcome,
 } from "./preflight";
 import {
+  buildAskSystemPrompt,
   buildAssetsPromptBlock,
   buildCoderSystemPrompt,
   buildDesignCssBlock,
   buildDesignPromptSummary,
   buildEnvManifestPrompt,
-  buildFixerSystemPrompt,
   buildPlannerArchitectureContract,
   formatConversationMemoryBlock,
   loadTemplateContext,
+  PLANNER_FOLLOW_UP_RULES,
 } from "./prompts";
-import type {
-  AgentRole,
-  ChatMessage,
-  MultiModelRouter,
-  RouterAttemptRecord,
-  StreamTokenChunk,
-} from "./router";
-import { CODING_TOOLS, executeCodingTool, installValidatedPackage } from "./tools";
-import { verifySandbox, type VerificationResult } from "./verifier";
+import { runVerifyAndRepairLoop } from "./repair-loop";
+import type { ChatMessage, MultiModelRouter } from "./router";
+import {
+  appendConversationTurn,
+  appendRunEvent,
+  AppSpecSchema,
+  getUnconfiguredRequiredEnvSpecs,
+  resolveHarnessConfig,
+  type AppSpec,
+  type HarnessConfig,
+  type HarnessConfigInput,
+  type RunEvent,
+  type RunPhase,
+  type RunState,
+  type StreamChunkEvent,
+  type TurnMode,
+  type UploadedAsset,
+} from "./run-types";
+import { RunTelemetry, type StreamCallback } from "./telemetry";
+import { READ_ONLY_TOOLS, runToolLoop } from "./tool-loop";
+import {
+  buildTurnSummary,
+  designHash,
+  destructiveSqlAllowed,
+  diffPaths,
+  finalizeSpec,
+  lastAppliedDesignHash,
+  mergeAppSpec,
+  needsFeatureProvisioning,
+  packageBaseName,
+  planMigrationFile,
+  promptRequestsModelRemoval,
+  readSandboxDependencies,
+  touchesRuntimeSurface,
+} from "./turn-helpers";
+import { installValidatedPackage } from "./tools";
+import { PRISMA_MARKER_PATH } from "./verifier";
 
+export {
+  appendConversationTurn,
+  appendRunEvent,
+  AppSpecSchema,
+  DEFAULT_CONFIG,
+  DEFAULT_PHASE_BUDGETS,
+  EnvVarSpecSchema,
+  EnvVarValueTypeSchema,
+  getUnconfiguredRequiredEnvSpecs,
+  MAX_RUN_EVENTS,
+  nextTurnId,
+  normalizePlannedEnvSpecs,
+  resolveHarnessConfig,
+} from "./run-types";
+export type {
+  AppSpec,
+  ConversationTurn,
+  HarnessConfig,
+  HarnessConfigInput,
+  PhaseBudgets,
+  PlannedEnvVarSpec,
+  RunEvent,
+  RunPhase,
+  RunState,
+  StreamChunkEvent,
+  TurnMode,
+  UploadedAsset,
+} from "./run-types";
+export { compactLoopHistory } from "./tool-loop";
+export { mergeAppSpec } from "./turn-helpers";
 export { formatConversationMemoryBlock };
-
-export const EnvVarValueTypeSchema = z.enum([
-  "secret",
-  "public",
-  "url",
-  "string",
-  "number",
-  "boolean",
-]);
-
-export const EnvVarSpecSchema = z.object({
-  name: z.string(),
-  valueType: EnvVarValueTypeSchema.default("secret"),
-  required: z.boolean().default(false),
-  description: z.string().default(""),
-  example: z.string().optional(),
-});
-
-export type PlannedEnvVarSpec = z.infer<typeof EnvVarSpecSchema>;
-
-const PLATFORM_MANAGED_ENV_KEYS = new Set([
-  "DATABASE_URL",
-  "DIRECT_URL",
-  "NEXT_PUBLIC_SUPABASE_URL",
-  "NEXT_PUBLIC_SUPABASE_ANON_KEY",
-  "SUPABASE_SERVICE_ROLE_KEY",
-  "SUPABASE_URL",
-  "SUPABASE_ANON_KEY",
-  "SUPABASE_DB_PASSWORD",
-]);
-
-/**
- * Normalizes AI-planned `envSpecs`: enforces valid UPPER_SNAKE_CASE names,
- * strips platform-managed DB/Supabase keys, promotes `NEXT_PUBLIC_*` `"secret"`
- * fields to `"public"`, and deduplicates by key name.
- */
-export function normalizePlannedEnvSpecs(specs?: EnvVarSpec[]): PlannedEnvVarSpec[] {
-  if (!specs || specs.length === 0) return [];
-  const seen = new Map<string, PlannedEnvVarSpec>();
-  for (const spec of specs) {
-    const name = String(spec.name ?? "").trim().toUpperCase();
-    if (!ENV_KEY_RE.test(name) || PLATFORM_MANAGED_ENV_KEYS.has(name)) {
-      continue;
-    }
-    const normalizedType =
-      name.startsWith("NEXT_PUBLIC_") && spec.valueType === "secret"
-        ? "public"
-        : spec.valueType;
-    const prev = seen.get(name);
-    if (prev) {
-      seen.set(name, {
-        ...prev,
-        required: Boolean(prev.required || spec.required),
-        description: prev.description || spec.description?.trim() || "",
-        example: prev.example ?? (spec.example?.trim() || undefined),
-      });
-    } else {
-      seen.set(name, {
-        name,
-        valueType: normalizedType,
-        required: Boolean(spec.required),
-        description: spec.description?.trim() ?? "",
-        example: spec.example?.trim() || undefined,
-      });
-    }
-  }
-  return Array.from(seen.values());
-}
-
-export function getUnconfiguredRequiredEnvSpecs(
-  envSpecs: EnvVarSpec[] | undefined,
-  envKeys: Iterable<string>,
-): EnvVarSpec[] {
-  if (!envSpecs || envSpecs.length === 0) return [];
-  const configured = new Set(envKeys);
-  return envSpecs.filter((spec) => Boolean(spec.required) && !configured.has(spec.name));
-}
-
-export const AppSpecSchema = z.object({
-  appName: z.string(),
-  summary: z.string(),
-  routes: z.array(z.string()).min(1),
-  apiRoutes: z.array(z.string()).default(["/api/health"]),
-  dbTables: z.array(z.string()).default([]),
-  prismaSchema: z.string().default(""),
-  storageBuckets: z.array(z.string()).default([]),
-  sqlMigration: z.string().default(""),
-  envSpecs: z.array(EnvVarSpecSchema).default([]),
-  packages: z.array(z.string()).default([]),
-  implementationPlan: z.array(z.string()).default([]),
-});
-
-export type AppSpec = z.infer<typeof AppSpecSchema>;
-
-export type RunPhase =
-  | "QUEUED"
-  | "AWAITING_DB_SETUP"
-  | "PREFLIGHT"
-  | "AWAITING_CONFIRMATION"
-  | "AWAITING_CLARIFICATION"
-  | "PLAN"
-  | "AWAITING_PLAN_APPROVAL"
-  | "PROVISION_DB"
-  | "BOOT_SANDBOX"
-  | "GENERATE_CODE"
-  | "GATE_CHECK"
-  | "REPAIR"
-  | "READY"
-  | "FAILED";
-
-export interface RunEvent {
-  id?: string;
-  timestamp: string;
-  phase: RunPhase;
-  message: string;
-}
-
-export interface StreamChunkEvent {
-  runId: string;
-  phase: RunPhase;
-  role: AgentRole;
-  channel: "content" | "tool_args";
-  delta: string;
-  timestamp: string;
-}
-
-export interface ConversationTurn {
-  id: string;
-  timestamp: string;
-  mode: "initial" | "iterate" | "replan";
-  prompt: string;
-  summary: string;
-  routes: string[];
-  filesChanged: string[];
-  checkpoint?: string;
-  status: "READY" | "FAILED";
-  creditsUsed: number;
-}
-
-export interface UploadedAsset {
-  filename: string;
-  base64: string;
-  mimeType?: string;
-}
-
-export interface RunState {
-  id: string;
-  traceId?: string;
-  ownerEmail?: string;
-  prompt: string;
-  phase: RunPhase;
-  workDir?: string;
-  sandboxState?: "NONE" | "BOOTING" | "RUNNING" | "SNAPSHOTTING" | "DESTROYED";
-  lastActivityAt?: number;
-  design?: DesignPreferences;
-  envKeys: string[];
-  assets: string[];
-  clarifyingQuestions?: ClarifyingQuestion[];
-  clarificationAnswers?: Record<string, string>;
-  pendingConfirmation?: PendingConfirmation;
-  confirmDestructive?: boolean;
-  requirePlanApproval?: boolean;
-  planApproved?: boolean;
-  requireDbSetup?: boolean;
-  dbSetupCompleted?: boolean;
-  pendingFollowUpPrompt?: string;
-  pendingFollowUpMode?: boolean;
-  supabaseProjectId?: string;
-  supabaseProjectName?: string;
-  migrationApplied?: boolean;
-  migrationError?: string;
-  appSpec?: AppSpec;
-  checkpoints: string[];
-  attempts: CompactedAttempt[];
-  conversationTurns?: ConversationTurn[];
-  previewUrl?: string;
-  error?: string;
-  promptTokens?: number;
-  completionTokens?: number;
-  totalTokens: number;
-  creditsUsed?: number;
-  startedAt: number;
-  finishedAt?: number;
-  events: RunEvent[];
-}
-
-export interface HarnessConfig {
-  maxRepairRetries: number;
-  maxToolCallsPerPhase: number;
-  maxWallTimeMs: number;
-  maxLoopContextChars: number;
-}
-
-const DEFAULT_CONFIG: HarnessConfig = {
-  maxRepairRetries: 4,
-  maxToolCallsPerPhase: 25,
-  maxWallTimeMs: 240_000,
-  maxLoopContextChars: 110_000,
-};
 
 export type RunListener = (event: RunEvent, state: RunState) => void;
 
-function compactToolCallArguments(rawArgs: string): string {
-  if (rawArgs.length <= 600) return rawArgs;
-  try {
-    const parsed = JSON.parse(rawArgs) as Record<string, unknown>;
-    const summary: Record<string, unknown> = { _compactedChars: rawArgs.length };
-    if (typeof parsed?.path === "string") summary.path = parsed.path;
-    if (typeof parsed?.packageName === "string") summary.packageName = parsed.packageName;
-    return JSON.stringify(summary);
-  } catch {
-    return JSON.stringify({ _compactedChars: rawArgs.length });
-  }
-}
-
-export function compactLoopHistory(messages: ChatMessage[], maxChars: number): ChatMessage[] {
-  const totalChars = messages.reduce(
-    (sum, m) =>
-      sum +
-      (m.content?.length ?? 0) +
-      (m.tool_calls ? JSON.stringify(m.tool_calls).length : 0),
-    0,
-  );
-  if (totalChars <= maxChars || messages.length <= 6) {
-    return messages;
-  }
-
-  // Keep system + initial user prompt (first 2), plus most recent 6 messages; compact middle turns
-  const head = messages.slice(0, 2);
-  const tail = messages.slice(-6);
-  const middle = messages.slice(2, -6).map((m) => {
-    if (m.role === "tool" && (m.content?.length ?? 0) > 350) {
-      return { ...m, content: `${m.content!.slice(0, 300)}\n... [truncated earlier tool output]` };
-    }
-    if (m.role === "assistant" && m.tool_calls?.length) {
-      const hasLargeArgs = m.tool_calls.some((tc) => tc.function.arguments.length > 600);
-      if (hasLargeArgs) {
-        return {
-          ...m,
-          tool_calls: m.tool_calls.map((tc) => ({
-            ...tc,
-            function: {
-              ...tc.function,
-              arguments: compactToolCallArguments(tc.function.arguments),
-            },
-          })),
-        };
-      }
-    }
-    return m;
-  });
-  return [...head, ...middle, ...tail];
-}
-
-function appendConversationTurn(state: RunState, turn: ConversationTurn): void {
-  const existing = state.conversationTurns ?? [];
-  existing.push(turn);
-  state.conversationTurns = existing.length > 25 ? existing.slice(-25) : existing;
-}
-
-function buildDestructiveSqlConfirmation(
+/** S10 / MD6: statement-level analysis; anything destructive or outside the allowlist needs the typed phrase. */
+export function buildDestructiveSqlConfirmation(
   sqlMigration: string,
   reason: string,
 ): PendingConfirmation | null {
   if (!sqlMigration.trim()) return null;
-  const sqlGuard = detectDestructiveIntent(sqlMigration);
-  if (
-    !sqlGuard.isDestructive &&
-    !/\b(DROP\s+(?:DATABASE|SCHEMA|TABLE)|TRUNCATE\s+TABLE)\b/i.test(sqlMigration)
-  ) {
-    return null;
-  }
+  const report = analyzeSqlSafety(sqlMigration);
+  if (!report.destructive && report.disallowed.length === 0) return null;
   return {
     id: `confirm-sql-${crypto.randomUUID().slice(0, 8)}`,
     action: "DESTRUCTIVE_SQL_MIGRATION",
-    severity: "critical",
-    reason,
+    severity: report.destructive ? "critical" : "high",
+    reason: report.reasons.length > 0 ? `${reason} (${report.reasons.join("; ")})` : reason,
     impactSummary: sqlMigration.slice(0, 500),
     requiredPhrase: "CONFIRM DELETE",
-    matchedSignals: sqlGuard.matches.length > 0 ? sqlGuard.matches : ["destructive SQL"],
+    matchedSignals: report.reasons.length > 0 ? report.reasons : ["destructive SQL"],
   };
 }
 
-function getGateRank(gate: VerificationResult["failedGate"]): number {
-  if (gate === "GATE_2_RUNTIME") return 2;
-  if (gate === "GATE_1_STATIC") return 1;
-  return 0;
+function buildModelRemovalConfirmation(removed: string[]): PendingConfirmation {
+  return {
+    id: `confirm-models-${crypto.randomUUID().slice(0, 8)}`,
+    action: "PRISMA_MODEL_REMOVAL",
+    severity: "critical",
+    reason: `The plan removes Prisma model(s) ${removed.join(", ")} that you did not ask to remove. Pushing it would drop those tables and their data.`,
+    impactSummary: `Models missing from the planned schema: ${removed.join(", ")}`,
+    requiredPhrase: "CONFIRM DELETE",
+    matchedSignals: removed.map((m) => `model ${m} removed`),
+  };
+}
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function sha256(text: string): string {
+  const hasher = new Bun.CryptoHasher("sha256");
+  hasher.update(text);
+  return hasher.digest("hex");
+}
+
+function lastCheckpoint(state: RunState): string | undefined {
+  return state.checkpoints[state.checkpoints.length - 1];
+}
+
+function roundCredits(n: number): number {
+  return Math.round(n * 1000) / 1000;
+}
+
+const DEFAULT_SPEC_ROUTES = ["/"];
+
+interface PhaseTracker {
+  emit: (phase: RunPhase, message: string) => void;
+  flushAll: (status?: TraceSpanStatus, error?: string) => Promise<void>;
+  spanId: () => string;
+}
+
+/** Everything one follow-up turn shares between the ask / edit / feature paths. */
+interface FollowUpTurn {
+  state: RunState;
+  sandbox: SandboxInstance;
+  prompt: string;
+  tracker: PhaseTracker;
+  hardDeadlineMs: number;
+  checkBudget: () => void;
+  baseCheckpoint?: string;
+  creditsAtStart: number;
+  interactiveMode?: boolean;
+  keepServerAlive?: boolean;
+  signal?: AbortSignal;
+  onStreamChunk?: StreamCallback;
+  supabaseToken?: string;
+  runtimeEnv?: Record<string, string>;
+  beginMutation: () => Promise<void>;
+  /** Set once a build may have touched `.next` (gates ran). */
+  markBuild: () => void;
+  markSchemaChanged: () => void;
+  memoryBlock: string;
+  codebaseContext: () => Promise<string>;
 }
 
 export class HarnessRunner {
   private readonly config: HarnessConfig;
-  private readonly seenSystemHashesByRun = new Map<string, Set<string>>();
+  private readonly telemetry = new RunTelemetry();
 
   constructor(
     private readonly router: MultiModelRouter,
     private readonly sandboxProvider: SandboxProvider,
-    config?: Partial<HarnessConfig>,
+    config?: HarnessConfigInput,
   ) {
-    this.config = { ...DEFAULT_CONFIG, ...config };
-  }
-
-  private buildLlmSpanAttributes(params: {
-    runId: string;
-    role: AgentRole;
-    messages: ChatMessage[];
-    responseText?: string | null;
-    toolCalls?: ChatMessage["tool_calls"];
-    ttftMs?: number;
-    attempts?: RouterAttemptRecord[];
-  }): Record<string, unknown> {
-    const sysText = params.messages
-      .filter((m) => m.role === "system" && m.content)
-      .map((m) => m.content ?? "")
-      .join("\n\n");
-
-    let systemPromptHash: string | undefined;
-    let systemPrompt: string | undefined;
-    if (sysText) {
-      const hasher = new Bun.CryptoHasher("sha256");
-      hasher.update(`${params.role}:${sysText}`);
-      systemPromptHash = hasher.digest("hex").slice(0, 16);
-
-      let seen = this.seenSystemHashesByRun.get(params.runId);
-      if (!seen) {
-        if (this.seenSystemHashesByRun.size >= 200) {
-          const oldest = this.seenSystemHashesByRun.keys().next().value;
-          if (oldest) this.seenSystemHashesByRun.delete(oldest);
-        }
-        seen = new Set<string>();
-        this.seenSystemHashesByRun.set(params.runId, seen);
-      }
-      if (!seen.has(systemPromptHash)) {
-        seen.add(systemPromptHash);
-        systemPrompt = truncateBoundedText(redactTelemetryText(sysText), 32_000).text;
-      }
-    }
-
-    const messages = params.messages
-      .filter((m) => m.role !== "system")
-      .map((m) => ({
-        role: m.role,
-        ...(m.content
-          ? { content: truncateBoundedText(redactTelemetryText(m.content), 16_000).text }
-          : { content: null }),
-        ...(m.tool_call_id ? { tool_call_id: m.tool_call_id } : {}),
-        ...(m.tool_calls && m.tool_calls.length > 0
-          ? {
-              tool_calls: m.tool_calls.map((tc) => ({
-                id: tc.id,
-                name: tc.function.name,
-                arguments: truncateBoundedText(
-                  redactTelemetryText(tc.function.arguments),
-                  12_000,
-                ).text,
-              })),
-            }
-          : {}),
-      }));
-
-    const outToolCalls = params.toolCalls?.map((tc) => ({
-      id: tc.id,
-      name: tc.function.name,
-      arguments: truncateBoundedText(redactTelemetryText(tc.function.arguments), 16_000).text,
-    }));
-
-    return {
-      role: params.role,
-      ...(systemPromptHash ? { systemPromptHash } : {}),
-      ...(systemPrompt ? { systemPrompt } : {}),
-      messages,
-      ...(params.responseText
-        ? {
-            responseText: truncateBoundedText(
-              redactTelemetryText(params.responseText),
-              24_000,
-            ).text,
-          }
-        : {}),
-      ...(outToolCalls && outToolCalls.length > 0 ? { toolCalls: outToolCalls } : {}),
-      ...(params.ttftMs !== undefined ? { ttftMs: Math.round(params.ttftMs) } : {}),
-      ...(params.attempts && params.attempts.length > 0
-        ? {
-            attempts: params.attempts.map((a) => ({
-              ...a,
-              ...(a.error ? { error: redactTelemetryText(a.error).slice(0, 240) } : {}),
-            })),
-            fallbackCount: Math.max(0, params.attempts.length - 1),
-          }
-        : {}),
-    };
-  }
-
-  private async runPlannerWithTelemetry(params: {
-    state: RunState;
-    spanName: string;
-    parentSpanId?: string;
-    messages: ChatMessage[];
-    signal?: AbortSignal;
-    onStreamChunk?: (chunk: StreamChunkEvent) => void;
-  }): Promise<{ appSpec: AppSpec; provider: string; model: string }> {
-    const startMs = Date.now();
-    try {
-      const planRes = await this.router.generateJSON({
-        role: "planner",
-        schema: AppSpecSchema,
-        signal: params.signal,
-        onToken: (chunk) =>
-          this.emitStreamChunk(params.state, "PLAN", "planner", chunk, params.onStreamChunk),
-        messages: params.messages,
-      });
-      const rawPlan = AppSpecSchema.parse(planRes.data);
-      const appSpec: AppSpec = {
-        ...rawPlan,
-        envSpecs: normalizePlannedEnvSpecs(rawPlan.envSpecs),
-      };
-      const credits = await this.trackCredits(params.state, {
-        kind: "LLM_PLANNER",
-        provider: planRes.provider,
-        model: planRes.model,
-        promptTokens: planRes.promptTokens ?? 0,
-        completionTokens: planRes.completionTokens ?? 0,
-        totalTokens: planRes.totalTokens ?? 0,
-      });
-      await this.recordSpan(params.state, {
-        parentSpanId: params.parentSpanId,
-        kind: "LLM_CALL",
-        name: params.spanName,
-        phase: "PLAN",
-        provider: planRes.provider,
-        model: planRes.model,
-        promptTokens: planRes.promptTokens ?? 0,
-        completionTokens: planRes.completionTokens ?? 0,
-        totalTokens: planRes.totalTokens ?? 0,
-        credits,
-        durationMs: Date.now() - startMs,
-        startedAtMs: startMs,
-        attributes: this.buildLlmSpanAttributes({
-          runId: params.state.id,
-          role: "planner",
-          messages: planRes.finalMessages ?? params.messages,
-          responseText: planRes.rawText ?? JSON.stringify(planRes.data, null, 2),
-          ttftMs: planRes.ttftMs,
-          attempts: planRes.attempts,
-        }),
-      });
-      return { appSpec, provider: planRes.provider, model: planRes.model };
-    } catch (err) {
-      const failedAttempts = (err as { routerAttempts?: RouterAttemptRecord[] }).routerAttempts;
-      await this.recordSpan(params.state, {
-        parentSpanId: params.parentSpanId,
-        kind: "LLM_CALL",
-        name: params.spanName,
-        phase: "PLAN",
-        status: "ERROR",
-        durationMs: Date.now() - startMs,
-        startedAtMs: startMs,
-        error: err instanceof Error ? err.message : String(err),
-        attributes: this.buildLlmSpanAttributes({
-          runId: params.state.id,
-          role: "planner",
-          messages: params.messages,
-          attempts: failedAttempts,
-        }),
-      });
-      throw err;
-    }
+    this.config = resolveHarnessConfig(config);
   }
 
   private createPhaseTracker(
     state: RunState,
     prefix: "phase" | "iterate",
     onEvent?: RunListener,
-  ) {
+  ): PhaseTracker {
     let spanId = newSpanId();
     let spanStartedAt = Date.now();
     let activePhase: RunPhase | null = null;
-    const pendingFlushes = new Set<Promise<void>>();
 
-    const flushPhaseSpan = (status: TraceSpanStatus = "OK", error?: string): Promise<void> => {
-      if (!activePhase) return Promise.resolve();
-      const endedAt = Date.now();
+    const flushPhaseSpan = (status: TraceSpanStatus = "OK", error?: string): void => {
+      if (!activePhase) return;
       const flushedPhase = activePhase;
-      const flushedSpanId = spanId;
-      const flushedStartedAt = spanStartedAt;
-      // Reset synchronously BEFORE awaiting DB write so rapid emit() transitions cannot be clobbered
       activePhase = null;
-
-      const p = this.recordSpan(state, {
-        spanId: flushedSpanId,
+      this.telemetry.recordSpan(state, {
+        spanId,
         kind: "PHASE",
         name: `${prefix}:${flushedPhase}`,
         phase: flushedPhase,
         status,
-        durationMs: endedAt - flushedStartedAt,
-        startedAtMs: flushedStartedAt,
+        durationMs: Date.now() - spanStartedAt,
+        startedAtMs: spanStartedAt,
         error,
-      }).finally(() => {
-        pendingFlushes.delete(p);
       });
-      pendingFlushes.add(p);
-      return p;
     };
 
     const emit = (phase: RunPhase, message: string) => {
       if (phase !== activePhase && phase !== "READY" && phase !== "FAILED") {
-        void flushPhaseSpan("OK");
+        flushPhaseSpan("OK");
         spanId = newSpanId();
         spanStartedAt = Date.now();
         activePhase = phase;
       }
-      state.phase = phase;
-      state.lastActivityAt = Date.now();
-      const evt: RunEvent = {
-        id: `${state.id}-${state.events.length + 1}`,
-        timestamp: new Date().toISOString(),
-        phase,
-        message,
-      };
-      state.events.push(evt);
-      onEvent?.(evt, state);
-    };
-
-    const flushAll = async (status: TraceSpanStatus = "OK", error?: string): Promise<void> => {
-      await flushPhaseSpan(status, error);
-      if (pendingFlushes.size > 0) {
-        await Promise.allSettled(Array.from(pendingFlushes));
+      const evt = appendRunEvent(state, phase, message);
+      try {
+        onEvent?.(evt, state);
+      } catch {
+        // A listener error must never break the run.
       }
     };
 
     return {
       emit,
-      flushAll,
-      getCurrentSpanId: () => spanId,
+      flushAll: async (status: TraceSpanStatus = "OK", error?: string) => flushPhaseSpan(status, error),
+      spanId: () => spanId,
     };
   }
 
-  private emitStreamChunk(
+  private budgetChecker(signal: AbortSignal | undefined, hardDeadlineMs: number): () => void {
+    return () => {
+      if (signal?.aborted) throw new Error("Run cancelled by user.");
+      if (Date.now() > hardDeadlineMs) {
+        throw new Error(`Wall-time budget exceeded (${this.config.maxWallTimeMs}ms)`);
+      }
+    };
+  }
+
+  private planDeadline(hardDeadlineMs: number): number {
+    return Math.min(Date.now() + this.config.phaseBudgetsMs.planMs, hardDeadlineMs);
+  }
+
+  private recordPreflight(
     state: RunState,
-    phase: RunPhase,
-    role: AgentRole,
-    chunk: StreamTokenChunk,
-    cb?: (evt: StreamChunkEvent) => void,
+    preflight: PreflightOutcome,
+    name: string,
+    startedAtMs: number,
+    parentSpanId?: string,
   ): void {
-    cb?.({
-      runId: state.id,
-      phase,
-      role,
-      channel: chunk.channel,
-      delta: chunk.delta,
-      timestamp: new Date().toISOString(),
+    this.telemetry.recordExternalLlmCall(state, {
+      name,
+      phase: "PREFLIGHT",
+      parentSpanId,
+      kind: "LLM_TRIAGE",
+      role: "triage",
+      startedAtMs,
+      usage: preflight.usage,
+      telemetry: preflight.telemetry,
     });
   }
 
-  private async recordSpan(
-    state: RunState,
-    params: {
-      spanId?: string;
-      parentSpanId?: string;
-      kind: TraceSpanKind;
-      name: string;
-      phase?: string;
-      status?: TraceSpanStatus;
-      provider?: string;
-      model?: string;
-      promptTokens?: number;
-      completionTokens?: number;
-      totalTokens?: number;
-      credits?: number;
-      durationMs: number;
-      attributes?: Record<string, unknown>;
-      error?: string;
-      startedAtMs?: number;
-    },
-  ): Promise<void> {
-    if (!state.traceId) state.traceId = newTraceId();
-    await recordTraceSpan({
-      runId: state.id,
-      ownerEmail: state.ownerEmail,
-      traceId: state.traceId,
-      ...params,
+  private async runPlanner(params: {
+    state: RunState;
+    spanName: string;
+    parentSpanId?: string;
+    messages: ChatMessage[];
+    hardDeadlineMs: number;
+    signal?: AbortSignal;
+    onStreamChunk?: StreamCallback;
+  }): Promise<{ appSpec: AppSpec; provider: string; model: string }> {
+    const res = await this.telemetry.generateJson({
+      router: this.router,
+      state: params.state,
+      role: "planner",
+      kind: "LLM_PLANNER",
+      phase: "PLAN",
+      spanName: params.spanName,
+      parentSpanId: params.parentSpanId,
+      schema: AppSpecSchema,
+      messages: params.messages,
+      deadlineMs: this.planDeadline(params.hardDeadlineMs),
+      signal: params.signal,
+      onStreamChunk: params.onStreamChunk,
     });
+    return { appSpec: AppSpecSchema.parse(res.data), provider: res.provider, model: res.model };
   }
 
-  private async trackCredits(
-    state: RunState,
-    params: {
-      kind: UsageKind;
-      provider?: string;
-      model?: string;
-      promptTokens?: number;
-      completionTokens?: number;
-      totalTokens?: number;
-      metadata?: Record<string, unknown>;
-    },
-  ): Promise<number> {
-    const p = Math.max(0, params.promptTokens ?? 0);
-    const c = Math.max(0, params.completionTokens ?? 0);
-    const t = Math.max(0, params.totalTokens ?? p + c);
-    state.promptTokens = (state.promptTokens ?? 0) + p;
-    state.completionTokens = (state.completionTokens ?? 0) + c;
-    state.totalTokens += t;
-
-    const added = await recordUsageEvent({
-      ownerEmail: state.ownerEmail,
-      runId: state.id,
-      kind: params.kind,
-      provider: params.provider,
-      model: params.model,
-      promptTokens: p,
-      completionTokens: c,
-      totalTokens: t,
-      metadata: params.metadata,
-    });
-    state.creditsUsed = Math.round(((state.creditsUsed ?? 0) + added) * 1000) / 1000;
-    return added;
-  }
-
-  private async provisionWorkspaceResources(params: {
+  /**
+   * Writes design CSS, the Prisma schema (generate + push only when it changed), the
+   * turn's SQL migration file, and installs planned packages that the sandbox's own
+   * package.json does not have yet.
+   */
+  private async provisionWorkspace(params: {
     sandbox: SandboxInstance;
     state: RunState;
     appSpec: AppSpec;
-    templateDependencies: Record<string, string>;
     effectiveEnv: Record<string, string>;
-    confirmDestructive?: boolean;
     emit: (phase: RunPhase, msg: string) => void;
     phase: "BOOT_SANDBOX" | "GENERATE_CODE";
+    writeDesign: boolean;
+    migrationSlug: string;
     signal?: AbortSignal;
-  }): Promise<string[]> {
+  }): Promise<{
+    failedPackages: string[];
+    schemaChanged: boolean;
+    migration?: { path: string; sql: string; duplicate: boolean };
+  }> {
     const { sandbox, state, appSpec, effectiveEnv, emit, phase } = params;
     const failedPackages: string[] = [];
 
-    await sandbox.writeFile("src/app/globals.css", buildDesignCssBlock(state.design));
-    if (state.design?.themeMode === "dark") {
-      const layout = await sandbox.readFile("src/app/layout.tsx");
-      if (layout.includes('<html lang="en">')) {
-        await sandbox.writeFile(
-          "src/app/layout.tsx",
-          layout.replace('<html lang="en">', '<html lang="en" className="dark">'),
-        );
+    if (params.writeDesign) {
+      await sandbox.writeFile("src/app/globals.css", buildDesignCssBlock(state.design));
+      if (state.design?.themeMode === "dark") {
+        const layout = await sandbox.readFile("src/app/layout.tsx").catch(() => "");
+        if (layout.includes('<html lang="en">')) {
+          await sandbox.writeFile(
+            "src/app/layout.tsx",
+            layout.replace('<html lang="en">', '<html lang="en" className="dark">'),
+          );
+        }
       }
     }
 
-    if (appSpec.prismaSchema.trim()) {
-      await sandbox.writeFile("prisma/schema.prisma", `${appSpec.prismaSchema.trim()}\n`);
-      emit(phase, "Running Prisma generate...");
-      const genPrisma = await sandbox.execArgv(["npx", "prisma", "generate"], {
-        timeoutMs: 60_000,
-        signal: params.signal,
-      });
-      if (genPrisma.exitCode !== 0) {
-        emit(
-          phase,
-          `Prisma generate warning: ${redactConnectionSecrets(genPrisma.stderr).slice(0, 300)}`,
-        );
-      }
-
-      if (
-        effectiveEnv.DIRECT_URL ||
-        effectiveEnv.DATABASE_URL ||
-        state.envKeys.includes("DATABASE_URL") ||
-        state.envKeys.includes("DIRECT_URL")
-      ) {
-        emit(phase, "Pushing Prisma schema to PostgreSQL...");
-        const pushArgv =
-          params.confirmDestructive || state.confirmDestructive
-            ? ["npx", "prisma", "db", "push", "--accept-data-loss"]
-            : ["npx", "prisma", "db", "push"];
-        const pushRes = await sandbox.execArgv(pushArgv, {
+    let schemaChanged = false;
+    const plannedSchema = appSpec.prismaSchema.trim();
+    if (plannedSchema) {
+      const currentSchema = (await sandbox.readFile("prisma/schema.prisma").catch(() => "")).trim();
+      schemaChanged = currentSchema !== plannedSchema;
+      if (schemaChanged) {
+        const content = `${plannedSchema}\n`;
+        await sandbox.writeFile("prisma/schema.prisma", content);
+        emit(phase, "Running Prisma generate...");
+        const gen = await sandbox.execArgv(["npx", "prisma", "generate"], {
           timeoutMs: 60_000,
           signal: params.signal,
         });
+        if (gen.exitCode !== 0) {
+          emit(phase, `Prisma generate warning: ${redactConnectionSecrets(gen.stderr).slice(0, 300)}`);
+        } else {
+          // Lets Gate 1 skip a second generate for the same schema.
+          await sandbox.writeFile(PRISMA_MARKER_PATH, sha256(content)).catch(() => undefined);
+        }
+      }
+
+      const hasDb =
+        Boolean(effectiveEnv.DIRECT_URL || effectiveEnv.DATABASE_URL) ||
+        state.envKeys.includes("DATABASE_URL") ||
+        state.envKeys.includes("DIRECT_URL");
+      if (hasDb && (schemaChanged || state.migrationApplied === false)) {
+        emit(phase, "Pushing Prisma schema to PostgreSQL...");
+        // Data-loss pushes only inside a turn whose destructive action the user confirmed.
+        const pushArgv = state.confirmDestructive
+          ? ["npx", "prisma", "db", "push", "--accept-data-loss"]
+          : ["npx", "prisma", "db", "push"];
+        const pushRes = await sandbox.execArgv(pushArgv, { timeoutMs: 60_000, signal: params.signal });
         if (pushRes.exitCode === 0) {
           state.migrationApplied = true;
           state.migrationError = undefined;
@@ -746,53 +391,168 @@ export class HarnessRunner {
       }
     }
 
-    if (appSpec.sqlMigration.trim()) {
-      await sandbox.writeFile("supabase/migrations/001_init.sql", `${appSpec.sqlMigration.trim()}\n`);
-    }
-
-    for (const pkg of appSpec.packages) {
-      const baseName = pkg.startsWith("@")
-        ? `@${pkg.slice(1).split("@")[0]}`
-        : pkg.split("@")[0];
-      if (baseName && !params.templateDependencies[baseName]) {
-        const pkgStart = Date.now();
-        try {
-          emit(phase, `Installing planned package: ${pkg}...`);
-          const outcome = await installValidatedPackage(sandbox, pkg, params.signal);
-          await this.recordSpan(state, {
-            kind: "TOOL_CALL",
-            name: `installPackage:${outcome.packageName}`,
-            phase,
-            status: outcome.ok ? "OK" : "ERROR",
-            durationMs: Date.now() - pkgStart,
-            startedAtMs: pkgStart,
-            error: outcome.ok ? undefined : outcome.message.slice(0, 300),
-            attributes: { usedLegacyPeerDeps: outcome.usedLegacyPeerDeps },
-          });
-          if (!outcome.ok) {
-            failedPackages.push(`${pkg}: ${outcome.message}`);
-            emit(phase, `Package install failed (${pkg}): ${outcome.message.slice(0, 220)}`);
-          } else if (outcome.usedLegacyPeerDeps) {
-            emit(phase, outcome.message);
-          }
-        } catch (pkgErr) {
-          const msg = pkgErr instanceof Error ? pkgErr.message : String(pkgErr);
-          failedPackages.push(`${pkg}: ${msg}`);
-          await this.recordSpan(state, {
-            kind: "TOOL_CALL",
-            name: `installPackage:${pkg}`,
-            phase,
-            status: "ERROR",
-            durationMs: Date.now() - pkgStart,
-            startedAtMs: pkgStart,
-            error: msg.slice(0, 300),
-          });
-          emit(phase, `Skipped package ${pkg}: ${msg}`);
-        }
+    let migration: { path: string; sql: string; duplicate: boolean } | undefined;
+    const sql = appSpec.sqlMigration.trim();
+    if (sql) {
+      const planned = await planMigrationFile(sandbox, sql, params.migrationSlug);
+      migration = { ...planned, sql };
+      if (!planned.duplicate) {
+        await sandbox.writeFile(planned.path, `${sql}\n`);
+      } else {
+        emit(phase, `SQL migration already present in ${planned.path}; not applying it again.`);
       }
     }
 
-    return failedPackages;
+    const installed = await readSandboxDependencies(sandbox);
+    for (const pkg of appSpec.packages) {
+      const baseName = packageBaseName(pkg);
+      if (!baseName || installed.has(baseName)) continue;
+      const pkgStart = Date.now();
+      try {
+        emit(phase, `Installing planned package: ${pkg}...`);
+        const outcome = await installValidatedPackage(sandbox, pkg, params.signal);
+        this.telemetry.recordSpan(state, {
+          kind: "TOOL_CALL",
+          name: `installPackage:${outcome.packageName}`,
+          phase,
+          status: outcome.ok ? "OK" : "ERROR",
+          durationMs: Date.now() - pkgStart,
+          startedAtMs: pkgStart,
+          error: outcome.ok ? undefined : outcome.message.slice(0, 300),
+          attributes: { usedLegacyPeerDeps: outcome.usedLegacyPeerDeps },
+        });
+        if (!outcome.ok) {
+          failedPackages.push(`${pkg}: ${outcome.message}`);
+          emit(phase, `Package install failed (${pkg}): ${outcome.message.slice(0, 220)}`);
+        } else {
+          installed.add(baseName);
+          if (outcome.usedLegacyPeerDeps) emit(phase, outcome.message);
+        }
+      } catch (pkgErr) {
+        const msg = errorText(pkgErr);
+        failedPackages.push(`${pkg}: ${msg}`);
+        this.telemetry.recordSpan(state, {
+          kind: "TOOL_CALL",
+          name: `installPackage:${pkg}`,
+          phase,
+          status: "ERROR",
+          durationMs: Date.now() - pkgStart,
+          startedAtMs: pkgStart,
+          error: msg.slice(0, 300),
+        });
+        emit(phase, `Skipped package ${pkg}: ${msg}`);
+      }
+    }
+
+    return { failedPackages, schemaChanged, migration };
+  }
+
+  private async snapshot(state: RunState, sandbox: SandboxInstance, checkpoint?: string): Promise<boolean> {
+    try {
+      await captureSandboxSnapshot(state.id, sandbox, checkpoint);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** PROVISION_DB: Supabase env, pooler URLs, connection check, buckets and the initial SQL. */
+  private async provisionSupabase(p: {
+    state: RunState;
+    appSpec: AppSpec;
+    token: string;
+    projectRef: string;
+    supabaseProjectName?: string;
+    dbPassword?: string;
+    baseEnv: Record<string, string>;
+    interactiveMode?: boolean;
+    emit: (phase: RunPhase, msg: string) => void;
+  }): Promise<{ paused: true } | { paused: false; effectiveEnv: Record<string, string> }> {
+    const { state, appSpec, token, projectRef, dbPassword, emit } = p;
+    let effectiveEnv: Record<string, string> = { ...p.baseEnv };
+    const provisionDeadline = Date.now() + this.config.phaseBudgetsMs.provisionMs;
+    emit("PROVISION_DB", `Checking Supabase project ${projectRef}...`);
+    const proj = await getSupabaseProject(token, projectRef);
+    if (proj.status !== "ACTIVE_HEALTHY") {
+      emit("PROVISION_DB", `Waiting for Supabase project (${proj.status}) to become ready...`);
+      await waitForSupabaseProjectReady(token, projectRef);
+    }
+    const supaEnv = await getSupabaseProjectEnv(token, projectRef);
+    effectiveEnv = { ...effectiveEnv, ...supaEnv };
+    for (const k of Object.keys(supaEnv)) {
+      if (!state.envKeys.includes(k)) state.envKeys.push(k);
+    }
+
+    if (dbPassword && (!effectiveEnv.DATABASE_URL || !effectiveEnv.DIRECT_URL)) {
+      emit("PROVISION_DB", "Resolving Supabase Postgres pooler URLs...");
+      const pgUrls = await buildSupabasePostgresUrls({
+        token,
+        projectRef,
+        dbPassword,
+        region: proj.region,
+      });
+      effectiveEnv.DATABASE_URL = effectiveEnv.DATABASE_URL ?? pgUrls.DATABASE_URL;
+      effectiveEnv.DIRECT_URL = effectiveEnv.DIRECT_URL ?? pgUrls.DIRECT_URL;
+    }
+
+    if (effectiveEnv.DIRECT_URL || effectiveEnv.DATABASE_URL) {
+      emit("PROVISION_DB", "Verifying direct PostgreSQL connection...");
+      try {
+        await verifyPostgresConnection(effectiveEnv.DIRECT_URL ?? effectiveEnv.DATABASE_URL!);
+        emit("PROVISION_DB", "PostgreSQL connection verified.");
+      } catch (connErr) {
+        const safeErr = redactConnectionSecrets(errorText(connErr));
+        if (p.interactiveMode) {
+          state.clarifyingQuestions = [
+            {
+              id: "supabase_db_password",
+              question: `PostgreSQL connection failed for "${p.supabaseProjectName ?? projectRef}". Re-enter your Supabase database password:`,
+              why: safeErr,
+              type: "secrets",
+              envKeys: ["SUPABASE_DB_PASSWORD"],
+            },
+          ];
+          emit("AWAITING_CLARIFICATION", safeErr);
+          return { paused: true };
+        }
+        throw new Error(safeErr);
+      }
+    }
+
+    for (const bucket of appSpec.storageBuckets) {
+      try {
+        // Default storage buckets to private unless explicitly named public
+        const isPublic = /^public[-_]/i.test(bucket);
+        await ensureSupabaseStorageBucket(
+          supaEnv.NEXT_PUBLIC_SUPABASE_URL!,
+          supaEnv.SUPABASE_SERVICE_ROLE_KEY!,
+          bucket,
+          isPublic,
+        );
+        emit("PROVISION_DB", `Ensured Supabase Storage bucket "${bucket}" (public=${isPublic}).`);
+      } catch (bucketErr) {
+        emit("PROVISION_DB", `Storage bucket "${bucket}" warning: ${errorText(bucketErr)}`);
+      }
+    }
+
+    if (appSpec.sqlMigration.trim()) {
+      emit("PROVISION_DB", "Applying extra SQL setup to Supabase...");
+      try {
+        await runSupabaseSql(token, projectRef, appSpec.sqlMigration, {
+          allowDestructive: state.confirmDestructive,
+        });
+        state.migrationApplied = true;
+        emit("PROVISION_DB", "Supabase SQL setup applied.");
+      } catch (migErr) {
+        state.migrationApplied = false;
+        state.migrationError = redactConnectionSecrets(errorText(migErr));
+        emit("PROVISION_DB", `Migration warning: ${state.migrationError}`);
+      }
+    }
+    if (Date.now() > provisionDeadline) {
+      emit("PROVISION_DB", `Provisioning took longer than its ${this.config.phaseBudgetsMs.provisionMs} ms budget.`);
+    }
+    return { paused: false, effectiveEnv };
   }
 
   async run(params: {
@@ -820,57 +580,34 @@ export class HarnessRunner {
     keepServerAlive?: boolean;
     signal?: AbortSignal;
   }): Promise<{ state: RunState; sandbox?: SandboxInstance; server?: RunningServer }> {
-    const cleanPrompt = sanitizePromptInput(params.prompt);
-    const cleanEnv = sanitizeEnvVars(params.envVars);
-    const dbPassword = params.supabaseDbPassword?.trim() || cleanEnv.SUPABASE_DB_PASSWORD;
-    delete cleanEnv.SUPABASE_DB_PASSWORD;
-
-    const parsedDesign = params.design
-      ? DesignPreferencesSchema.parse(params.design)
-      : params.existingState?.design;
-
-    const initialEnvKeys = new Set<string>([
-      ...(params.existingState?.envKeys ?? []),
-      ...Object.keys(cleanEnv),
-    ]);
-    if (params.supabaseProjectId) {
-      initialEnvKeys.add("NEXT_PUBLIC_SUPABASE_URL");
-      initialEnvKeys.add("NEXT_PUBLIC_SUPABASE_ANON_KEY");
-      initialEnvKeys.add("SUPABASE_SERVICE_ROLE_KEY");
-      initialEnvKeys.add("DATABASE_URL");
-      initialEnvKeys.add("DIRECT_URL");
-    }
-
-    const assetPaths = (params.assets ?? []).map((a) => {
-      const safeName = sanitizeAssetFilename(a.filename);
-      return `public/assets/${safeName}`;
-    });
-
-    const state: RunState = params.existingState
+    // H8: only non-throwing work before the try; validation happens inside it.
+    const cleanPrompt = sanitizePromptInput(String(params.prompt ?? ""));
+    const turnStart = Date.now();
+    const existing = params.existingState;
+    const state: RunState = existing
       ? {
-          ...params.existingState,
-          traceId: params.existingState.traceId ?? newTraceId(),
+          ...existing,
+          traceId: existing.traceId ?? newTraceId(),
           prompt: cleanPrompt,
-          design: parsedDesign,
-          envKeys: Array.from(initialEnvKeys),
-          assets: assetPaths.length > 0 ? assetPaths : params.existingState.assets,
-          clarificationAnswers:
-            params.clarificationAnswers ?? params.existingState.clarificationAnswers,
-          confirmDestructive: params.confirmDestructive ?? params.existingState.confirmDestructive,
-          requirePlanApproval:
-            params.requirePlanApproval ?? params.existingState.requirePlanApproval,
-          planApproved: params.planApproved ?? params.existingState.planApproved,
-          requireDbSetup: params.requireDbSetup ?? params.existingState.requireDbSetup,
-          dbSetupCompleted: params.dbSetupCompleted ?? params.existingState.dbSetupCompleted,
-          supabaseProjectId: params.supabaseProjectId ?? params.existingState.supabaseProjectId,
-          supabaseProjectName:
-            params.supabaseProjectName ?? params.existingState.supabaseProjectName,
-          conversationTurns: params.existingState.conversationTurns ?? [],
+          clarificationAnswers: params.clarificationAnswers ?? existing.clarificationAnswers,
+          confirmDestructive: params.confirmDestructive ?? existing.confirmDestructive,
+          requirePlanApproval: params.requirePlanApproval ?? existing.requirePlanApproval,
+          planApproved: params.planApproved ?? existing.planApproved,
+          requireDbSetup: params.requireDbSetup ?? existing.requireDbSetup,
+          dbSetupCompleted: params.dbSetupCompleted ?? existing.dbSetupCompleted,
+          supabaseProjectId: params.supabaseProjectId ?? existing.supabaseProjectId,
+          supabaseProjectName: params.supabaseProjectName ?? existing.supabaseProjectName,
+          conversationTurns: existing.conversationTurns ?? [],
+          checkpoints: existing.checkpoints ?? [],
+          attempts: existing.attempts ?? [],
+          events: Array.isArray(existing.events) ? existing.events : [],
+          envKeys: existing.envKeys ?? [],
+          assets: existing.assets ?? [],
           pendingConfirmation: undefined,
           clarifyingQuestions: undefined,
           error: undefined,
-          lastActivityAt: Date.now(),
-          startedAt: Date.now(),
+          lastActivityAt: turnStart,
+          startedAt: turnStart,
           finishedAt: undefined,
         }
       : {
@@ -880,10 +617,9 @@ export class HarnessRunner {
           prompt: cleanPrompt,
           phase: "QUEUED",
           sandboxState: "NONE",
-          lastActivityAt: Date.now(),
-          design: parsedDesign,
-          envKeys: Array.from(initialEnvKeys),
-          assets: assetPaths,
+          lastActivityAt: turnStart,
+          envKeys: [],
+          assets: [],
           clarificationAnswers: params.clarificationAnswers,
           confirmDestructive: params.confirmDestructive,
           requirePlanApproval: params.requirePlanApproval,
@@ -899,30 +635,44 @@ export class HarnessRunner {
           completionTokens: 0,
           totalTokens: 0,
           creditsUsed: 0,
-          startedAt: Date.now(),
+          startedAt: turnStart,
           events: [],
         };
 
     const creditsAtStart = state.creditsUsed ?? 0;
-    const { emit, flushAll, getCurrentSpanId } = this.createPhaseTracker(
-      state,
-      "phase",
-      params.onEvent,
-    );
-
-    const checkBudget = () => {
-      if (params.signal?.aborted) {
-        throw new Error("Run cancelled by user.");
-      }
-      if (Date.now() - state.startedAt > this.config.maxWallTimeMs) {
-        throw new Error(`Wall-time budget exceeded (${this.config.maxWallTimeMs}ms)`);
-      }
-    };
+    const hardDeadlineMs = turnStart + this.config.maxWallTimeMs;
+    const tracker = this.createPhaseTracker(state, "phase", params.onEvent);
+    const { emit, flushAll } = tracker;
+    const checkBudget = this.budgetChecker(params.signal, hardDeadlineMs);
+    const budgets = this.config.phaseBudgetsMs;
 
     let sandbox: SandboxInstance | undefined;
     let server: RunningServer | undefined;
+    let snapshotTaken = false;
 
     try {
+      const cleanEnv = sanitizeEnvVars(params.envVars);
+      const dbPassword = params.supabaseDbPassword?.trim() || cleanEnv.SUPABASE_DB_PASSWORD;
+      delete cleanEnv.SUPABASE_DB_PASSWORD;
+      if (params.design) state.design = DesignPreferencesSchema.parse(params.design);
+      const envKeys = new Set<string>([...state.envKeys, ...Object.keys(cleanEnv)]);
+      if (params.supabaseProjectId) {
+        for (const k of [
+          "NEXT_PUBLIC_SUPABASE_URL",
+          "NEXT_PUBLIC_SUPABASE_ANON_KEY",
+          "SUPABASE_SERVICE_ROLE_KEY",
+          "DATABASE_URL",
+          "DIRECT_URL",
+        ]) {
+          envKeys.add(k);
+        }
+      }
+      state.envKeys = Array.from(envKeys);
+      const assetPaths = (params.assets ?? []).map(
+        (a) => `public/assets/${sanitizeAssetFilename(a.filename)}`,
+      );
+      if (assetPaths.length > 0) state.assets = assetPaths;
+
       if (state.requireDbSetup && !state.dbSetupCompleted) {
         emit(
           "AWAITING_DB_SETUP",
@@ -932,6 +682,7 @@ export class HarnessRunner {
         return { state };
       }
       state.requireDbSetup = false;
+      await this.telemetry.assertCreditCap(state);
 
       const templateCtx = loadTemplateContext();
       const envManifest = buildEnvManifestPrompt(state.envKeys);
@@ -953,21 +704,19 @@ export class HarnessRunner {
       const assetsBlock = buildAssetsPromptBlock(state.assets);
 
       let appSpec: AppSpec;
-      if (state.appSpec && (state.planApproved || state.confirmDestructive)) {
-        appSpec = AppSpecSchema.parse(state.appSpec);
+      if (state.appSpec && state.planApproved) {
+        appSpec = finalizeSpec(AppSpecSchema.parse(state.appSpec));
+        state.appSpec = appSpec;
         emit("PLAN", `Resuming planned architecture "${appSpec.appName}".`);
       } else {
-        // 0. PREFLIGHT (Destructive safety gate + clarifying questions)
+        // 0. PREFLIGHT (destructive safety gate + clarifying questions)
         emit("PREFLIGHT", "Checking prompt safety, missing requirements, and integrations...");
-        const hasDbCredentials = Boolean(
-          dbPassword || cleanEnv.DATABASE_URL || cleanEnv.DIRECT_URL,
-        );
         const preflightStartMs = Date.now();
         const preflight = await analyzePreflight({
           prompt: cleanPrompt,
           envKeys: state.envKeys,
           hasSupabase: Boolean(params.supabaseProjectId || state.supabaseProjectId),
-          hasDbConnectionCredentials: hasDbCredentials,
+          hasDbConnectionCredentials: Boolean(dbPassword || cleanEnv.DATABASE_URL || cleanEnv.DIRECT_URL),
           supabaseProjectName: params.supabaseProjectName ?? state.supabaseProjectName,
           clarificationAnswers: state.clarificationAnswers,
           confirmDestructive: state.confirmDestructive,
@@ -979,41 +728,7 @@ export class HarnessRunner {
           router: this.router,
           signal: params.signal,
         });
-
-        if (preflight.usage && preflight.usage.totalTokens > 0) {
-          const addedCredits = await this.trackCredits(state, {
-            kind: "LLM_TRIAGE",
-            provider: preflight.usage.provider,
-            model: preflight.usage.model,
-            promptTokens: preflight.usage.promptTokens,
-            completionTokens: preflight.usage.completionTokens,
-            totalTokens: preflight.usage.totalTokens,
-          });
-          await this.recordSpan(state, {
-            parentSpanId: getCurrentSpanId(),
-            kind: "LLM_CALL",
-            name: "preflight:triage",
-            phase: "PREFLIGHT",
-            provider: preflight.usage.provider,
-            model: preflight.usage.model,
-            promptTokens: preflight.usage.promptTokens,
-            completionTokens: preflight.usage.completionTokens,
-            totalTokens: preflight.usage.totalTokens,
-            credits: addedCredits,
-            durationMs: Date.now() - preflightStartMs,
-            startedAtMs: preflightStartMs,
-            attributes: preflight.telemetry
-              ? this.buildLlmSpanAttributes({
-                  runId: state.id,
-                  role: "triage",
-                  messages: preflight.telemetry.messages,
-                  responseText: preflight.telemetry.responseText,
-                  ttftMs: preflight.telemetry.ttftMs,
-                  attempts: preflight.telemetry.attempts,
-                })
-              : undefined,
-          });
-        }
+        this.recordPreflight(state, preflight, "preflight:triage", preflightStartMs, tracker.spanId());
 
         if (preflight.status === "NEEDS_CONFIRMATION") {
           state.pendingConfirmation = preflight.confirmation;
@@ -1021,7 +736,6 @@ export class HarnessRunner {
           await flushAll("OK");
           return { state };
         }
-
         if (preflight.status === "NEEDS_CLARIFICATION") {
           state.clarifyingQuestions = preflight.questions;
           emit(
@@ -1033,12 +747,13 @@ export class HarnessRunner {
         }
 
         // 1. PLAN
+        checkBudget();
         emit("PLAN", "Planning architecture, routes, Prisma schema, and storage buckets...");
-        const memoryBlock = formatConversationMemoryBlock(state.conversationTurns);
-        const planned = await this.runPlannerWithTelemetry({
+        const planned = await this.runPlanner({
           state,
           spanName: "planner:generateJSON",
-          parentSpanId: getCurrentSpanId(),
+          parentSpanId: tracker.spanId(),
+          hardDeadlineMs,
           signal: params.signal,
           onStreamChunk: params.onStreamChunk,
           messages: [
@@ -1052,20 +767,37 @@ export class HarnessRunner {
             },
             {
               role: "user",
-              content: `<user_prompt>\n${cleanPrompt}\n</user_prompt>${answersBlock}${assetsBlock}${memoryBlock}\n\n${designSummary}\n\n${envManifest}`,
+              content: `<user_prompt>\n${cleanPrompt}\n</user_prompt>${answersBlock}${assetsBlock}${formatConversationMemoryBlock(state.conversationTurns)}\n\n${designSummary}\n\n${envManifest}`,
             },
           ],
         });
-        appSpec = planned.appSpec;
+        appSpec = finalizeSpec(planned.appSpec);
         state.appSpec = appSpec;
         emit("PLAN", `Planned "${appSpec.appName}" via ${planned.provider}/${planned.model}`);
-      }
 
-      // Secondary destructive guard on planned SQL migration
+        // 1b. PLAN APPROVAL GATE (or Fast-Build pause when required env vars are unconfigured)
+        const unconfiguredRequired = getUnconfiguredRequiredEnvSpecs(appSpec.envSpecs, state.envKeys);
+        if (
+          (state.requirePlanApproval || (params.interactiveMode && unconfiguredRequired.length > 0)) &&
+          !state.planApproved
+        ) {
+          emit(
+            "AWAITING_PLAN_APPROVAL",
+            unconfiguredRequired.length > 0 && !state.requirePlanApproval
+              ? `AI plan requires environment variable(s) (${unconfiguredRequired.map((s) => s.name).join(", ")}). Provide them below to continue.`
+              : "Plan ready for review. Approve, edit, or request revisions before provisioning DB and generating code.",
+          );
+          await flushAll("OK");
+          return { state };
+        }
+      }
+      state.planApproved = true;
+
+      // S10 / MD6: SQL that needs confirmation always pauses, whatever the plan-review mode.
       if (!state.confirmDestructive) {
         const pendingSql = buildDestructiveSqlConfirmation(
           appSpec.sqlMigration,
-          "The planned SQL migration contains destructive DROP/TRUNCATE statements.",
+          "The planned SQL migration contains destructive or non-allowlisted statements.",
         );
         if (pendingSql) {
           state.pendingConfirmation = pendingSql;
@@ -1075,123 +807,26 @@ export class HarnessRunner {
         }
       }
 
-      // 1b. PLAN APPROVAL GATE (or Fast-Build pause when required env vars are unconfigured)
-      const unconfiguredRequired = getUnconfiguredRequiredEnvSpecs(
-        appSpec.envSpecs,
-        state.envKeys,
-      );
-      if (
-        (state.requirePlanApproval ||
-          (params.interactiveMode && unconfiguredRequired.length > 0)) &&
-        !state.planApproved
-      ) {
-        emit(
-          "AWAITING_PLAN_APPROVAL",
-          unconfiguredRequired.length > 0 && !state.requirePlanApproval
-            ? `AI plan requires environment variable(s) (${unconfiguredRequired.map((s) => s.name).join(", ")}). Provide them below to continue.`
-            : "Plan ready for review. Approve, edit, or request revisions before provisioning DB and generating code.",
-        );
-        await flushAll("OK");
-        return { state };
-      }
-      state.planApproved = true;
-
       // 2. PROVISION_DB
       let effectiveEnv: Record<string, string> = { ...cleanEnv };
       if (params.supabaseProjectId && params.supabaseToken) {
         checkBudget();
-        emit("PROVISION_DB", `Checking Supabase project ${params.supabaseProjectId}...`);
-        const proj = await getSupabaseProject(params.supabaseToken, params.supabaseProjectId);
-        if (proj.status !== "ACTIVE_HEALTHY") {
-          emit("PROVISION_DB", `Waiting for Supabase project (${proj.status}) to become ready...`);
-          await waitForSupabaseProjectReady(params.supabaseToken, params.supabaseProjectId);
+        const provisioned = await this.provisionSupabase({
+          state,
+          appSpec,
+          token: params.supabaseToken,
+          projectRef: params.supabaseProjectId,
+          supabaseProjectName: params.supabaseProjectName,
+          dbPassword,
+          baseEnv: cleanEnv,
+          interactiveMode: params.interactiveMode,
+          emit,
+        });
+        if (provisioned.paused) {
+          await flushAll("OK");
+          return { state };
         }
-        const supaEnv = await getSupabaseProjectEnv(
-          params.supabaseToken,
-          params.supabaseProjectId,
-        );
-        effectiveEnv = { ...effectiveEnv, ...supaEnv };
-        for (const k of Object.keys(supaEnv)) {
-          if (!state.envKeys.includes(k)) state.envKeys.push(k);
-        }
-
-        if (dbPassword && (!effectiveEnv.DATABASE_URL || !effectiveEnv.DIRECT_URL)) {
-          emit("PROVISION_DB", "Resolving Supabase Postgres pooler URLs...");
-          const pgUrls = await buildSupabasePostgresUrls({
-            token: params.supabaseToken,
-            projectRef: params.supabaseProjectId,
-            dbPassword,
-            region: proj.region,
-          });
-          effectiveEnv.DATABASE_URL = effectiveEnv.DATABASE_URL ?? pgUrls.DATABASE_URL;
-          effectiveEnv.DIRECT_URL = effectiveEnv.DIRECT_URL ?? pgUrls.DIRECT_URL;
-        }
-
-        if (effectiveEnv.DIRECT_URL || effectiveEnv.DATABASE_URL) {
-          emit("PROVISION_DB", "Verifying direct PostgreSQL connection...");
-          try {
-            await verifyPostgresConnection(effectiveEnv.DIRECT_URL ?? effectiveEnv.DATABASE_URL);
-            emit("PROVISION_DB", "PostgreSQL connection verified.");
-          } catch (connErr) {
-            const safeErr = redactConnectionSecrets(
-              connErr instanceof Error ? connErr.message : String(connErr),
-            );
-            if (params.interactiveMode) {
-              state.clarifyingQuestions = [
-                {
-                  id: "supabase_db_password",
-                  question: `PostgreSQL connection failed for "${params.supabaseProjectName ?? params.supabaseProjectId}". Re-enter your Supabase database password:`,
-                  why: safeErr,
-                  type: "secrets",
-                  envKeys: ["SUPABASE_DB_PASSWORD"],
-                },
-              ];
-              emit("AWAITING_CLARIFICATION", safeErr);
-              await flushAll("OK");
-              return { state };
-            }
-            throw new Error(safeErr);
-          }
-        }
-
-        for (const bucket of appSpec.storageBuckets) {
-          try {
-            // Default storage buckets to private (false) unless explicitly named public
-            const isPublic = /^public[-_]/i.test(bucket);
-            await ensureSupabaseStorageBucket(
-              supaEnv.NEXT_PUBLIC_SUPABASE_URL,
-              supaEnv.SUPABASE_SERVICE_ROLE_KEY,
-              bucket,
-              isPublic,
-            );
-            emit("PROVISION_DB", `Ensured Supabase Storage bucket "${bucket}" (public=${isPublic}).`);
-          } catch (bucketErr) {
-            emit(
-              "PROVISION_DB",
-              `Storage bucket "${bucket}" warning: ${bucketErr instanceof Error ? bucketErr.message : String(bucketErr)}`,
-            );
-          }
-        }
-
-        if (appSpec.sqlMigration.trim()) {
-          emit("PROVISION_DB", "Applying extra SQL setup to Supabase...");
-          try {
-            await runSupabaseSql(
-              params.supabaseToken,
-              params.supabaseProjectId,
-              appSpec.sqlMigration,
-              { allowDestructive: state.confirmDestructive },
-            );
-            state.migrationApplied = true;
-            emit("PROVISION_DB", "Supabase SQL setup applied.");
-          } catch (migErr) {
-            state.migrationApplied = false;
-            state.migrationError = redactConnectionSecrets(
-              migErr instanceof Error ? migErr.message : String(migErr),
-            );
-            emit("PROVISION_DB", `Migration warning: ${state.migrationError}`);
-          }
-        }
+        effectiveEnv = provisioned.effectiveEnv;
       }
 
       // 3. BOOT_SANDBOX
@@ -1202,9 +837,9 @@ export class HarnessRunner {
       sandbox = await this.sandboxProvider.boot(params.runId, effectiveEnv);
       state.workDir = sandbox.workDir;
       state.sandboxState = "RUNNING";
-      const bootCredits = await this.trackCredits(state, { kind: "SANDBOX_BOOT" });
-      await this.recordSpan(state, {
-        parentSpanId: getCurrentSpanId(),
+      const bootCredits = this.telemetry.trackCredits(state, { kind: "SANDBOX_BOOT" });
+      this.telemetry.recordSpan(state, {
+        parentSpanId: tracker.spanId(),
         kind: "SANDBOX",
         name: `sandbox:boot:${this.sandboxProvider.name}`,
         phase: "BOOT_SANDBOX",
@@ -1215,21 +850,21 @@ export class HarnessRunner {
       });
 
       for (const asset of params.assets ?? []) {
-        const safeName = sanitizeAssetFilename(asset.filename);
         await sandbox.writeFileBuffer(
-          `public/assets/${safeName}`,
+          `public/assets/${sanitizeAssetFilename(asset.filename)}`,
           Buffer.from(asset.base64, "base64"),
         );
       }
 
-      const failedPackages = await this.provisionWorkspaceResources({
+      const provisioned = await this.provisionWorkspace({
         sandbox,
         state,
         appSpec,
-        templateDependencies: templateCtx.dependencies,
         effectiveEnv,
         emit,
         phase: "BOOT_SANDBOX",
+        writeDesign: true,
+        migrationSlug: "init",
         signal: params.signal,
       });
 
@@ -1240,24 +875,32 @@ export class HarnessRunner {
       checkBudget();
       emit("GENERATE_CODE", "Generating Next.js App Router code...");
       const agentsMd = await sandbox.readFile("AGENTS.md").catch(() => templateCtx.agentsMd);
-      const fileTree = (await sandbox.listFiles()).join("\n");
+      const fileTree = toModelFileList(await sandbox.listFiles()).join("\n");
       const updatedEnvManifest = buildEnvManifestPrompt(state.envKeys, appSpec.envSpecs);
       const pkgWarningBlock =
-        failedPackages.length > 0
-          ? `\n\n<package_install_warnings>\nThe following planned npm packages failed to install and MUST NOT be imported unless you install a valid replacement with \`installPackage\`:\n${failedPackages.map((p) => `- ${p}`).join("\n")}\n</package_install_warnings>`
+        provisioned.failedPackages.length > 0
+          ? `\n\n<package_install_warnings>\nThe following planned npm packages failed to install and MUST NOT be imported unless you install a valid replacement with \`installPackage\`:\n${provisioned.failedPackages.map((p) => `- ${p}`).join("\n")}\n</package_install_warnings>`
           : "";
 
-      const genRes = await this.runToolLoop({
+      const genRes = await runToolLoop({
+        router: this.router,
+        telemetry: this.telemetry,
         role: "coder",
+        usageKind: "LLM_CODER",
+        spanPrefix: "coder",
         phase: "GENERATE_CODE",
-        parentSpanId: getCurrentSpanId(),
+        parentSpanId: tracker.spanId(),
         state,
         sandbox,
-        requireFileMutation: true,
-        deadlineMs: state.startedAt + this.config.maxWallTimeMs,
+        maxSteps: this.config.maxStepsPerPhase,
+        maxLoopContextChars: this.config.maxLoopContextChars,
+        deadlineMs: Math.min(Date.now() + budgets.generateMs, hardDeadlineMs),
+        hardDeadlineMs,
+        mutation: "require",
         signal: params.signal,
         uiPolicy,
         onStreamChunk: params.onStreamChunk,
+        onTool: (name) => emit("GENERATE_CODE", `Tool: ${name}`),
         messages: [
           {
             role: "system",
@@ -1265,47 +908,58 @@ export class HarnessRunner {
               agentsMd,
               designSummary,
               envManifest: updatedEnvManifest,
-              maxToolCallsPerPhase: this.config.maxToolCallsPerPhase,
+              maxToolCallsPerPhase: this.config.maxStepsPerPhase,
               appSpec,
               mode: "initial",
             }),
           },
           {
             role: "user",
-            content: `<user_prompt>\n${cleanPrompt}\n</user_prompt>${answersBlock}${assetsBlock}${formatConversationMemoryBlock(state.conversationTurns)}${pkgWarningBlock}\n\nAppSpec:\n${JSON.stringify(state.appSpec, null, 2)}\n\nExisting Files:\n${fileTree}`,
+            content: `<user_prompt>\n${cleanPrompt}\n</user_prompt>${answersBlock}${assetsBlock}${formatConversationMemoryBlock(state.conversationTurns)}${pkgWarningBlock}\n\nAppSpec:\n${JSON.stringify(appSpec, null, 2)}\n\nExisting Files:\n${fileTree}`,
           },
         ],
-        onTool: (name) => emit("GENERATE_CODE", `Tool: ${name}`),
       });
-      if (genRes.hitToolCap) {
-        emit("GENERATE_CODE", `Reached maxToolCallsPerPhase (${this.config.maxToolCallsPerPhase}); proceeding to Gate Check.`);
+      if (genRes.hitStepCap) {
+        emit("GENERATE_CODE", `Reached maxStepsPerPhase (${this.config.maxStepsPerPhase}); proceeding to Gate Check.`);
+      } else if (genRes.hitBudget) {
+        emit("GENERATE_CODE", `Code generation reached its time budget; proceeding to Gate Check.`);
       }
 
       const genCheckpoint = await sandbox.gitCheckpoint("chk-generate");
       state.checkpoints.push(genCheckpoint);
+      // H3: the paid work survives a failed build from here on.
+      snapshotTaken = (await this.snapshot(state, sandbox, genCheckpoint)) || snapshotTaken;
 
-      // 5. GATE_CHECK + Bounded REPAIR loop
-      await this.runVerifyAndRepairLoop({
-        sandbox,
+      // 5. GATE_CHECK + bounded REPAIR loop
+      const activeSandbox = sandbox;
+      await runVerifyAndRepairLoop({
+        router: this.router,
+        telemetry: this.telemetry,
+        config: this.config,
         state,
+        sandbox: activeSandbox,
         appSpec,
         agentsMd,
         envManifest: updatedEnvManifest,
         designSummary,
         emit,
         checkBudget,
+        hardDeadlineMs,
+        allowDestructiveSql: () =>
+          destructiveSqlAllowed(activeSandbox, state.confirmDestructive, bootHash, lastCheckpoint(state)),
         signal: params.signal,
         uiPolicy,
         onStreamChunk: params.onStreamChunk,
+        onImprovement: async (checkpoint) => {
+          snapshotTaken = (await this.snapshot(state, activeSandbox, checkpoint)) || snapshotTaken;
+        },
       });
 
-      const finalCheckpoint = state.checkpoints[state.checkpoints.length - 1];
-      // Capture durable snapshot immediately once verified
-      await captureSandboxSnapshot(state.id, sandbox, finalCheckpoint).catch(() => {});
+      const finalCheckpoint = lastCheckpoint(state);
+      await this.snapshot(state, sandbox, finalCheckpoint);
 
       const diffForTurn = await sandbox.gitDiff(bootHash, finalCheckpoint).catch(() => undefined);
-      const filesChanged =
-        diffForTurn?.files.map((f) => `${f.status}:${f.path}`).slice(0, 30) ?? [];
+      const filesChanged = diffForTurn?.files.map((f) => `${f.status}:${f.path}`).slice(0, 30) ?? [];
 
       // 6. READY
       if (params.keepServerAlive !== false) {
@@ -1315,53 +969,58 @@ export class HarnessRunner {
       state.finishedAt = Date.now();
       await flushAll("OK");
       appendConversationTurn(state, {
-        id: `turn-${(state.conversationTurns?.length ?? 0) + 1}`,
-        timestamp: new Date().toISOString(),
         mode: "initial",
         prompt: cleanPrompt,
-        summary: appSpec.summary,
+        summary: buildTurnSummary({
+          files: diffForTurn?.files,
+          finalMessage: genRes.finalMessage,
+          fallback: appSpec.summary,
+        }),
         routes: appSpec.routes,
         filesChanged,
         checkpoint: finalCheckpoint,
         status: "READY",
-        creditsUsed: Math.round(((state.creditsUsed ?? 0) - creditsAtStart) * 1000) / 1000,
+        creditsUsed: roundCredits((state.creditsUsed ?? 0) - creditsAtStart),
+        designHash: designHash(state.design),
       });
+      state.confirmDestructive = undefined;
       emit("READY", `App verified and ready${state.previewUrl ? ` at ${state.previewUrl}` : ""}.`);
       return { state, sandbox, server };
     } catch (err) {
-      state.error = redactConnectionSecrets(
-        err instanceof Error ? err.message : String(err),
-      );
+      state.error = redactConnectionSecrets(errorText(err));
       state.finishedAt = Date.now();
       await flushAll("ERROR", state.error);
+      if (server) await server.stop().catch(() => {});
+      // H3: keep the sandbox and make sure a snapshot exists so a follow-up can continue from here.
+      if (sandbox && !snapshotTaken && !params.signal?.aborted) {
+        try {
+          const failedCheckpoint = await sandbox.gitCheckpoint("chk-failed");
+          state.checkpoints.push(failedCheckpoint);
+          await captureSandboxSnapshot(state.id, sandbox, failedCheckpoint);
+        } catch {
+          // Best effort: the live sandbox is still returned.
+        }
+      }
       appendConversationTurn(state, {
-        id: `turn-${(state.conversationTurns?.length ?? 0) + 1}`,
-        timestamp: new Date().toISOString(),
         mode: "initial",
         prompt: cleanPrompt,
-        summary: state.appSpec?.summary ?? `Failed: ${state.error.slice(0, 140)}`,
-        routes: state.appSpec?.routes ?? ["/"],
+        summary: `Failed: ${state.error.slice(0, 200)}`,
+        routes: state.appSpec?.routes ?? DEFAULT_SPEC_ROUTES,
         filesChanged: [],
-        checkpoint: state.checkpoints[state.checkpoints.length - 1],
+        checkpoint: lastCheckpoint(state),
         status: "FAILED",
-        creditsUsed: Math.round(((state.creditsUsed ?? 0) - creditsAtStart) * 1000) / 1000,
+        creditsUsed: roundCredits((state.creditsUsed ?? 0) - creditsAtStart),
+        ...(sandbox ? { designHash: designHash(state.design) } : {}),
       });
+      state.confirmDestructive = undefined;
       emit("FAILED", state.error);
-      if (server) await server.stop().catch(() => {});
-      if (
-        sandbox &&
-        state.phase !== "AWAITING_CONFIRMATION" &&
-        state.phase !== "AWAITING_CLARIFICATION"
-      ) {
-        await sandbox.destroy().catch(() => {});
-        state.sandboxState = "DESTROYED";
-      }
-      return { state };
+      return sandbox ? { state, sandbox } : { state };
     }
   }
 
   /**
    * Revises the current AppSpec plan using user feedback before building.
+   * A failed revision keeps the previous plan and returns to AWAITING_PLAN_APPROVAL (MD5).
    */
   async replan(params: {
     state: RunState;
@@ -1372,22 +1031,23 @@ export class HarnessRunner {
     signal?: AbortSignal;
   }): Promise<RunState> {
     const { state } = params;
-    if (!state.traceId) state.traceId = newTraceId();
-    const cleanFeedback = sanitizePromptInput(params.feedback);
+    if (!Array.isArray(state.events)) state.events = [];
+    const previousPlan = state.appSpec;
+    const previousApproved = state.planApproved;
     const emit = (phase: RunPhase, message: string) => {
-      state.phase = phase;
-      state.lastActivityAt = Date.now();
-      const evt: RunEvent = {
-        id: `${state.id}-${state.events.length + 1}`,
-        timestamp: new Date().toISOString(),
-        phase,
-        message,
-      };
-      state.events.push(evt);
-      params.onEvent?.(evt, state);
+      const evt = appendRunEvent(state, phase, message);
+      try {
+        params.onEvent?.(evt, state);
+      } catch {
+        // ignore listener errors
+      }
     };
 
     try {
+      if (!state.traceId) state.traceId = newTraceId();
+      const cleanFeedback = sanitizePromptInput(String(params.feedback ?? ""));
+      await this.telemetry.assertCreditCap(state);
+      const hardDeadlineMs = Date.now() + this.config.phaseBudgetsMs.planMs;
       const templateCtx = loadTemplateContext();
       const envManifest = buildEnvManifestPrompt(state.envKeys);
       const uiPolicy = detectUiPolicyFromContext({
@@ -1397,11 +1057,11 @@ export class HarnessRunner {
       });
       const designSummary = buildDesignPromptSummary(state.design, uiPolicy);
       const memoryBlock = formatConversationMemoryBlock(state.conversationTurns);
+      const isFollowUp = Boolean(state.pendingFollowUpMode && state.pendingFollowUpPrompt);
       const codebaseContext = params.sandbox
-        ? await buildCodebaseContext(
-            params.sandbox,
-            `${state.pendingFollowUpPrompt ?? ""} ${cleanFeedback}`,
-          ).catch(() => "")
+        ? await buildCodebaseContext(params.sandbox, `${state.pendingFollowUpPrompt ?? ""} ${cleanFeedback}`, {
+            cacheKey: lastCheckpoint(state),
+          }).catch(() => "")
         : "";
       const hasDatabase = Boolean(
         state.supabaseProjectId ||
@@ -1410,57 +1070,75 @@ export class HarnessRunner {
       );
       emit("PLAN", `Revising plan with feedback: "${cleanFeedback.slice(0, 80)}"...`);
 
-      const plannedRevision = await this.runPlannerWithTelemetry({
+      const contract = buildPlannerArchitectureContract(hasDatabase, templateCtx.agentsMd, templateCtx.dependencies);
+      const plannedRevision = await this.runPlanner({
         state,
         spanName: "planner:replan",
+        hardDeadlineMs,
         signal: params.signal,
         onStreamChunk: params.onStreamChunk,
         messages: [
           {
             role: "system",
-            content: `${buildPlannerArchitectureContract(
-              hasDatabase,
-              templateCtx.agentsMd,
-              templateCtx.dependencies,
-            )}${codebaseContext ? `\n\nWhen modifying an existing codebase, cite exact existing paths in implementationPlan rather than creating duplicate parallel files, and preserve all existing Prisma models unless explicitly removing them (or use prismaSchema: "" if no schema change is needed).` : ""}`,
+            content: codebaseContext || isFollowUp ? `${contract}\n\n${PLANNER_FOLLOW_UP_RULES}` : contract,
           },
           {
             role: "user",
-            content: `${state.pendingFollowUpMode && state.pendingFollowUpPrompt ? `Original Prompt: <user_prompt>\n${state.prompt}\n</user_prompt>\nActive Change Request: <user_prompt>\n${state.pendingFollowUpPrompt}\n</user_prompt>` : `Original Prompt: <user_prompt>\n${state.prompt}\n</user_prompt>`}${memoryBlock}${codebaseContext ? `\n\n${codebaseContext}` : ""}\n\nPrevious Plan:\n${JSON.stringify(state.appSpec, null, 2)}\n\nUser Revision Feedback:\n<user_feedback>\n${cleanFeedback}\n</user_feedback>\n\n${designSummary}\n\n${envManifest}`,
+            content: `${isFollowUp ? `Original Prompt: <user_prompt>\n${state.prompt}\n</user_prompt>\nActive Change Request: <user_prompt>\n${state.pendingFollowUpPrompt}\n</user_prompt>` : `Original Prompt: <user_prompt>\n${state.prompt}\n</user_prompt>`}${memoryBlock}${codebaseContext ? `\n\n${codebaseContext}` : ""}\n\nPrevious Plan:\n${JSON.stringify(previousPlan, null, 2)}\n\nUser Revision Feedback:\n<user_feedback>\n${cleanFeedback}\n</user_feedback>\n\n${designSummary}\n\n${envManifest}`,
           },
         ],
       });
-      const nextRevisedPlan = plannedRevision.appSpec;
-      state.appSpec = nextRevisedPlan;
+      const revised = isFollowUp
+        ? mergeAppSpec(previousPlan, plannedRevision.appSpec)
+        : finalizeSpec(plannedRevision.appSpec);
+      state.appSpec = revised;
       state.planApproved = false;
 
-      if (!state.confirmDestructive) {
-        const pendingSql = buildDestructiveSqlConfirmation(
-          nextRevisedPlan.sqlMigration,
-          "The revised SQL migration contains destructive DROP/TRUNCATE statements.",
-        );
-        if (pendingSql) {
-          state.pendingConfirmation = pendingSql;
-          emit("AWAITING_CONFIRMATION", pendingSql.reason);
-          return state;
+      const notes: string[] = [];
+      if (buildDestructiveSqlConfirmation(revised.sqlMigration, "")) {
+        notes.push("Its SQL needs your typed confirmation before it runs.");
+      }
+      if (params.sandbox && revised.prismaSchema.trim()) {
+        const current = await params.sandbox.readFile("prisma/schema.prisma").catch(() => "");
+        const removed = diffPrismaModels(current, revised.prismaSchema).removed;
+        if (removed.length > 0) {
+          notes.push(`It removes Prisma model(s) ${removed.join(", ")}; that needs your typed confirmation.`);
         }
       }
-
-      emit("PLAN", `Revised plan "${nextRevisedPlan.appName}" via ${plannedRevision.provider}/${plannedRevision.model}`);
-      emit("AWAITING_PLAN_APPROVAL", "Revised plan ready for your review.");
+      emit(
+        "PLAN",
+        `Revised plan "${revised.appName}" via ${plannedRevision.provider}/${plannedRevision.model}`,
+      );
+      emit(
+        "AWAITING_PLAN_APPROVAL",
+        `Revised plan ready for your review.${notes.length > 0 ? ` ${notes.join(" ")}` : ""}`,
+      );
       return state;
     } catch (err) {
-      state.error = redactConnectionSecrets(
-        err instanceof Error ? err.message : String(err),
+      const message = redactConnectionSecrets(errorText(err));
+      state.appSpec = previousPlan;
+      state.planApproved = previousApproved;
+      if (params.signal?.aborted || !previousPlan) {
+        state.error = message;
+        state.finishedAt = Date.now();
+        state.confirmDestructive = undefined;
+        emit("FAILED", message);
+        return state;
+      }
+      emit(
+        "AWAITING_PLAN_APPROVAL",
+        `Plan revision failed (${message.slice(0, 300)}). The previous plan is still available: approve it or request another revision.`,
       );
-      emit("FAILED", state.error);
       return state;
     }
   }
 
   /**
-   * Applies a follow-up edit/feature prompt to an existing sandbox with full
-   * Clarify -> Plan Mode -> Approval -> Code/DB/Pkg Sync -> Two-Gate Verification.
+   * Applies a follow-up to an existing sandbox. One triage call (intent "auto") picks:
+   * - ask: read-only answer, no writes, no gates, preview untouched;
+   * - edit: coder + type-check/build (+ runtime gate only when routes/layouts/API handlers changed);
+   * - feature: clarify -> plan (merged into the AppSpec) -> approval -> provision -> code -> gates.
+   * A failed edit/feature turn rolls the workspace back to the turn's base checkpoint.
    */
   async iterate(params: {
     state: RunState;
@@ -1471,718 +1149,733 @@ export class HarnessRunner {
     planApproved?: boolean;
     interactiveMode?: boolean;
     supabaseToken?: string;
+    requirePlanApproval?: boolean;
+    intent?: "auto" | FollowUpIntent;
+    runtimeEnv?: Record<string, string>;
+    onBeforeMutation?: () => Promise<void>;
     onEvent?: RunListener;
     onStreamChunk?: (chunk: StreamChunkEvent) => void;
     keepServerAlive?: boolean;
     signal?: AbortSignal;
   }): Promise<{ state: RunState; server?: RunningServer }> {
     const { state, sandbox } = params;
+    if (!Array.isArray(state.events)) state.events = [];
+    if (!Array.isArray(state.checkpoints)) state.checkpoints = [];
+    if (!Array.isArray(state.attempts)) state.attempts = [];
     if (!state.traceId) state.traceId = newTraceId();
-    const cleanFollowUp = sanitizePromptInput(params.followUpPrompt);
-    const creditsAtTurnStart = state.creditsUsed ?? 0;
-    const baseCheckpoint = state.checkpoints[state.checkpoints.length - 1];
-    state.startedAt = Date.now();
-    state.lastActivityAt = Date.now();
+    const cleanFollowUp = sanitizePromptInput(String(params.followUpPrompt ?? ""));
+    const turnStart = Date.now();
+    const hardDeadlineMs = turnStart + this.config.maxWallTimeMs;
+    const creditsAtStart = state.creditsUsed ?? 0;
+    const baseCheckpoint = lastCheckpoint(state);
+    state.startedAt = turnStart;
+    state.lastActivityAt = turnStart;
     state.finishedAt = undefined;
     state.error = undefined;
     state.pendingConfirmation = undefined;
     state.clarifyingQuestions = undefined;
     state.pendingFollowUpPrompt = cleanFollowUp;
     state.pendingFollowUpMode = true;
-    if (params.clarificationAnswers) {
-      state.clarificationAnswers = {
-        ...(state.clarificationAnswers ?? {}),
-        ...params.clarificationAnswers,
-      };
-    }
+    if (params.requirePlanApproval !== undefined) state.turnRequirePlanApproval = params.requirePlanApproval;
+    if (params.confirmDestructive) state.confirmDestructive = true;
 
-    const { emit, flushAll, getCurrentSpanId } = this.createPhaseTracker(
+    const tracker = this.createPhaseTracker(state, "iterate", params.onEvent);
+    const checkBudget = this.budgetChecker(params.signal, hardDeadlineMs);
+    let mutationStarted = false;
+    let buildRan = false;
+    let schemaChanged = false;
+    let turnMode: TurnMode = "iterate";
+    let contextPromise: Promise<string> | undefined;
+
+    const turn: FollowUpTurn = {
       state,
-      "iterate",
-      params.onEvent,
-    );
-
-    const checkBudget = () => {
-      if (params.signal?.aborted) {
-        throw new Error("Run cancelled by user.");
-      }
-      if (Date.now() - state.startedAt > this.config.maxWallTimeMs) {
-        throw new Error(`Wall-time budget exceeded (${this.config.maxWallTimeMs}ms)`);
-      }
+      sandbox,
+      prompt: cleanFollowUp,
+      tracker,
+      hardDeadlineMs,
+      checkBudget,
+      baseCheckpoint,
+      creditsAtStart,
+      interactiveMode: params.interactiveMode,
+      keepServerAlive: params.keepServerAlive,
+      signal: params.signal,
+      onStreamChunk: params.onStreamChunk,
+      supabaseToken: params.supabaseToken,
+      runtimeEnv: params.runtimeEnv,
+      beginMutation: async () => {
+        if (mutationStarted) return;
+        mutationStarted = true;
+        await params.onBeforeMutation?.();
+        if (params.runtimeEnv && Object.keys(params.runtimeEnv).length > 0) {
+          const env = sanitizeEnvVars(params.runtimeEnv);
+          await sandbox.writeEnvFiles(env);
+          for (const k of Object.keys(env)) {
+            if (!state.envKeys.includes(k)) state.envKeys.push(k);
+          }
+        }
+      },
+      markBuild: () => {
+        buildRan = true;
+      },
+      markSchemaChanged: () => {
+        schemaChanged = true;
+      },
+      memoryBlock: "",
+      // C7: one digest per turn, cached by the base checkpoint.
+      codebaseContext: () => {
+        contextPromise ??= buildCodebaseContext(sandbox, cleanFollowUp, { cacheKey: baseCheckpoint }).catch(
+          () => "",
+        );
+        return contextPromise;
+      },
     };
 
-    let server: RunningServer | undefined;
     try {
-      const templateCtx = loadTemplateContext();
-      const agentsMd = await sandbox.readFile("AGENTS.md").catch(() => templateCtx.agentsMd);
-      const fileTree = (await sandbox.listFiles()).join("\n");
-      const envManifest = buildEnvManifestPrompt(state.envKeys);
-      const uiPolicy = detectUiPolicyFromContext({
-        prompt: `${state.prompt} ${cleanFollowUp}`,
-        clarificationAnswers: state.clarificationAnswers,
-        design: state.design,
-      });
-      const designSummary = buildDesignPromptSummary(state.design, uiPolicy);
-      const hasDatabase = Boolean(
-        state.supabaseProjectId ||
-          state.envKeys.includes("DATABASE_URL") ||
-          state.envKeys.includes("NEXT_PUBLIC_SUPABASE_URL"),
-      );
+      if (params.clarificationAnswers) {
+        state.clarificationAnswers = {
+          ...(state.clarificationAnswers ?? {}),
+          ...params.clarificationAnswers,
+        };
+      }
+      turn.memoryBlock = formatConversationMemoryBlock(state.conversationTurns);
+      await this.telemetry.assertCreditCap(state);
 
-      const memoryBlock = formatConversationMemoryBlock(state.conversationTurns);
-
-      if (!(params.planApproved && state.appSpec)) {
-        emit("PREFLIGHT", "Analyzing follow-up request safety & clarifying questions...");
-        const iterPreflightStart = Date.now();
-        const preflight = await analyzePreflight({
-          prompt: cleanFollowUp,
-          envKeys: state.envKeys,
-          hasSupabase: Boolean(state.supabaseProjectId),
-          hasDbConnectionCredentials: true,
-          supabaseProjectName: state.supabaseProjectName,
-          clarificationAnswers: params.clarificationAnswers,
-          confirmDestructive: params.confirmDestructive ?? state.confirmDestructive,
-          interactiveMode: params.interactiveMode,
-          isFollowUp: true,
-          hasUserProvidedSiteName: true,
-          hasUserProvidedDesign: false,
-          hasAssets: state.assets.length > 0,
-          existingAppSpec: state.appSpec
-            ? {
-                appName: state.appSpec.appName,
-                summary: state.appSpec.summary,
-                routes: state.appSpec.routes,
-                dbTables: state.appSpec.dbTables,
-              }
-            : undefined,
-          router: this.router,
-          signal: params.signal,
-        });
-
-        if (preflight.usage && preflight.usage.totalTokens > 0) {
-          const credits = await this.trackCredits(state, {
-            kind: "LLM_TRIAGE",
-            provider: preflight.usage.provider,
-            model: preflight.usage.model,
-            promptTokens: preflight.usage.promptTokens,
-            completionTokens: preflight.usage.completionTokens,
-            totalTokens: preflight.usage.totalTokens,
+      // Resuming a paused turn: only the feature path pauses.
+      const isResume = Boolean(params.planApproved || params.clarificationAnswers || params.confirmDestructive);
+      let intent: FollowUpIntent | undefined =
+        params.intent && params.intent !== "auto" ? params.intent : undefined;
+      let destructiveJudgement: { isDestructive: boolean; reason?: string } | undefined;
+      if (!intent) {
+        if (isResume) {
+          intent = "feature";
+          // Reaching clarification means the destructive gate already passed for this turn.
+          if (params.clarificationAnswers && !params.confirmDestructive) destructiveJudgement = { isDestructive: false };
+        } else {
+          tracker.emit("PREFLIGHT", "Classifying follow-up request...");
+          const triage = await classifyFollowUp({
+            router: this.router,
+            telemetry: this.telemetry,
+            state,
+            prompt: cleanFollowUp,
+            memoryBlock: turn.memoryBlock,
+            parentSpanId: tracker.spanId(),
+            signal: params.signal,
+            hardDeadlineMs,
           });
-          await this.recordSpan(state, {
-            parentSpanId: getCurrentSpanId(),
-            kind: "LLM_CALL",
-            name: "iterate:triage",
-            phase: "PREFLIGHT",
-            provider: preflight.usage.provider,
-            model: preflight.usage.model,
-            promptTokens: preflight.usage.promptTokens,
-            completionTokens: preflight.usage.completionTokens,
-            totalTokens: preflight.usage.totalTokens,
-            credits,
-            durationMs: Date.now() - iterPreflightStart,
-            startedAtMs: iterPreflightStart,
-            attributes: preflight.telemetry
-              ? this.buildLlmSpanAttributes({
-                  runId: state.id,
-                  role: "triage",
-                  messages: preflight.telemetry.messages,
-                  responseText: preflight.telemetry.responseText,
-                  ttftMs: preflight.telemetry.ttftMs,
-                  attempts: preflight.telemetry.attempts,
-                })
-              : undefined,
-          });
-        }
-
-        if (preflight.status === "NEEDS_CONFIRMATION") {
-          state.pendingConfirmation = preflight.confirmation;
-          emit("AWAITING_CONFIRMATION", preflight.confirmation.reason);
-          await flushAll("OK");
-          return { state };
-        }
-
-        if (preflight.status === "NEEDS_CLARIFICATION") {
-          state.clarifyingQuestions = preflight.questions;
-          emit(
-            "AWAITING_CLARIFICATION",
-            `Waiting for your answers on ${preflight.questions.length} follow-up question(s).`,
-          );
-          await flushAll("OK");
-          return { state };
-        }
-
-        emit("PLAN", `Planning follow-up changes for "${cleanFollowUp.slice(0, 80)}"...`);
-        const followUpAnswersBlock = params.clarificationAnswers
-          ? `\nUser Clarification Answers:\n${JSON.stringify(params.clarificationAnswers, null, 2)}`
-          : "";
-        const codebaseContext = await buildCodebaseContext(sandbox, cleanFollowUp).catch(() => "");
-        const plannedIter = await this.runPlannerWithTelemetry({
-          state,
-          spanName: "iterate:planner",
-          parentSpanId: getCurrentSpanId(),
-          signal: params.signal,
-          onStreamChunk: params.onStreamChunk,
-          messages: [
-            {
-              role: "system",
-              content: `${buildPlannerArchitectureContract(
-                hasDatabase,
-                templateCtx.agentsMd,
-                templateCtx.dependencies,
-              )}\n\nYou are planning an incremental update to an existing app:
-- Inspect <codebase_context> (Prisma schema, module index, and keyword-matched excerpts) BEFORE planning any file edits.
-- Prefer modifying existing API routes, helpers, and UI components shown in <codebase_context> instead of creating duplicate parallel files/endpoints. Cite the exact existing file paths in implementationPlan.
-- Preserve existing working routes and Prisma models unless asked to remove them (set prismaSchema: "" if no DB schema change is needed, or include the full updated schema preserving existing models).
-- Put all new app routes/components strictly under src/ (never root app/ or components/).`,
-            },
-            {
-              role: "user",
-              content: `Follow-up Request: <user_prompt>\n${cleanFollowUp}\n</user_prompt>${followUpAnswersBlock}${memoryBlock}${codebaseContext ? `\n\n${codebaseContext}` : ""}\n\nCurrent AppSpec:\n${JSON.stringify(state.appSpec, null, 2)}\n\nExisting Files:\n${fileTree}\n\n${designSummary}\n\n${envManifest}`,
-            },
-          ],
-        });
-        const nextIterPlan = plannedIter.appSpec;
-        state.appSpec = nextIterPlan;
-        state.planApproved = false;
-        emit("PLAN", `Planned update "${nextIterPlan.appName}" via ${plannedIter.provider}/${plannedIter.model}`);
-
-        if (!(params.confirmDestructive ?? state.confirmDestructive)) {
-          const pendingSql = buildDestructiveSqlConfirmation(
-            nextIterPlan.sqlMigration,
-            "The planned SQL migration contains destructive DROP/TRUNCATE statements.",
-          );
-          if (pendingSql) {
-            state.pendingConfirmation = pendingSql;
-            emit("AWAITING_CONFIRMATION", pendingSql.reason);
-            await flushAll("OK");
-            return { state };
+          intent = triage.intent;
+          if (params.interactiveMode && triage.source === "model") {
+            destructiveJudgement = { isDestructive: Boolean(triage.destructive), reason: triage.reason };
           }
-        }
-
-        const unconfiguredIterRequired = getUnconfiguredRequiredEnvSpecs(
-          nextIterPlan.envSpecs,
-          state.envKeys,
-        );
-        if (
-          (state.requirePlanApproval ||
-            (params.interactiveMode && unconfiguredIterRequired.length > 0)) &&
-          !params.planApproved
-        ) {
-          emit(
-            "AWAITING_PLAN_APPROVAL",
-            unconfiguredIterRequired.length > 0 && !state.requirePlanApproval
-              ? `Change plan requires environment variable(s) (${unconfiguredIterRequired.map((s) => s.name).join(", ")}). Provide them below to continue.`
-              : "Change plan ready for your review. Approve, edit, or revise before modifying code.",
+          tracker.emit(
+            "PREFLIGHT",
+            `Follow-up classified as "${intent}"${triage.source === "fallback" ? ` (fallback: ${triage.reason})` : triage.reason ? `: ${triage.reason}` : ""}.`,
           );
-          await flushAll("OK");
-          return { state };
         }
-        state.planApproved = true;
-      } else {
-        emit("PLAN", "Applying approved follow-up plan...");
+      }
+      const looksDestructive = destructiveJudgement
+        ? destructiveJudgement.isDestructive
+        : detectDestructiveIntent(cleanFollowUp).isDestructive;
+      if (intent === "edit" && looksDestructive && !state.confirmDestructive) {
+        tracker.emit("PREFLIGHT", "Destructive request: handling it as a planned feature with confirmation.");
+        intent = "feature";
       }
 
-      const activeSpec =
-        state.appSpec ??
-        AppSpecSchema.parse({
-          appName: "next-amber-app",
-          summary: cleanFollowUp,
-          routes: ["/"],
-        });
-      const updatedIterEnvManifest = buildEnvManifestPrompt(state.envKeys, activeSpec.envSpecs);
-
-      const failedIterPackages = await this.provisionWorkspaceResources({
-        sandbox,
-        state,
-        appSpec: activeSpec,
-        templateDependencies: templateCtx.dependencies,
-        effectiveEnv: {},
-        confirmDestructive: params.confirmDestructive,
-        emit,
-        phase: "GENERATE_CODE",
-        signal: params.signal,
+      if (intent === "ask") {
+        turnMode = "ask";
+        return await this.answerQuestion(turn);
+      }
+      if (intent === "edit") {
+        turnMode = "edit";
+        const edited = await this.applyEdit(turn);
+        if (edited !== "escalate") return edited;
+        turnMode = "iterate";
+      }
+      const featured = await this.applyFeature(turn, {
+        planApproved: params.planApproved,
+        clarificationAnswers: params.clarificationAnswers,
+        destructiveJudgement,
       });
-
-      if (params.supabaseToken && state.supabaseProjectId && activeSpec.sqlMigration.trim()) {
+      // An escalated edit stopped the preview, then the feature path paused before building:
+      // the workspace is back at the base checkpoint, so the old build can serve again.
+      if (mutationStarted && !featured.server && featured.state.phase !== "READY" && params.keepServerAlive !== false) {
         try {
-          await runSupabaseSql(params.supabaseToken, state.supabaseProjectId, activeSpec.sqlMigration, {
-            allowDestructive: params.confirmDestructive ?? state.confirmDestructive,
-          });
-          state.migrationApplied = true;
-        } catch (migErr) {
-          state.migrationApplied = false;
-          state.migrationError = redactConnectionSecrets(
-            migErr instanceof Error ? migErr.message : String(migErr),
-          );
+          const server = await sandbox.startServer();
+          state.previewUrl = server.previewUrl;
+          return { state, server };
+        } catch {
+          // The paused turn is still valid without a preview.
         }
       }
-
-      emit("GENERATE_CODE", `Applying follow-up edit: "${cleanFollowUp.slice(0, 80)}"...`);
-      const updatedFileTree = (await sandbox.listFiles()).join("\n");
-      const iterPkgWarning =
-        failedIterPackages.length > 0
-          ? `\n\n<package_install_warnings>\nThese planned packages failed to install and must NOT be imported unless fixed via \`installPackage\`:\n${failedIterPackages.map((p) => `- ${p}`).join("\n")}\n</package_install_warnings>`
-          : "";
-      const coderCodebaseContext = await buildCodebaseContext(sandbox, cleanFollowUp).catch(() => "");
-
-      await this.runToolLoop({
-        role: "coder",
-        phase: "GENERATE_CODE",
-        parentSpanId: getCurrentSpanId(),
-        state,
-        sandbox,
-        requireFileMutation: false,
-        deadlineMs: state.startedAt + this.config.maxWallTimeMs,
-        signal: params.signal,
-        uiPolicy,
-        onStreamChunk: params.onStreamChunk,
-        messages: [
-          {
-            role: "system",
-            content: buildCoderSystemPrompt({
-              agentsMd,
-              designSummary,
-              envManifest: updatedIterEnvManifest,
-              maxToolCallsPerPhase: this.config.maxToolCallsPerPhase,
-              appSpec: activeSpec,
-              mode: "iterate",
-            }),
-          },
-          {
-            role: "user",
-            content: `Follow-up Request: <user_prompt>\n${cleanFollowUp}\n</user_prompt>${params.clarificationAnswers ? `\nClarification Answers:\n${JSON.stringify(params.clarificationAnswers, null, 2)}` : ""}${memoryBlock}${coderCodebaseContext ? `\n\n${coderCodebaseContext}` : ""}${iterPkgWarning}\n\nApproved Updated AppSpec:\n${JSON.stringify(activeSpec, null, 2)}\n\nExisting Files:\n${updatedFileTree}`,
-          },
-        ],
-        onTool: (name) => emit("GENERATE_CODE", `Tool: ${name}`),
-      });
-      state.checkpoints.push(await sandbox.gitCheckpoint("chk-iterate"));
-
-      await this.runVerifyAndRepairLoop({
-        sandbox,
-        state,
-        appSpec: activeSpec,
-        agentsMd,
-        envManifest: updatedIterEnvManifest,
-        designSummary,
-        emit,
-        checkBudget,
-        allowDestructiveSql: params.confirmDestructive,
-        signal: params.signal,
-        uiPolicy,
-        onStreamChunk: params.onStreamChunk,
-      });
-
-      const latestCheckpoint = state.checkpoints[state.checkpoints.length - 1];
-      await captureSandboxSnapshot(state.id, sandbox, latestCheckpoint).catch(() => {});
-
-      const diffForTurn = await sandbox.gitDiff(baseCheckpoint, latestCheckpoint).catch(() => undefined);
-      const filesChanged =
-        diffForTurn?.files.map((f) => `${f.status}:${f.path}`).slice(0, 30) ?? [];
-
-      state.pendingFollowUpPrompt = undefined;
-      state.pendingFollowUpMode = undefined;
-      state.planApproved = true;
-      if (params.keepServerAlive !== false) {
-        server = await sandbox.startServer();
-        state.previewUrl = server.previewUrl;
-      }
-      state.finishedAt = Date.now();
-      await flushAll("OK");
-      appendConversationTurn(state, {
-        id: `turn-${(state.conversationTurns?.length ?? 0) + 1}`,
-        timestamp: new Date().toISOString(),
-        mode: "iterate",
-        prompt: cleanFollowUp,
-        summary: activeSpec.summary,
-        routes: activeSpec.routes,
-        filesChanged,
-        checkpoint: latestCheckpoint,
-        status: "READY",
-        creditsUsed: Math.round(((state.creditsUsed ?? 0) - creditsAtTurnStart) * 1000) / 1000,
-      });
-      emit("READY", `Follow-up verified and ready${state.previewUrl ? ` at ${state.previewUrl}` : ""}.`);
-      return { state, server };
+      return featured;
     } catch (err) {
-      state.error = redactConnectionSecrets(
-        err instanceof Error ? err.message : String(err),
-      );
+      state.error = redactConnectionSecrets(errorText(err));
+      let server: RunningServer | undefined;
+      if (mutationStarted) {
+        server = await this.restoreAfterFailedTurn(turn, { buildRan, schemaChanged });
+      }
       state.finishedAt = Date.now();
-      await flushAll("ERROR", state.error);
+      await tracker.flushAll("ERROR", state.error);
       appendConversationTurn(state, {
-        id: `turn-${(state.conversationTurns?.length ?? 0) + 1}`,
-        timestamp: new Date().toISOString(),
-        mode: "iterate",
+        mode: turnMode,
         prompt: cleanFollowUp,
-        summary: state.appSpec?.summary ?? `Failed: ${state.error.slice(0, 140)}`,
-        routes: state.appSpec?.routes ?? ["/"],
+        summary: `Failed: ${state.error.slice(0, 200)}${mutationStarted && baseCheckpoint ? " (workspace rolled back)" : ""}`,
+        routes: state.appSpec?.routes ?? DEFAULT_SPEC_ROUTES,
         filesChanged: [],
-        checkpoint: state.checkpoints[state.checkpoints.length - 1],
+        checkpoint: lastCheckpoint(state),
         status: "FAILED",
-        creditsUsed: Math.round(((state.creditsUsed ?? 0) - creditsAtTurnStart) * 1000) / 1000,
+        creditsUsed: roundCredits((state.creditsUsed ?? 0) - creditsAtStart),
+        designHash: lastAppliedDesignHash(state.conversationTurns),
       });
-      emit("FAILED", state.error);
-      if (server) await server.stop().catch(() => {});
-      return { state };
+      this.endFollowUpTurn(state);
+      tracker.emit("FAILED", state.error);
+      return server ? { state, server } : { state };
     }
   }
 
-  private async runVerifyAndRepairLoop(params: {
-    sandbox: SandboxInstance;
-    state: RunState;
-    appSpec: AppSpec;
-    agentsMd: string;
-    envManifest: string;
-    designSummary: string;
-    emit: (phase: RunPhase, msg: string) => void;
-    checkBudget: () => void;
-    allowDestructiveSql?: boolean;
-    signal?: AbortSignal;
-    uiPolicy?: UiGuardPolicy;
-    onStreamChunk?: (chunk: StreamChunkEvent) => void;
-  }): Promise<void> {
-    const { sandbox, state, appSpec, emit, checkBudget } = params;
-    let lastVerification: VerificationResult | undefined;
-    let bestGoodCheckpoint = state.checkpoints[state.checkpoints.length - 1] ?? state.checkpoints[0];
-    let bestGateRank = -1;
-    let bestErrorCount = Number.POSITIVE_INFINITY;
+  private endFollowUpTurn(state: RunState): void {
+    state.confirmDestructive = undefined;
+    state.turnRequirePlanApproval = undefined;
+    state.pendingFollowUpPrompt = undefined;
+    state.pendingFollowUpMode = undefined;
+  }
 
-    for (let attempt = 0; attempt <= this.config.maxRepairRetries; attempt++) {
-      checkBudget();
-      emit("GATE_CHECK", `Running Gate 0.5 + Gate 1 + Gate 2 (attempt ${attempt + 1})...`);
-      const gateStartMs = Date.now();
-      lastVerification = await verifySandbox(sandbox, appSpec.routes, {
-        allowDestructiveSql: params.allowDestructiveSql ?? state.confirmDestructive,
-        apiRoutes: appSpec.apiRoutes,
-        signal: params.signal,
-        uiPolicy: params.uiPolicy,
-      });
+  /** H4: back to the turn's base checkpoint, rebuild `.next` if a build ran, restart the preview. */
+  private async restoreAfterFailedTurn(
+    turn: FollowUpTurn,
+    info: { buildRan: boolean; schemaChanged: boolean },
+  ): Promise<RunningServer | undefined> {
+    const { state, sandbox, tracker } = turn;
+    if (!turn.baseCheckpoint) return undefined;
+    try {
+      await sandbox.gitRollback(turn.baseCheckpoint);
+      state.checkpoints.push(turn.baseCheckpoint);
+      tracker.emit("REPAIR", `Rolled the workspace back to ${turn.baseCheckpoint.slice(0, 7)} (start of this turn).`);
+    } catch (rbErr) {
+      tracker.emit("REPAIR", `Rollback to the turn's base checkpoint failed: ${errorText(rbErr).slice(0, 200)}`);
+      return undefined;
+    }
+    if (turn.signal?.aborted) return undefined;
+    if (info.schemaChanged) {
+      await sandbox
+        .execArgv(["npx", "prisma", "generate"], { timeoutMs: 60_000 })
+        .catch(() => undefined);
+    }
+    if (info.buildRan) {
+      const rebuild = await sandbox
+        .execArgv(["./node_modules/.bin/next", "build"], {
+          timeoutMs: 180_000,
+          env: { NEXT_AMBER_SKIP_BUILD_TYPECHECK: "1" },
+        })
+        .catch(() => undefined);
+      if (!rebuild || rebuild.exitCode !== 0) {
+        tracker.emit("REPAIR", "Rebuilding the restored workspace failed; the preview was not restarted.");
+        return undefined;
+      }
+    }
+    if (turn.keepServerAlive === false) return undefined;
+    try {
+      const server = await sandbox.startServer();
+      state.previewUrl = server.previewUrl;
+      return server;
+    } catch (err) {
+      tracker.emit("REPAIR", `Preview restart failed: ${errorText(err).slice(0, 200)}`);
+      return undefined;
+    }
+  }
 
-      const gateCredits = lastVerification.usedPlaywright
-        ? await this.trackCredits(state, { kind: "PLAYWRIGHT_RUN" })
-        : 0;
-      await this.recordSpan(state, {
-        kind: "GATE",
-        name: `gate:attempt-${attempt + 1}`,
-        phase: "GATE_CHECK",
-        status: lastVerification.passed ? "OK" : "ERROR",
-        credits: gateCredits,
-        durationMs: lastVerification.durationMs,
-        startedAtMs: gateStartMs,
-        error: lastVerification.passed ? undefined : lastVerification.logs.slice(0, 400),
-        attributes: {
-          attempt: attempt + 1,
-          failedGate: lastVerification.failedGate,
-          usedPlaywright: Boolean(lastVerification.usedPlaywright),
+  private async finishFollowUpTurn(
+    turn: FollowUpTurn,
+    params: {
+      mode: TurnMode;
+      summaryFallback: string;
+      finalMessage?: string;
+      routes: string[];
+      designHash?: string;
+      startServer: boolean;
+    },
+  ): Promise<{ state: RunState; server?: RunningServer }> {
+    const { state, sandbox, tracker } = turn;
+    const latest = lastCheckpoint(state);
+    await this.snapshot(state, sandbox, latest);
+    const diff = await sandbox.gitDiff(turn.baseCheckpoint, latest).catch(() => undefined);
+    const filesChanged = diff?.files.map((f) => `${f.status}:${f.path}`).slice(0, 30) ?? [];
+
+    let server: RunningServer | undefined;
+    if (params.startServer && turn.keepServerAlive !== false) {
+      server = await sandbox.startServer();
+      state.previewUrl = server.previewUrl;
+    }
+    state.planApproved = true;
+    state.finishedAt = Date.now();
+    await tracker.flushAll("OK");
+    appendConversationTurn(state, {
+      mode: params.mode,
+      prompt: turn.prompt,
+      summary: buildTurnSummary({
+        files: diff?.files,
+        finalMessage: params.finalMessage,
+        fallback: params.summaryFallback,
+      }),
+      routes: params.routes,
+      filesChanged,
+      checkpoint: latest,
+      status: "READY",
+      creditsUsed: roundCredits((state.creditsUsed ?? 0) - turn.creditsAtStart),
+      designHash: params.designHash,
+    });
+    this.endFollowUpTurn(state);
+    tracker.emit(
+      "READY",
+      `${params.mode === "edit" ? "Edit" : "Follow-up"} verified and ready${state.previewUrl ? ` at ${state.previewUrl}` : ""}.`,
+    );
+    return server ? { state, server } : { state };
+  }
+
+  /** MD1 "ask": bounded read-only loop; no writes, no checkpoint, no gates, onBeforeMutation not called. */
+  private async answerQuestion(turn: FollowUpTurn): Promise<{ state: RunState; server?: RunningServer }> {
+    const { state, sandbox, tracker } = turn;
+    tracker.emit("PLAN", "Answering from the codebase (read-only)...");
+    const templateCtx = loadTemplateContext();
+    const agentsMd = await sandbox.readFile("AGENTS.md").catch(() => templateCtx.agentsMd);
+    const files = toModelFileList(await sandbox.listFiles().catch(() => [] as string[]));
+    const context = await turn.codebaseContext();
+    const loop = await runToolLoop({
+      router: this.router,
+      telemetry: this.telemetry,
+      role: "coder",
+      usageKind: "LLM_CODER",
+      spanPrefix: "ask",
+      phase: "PLAN",
+      parentSpanId: tracker.spanId(),
+      state,
+      sandbox,
+      tools: READ_ONLY_TOOLS,
+      maxSteps: this.config.maxAskSteps,
+      maxLoopContextChars: this.config.maxLoopContextChars,
+      deadlineMs: Math.min(Date.now() + this.config.phaseBudgetsMs.askMs, turn.hardDeadlineMs),
+      hardDeadlineMs: turn.hardDeadlineMs,
+      mutation: "none",
+      forceAnswerOnLastStep: true,
+      signal: turn.signal,
+      onStreamChunk: turn.onStreamChunk,
+      onTool: (name) => tracker.emit("PLAN", `Read tool: ${name}`),
+      messages: [
+        { role: "system", content: buildAskSystemPrompt(agentsMd) },
+        {
+          role: "user",
+          content: `Question: <user_prompt>\n${turn.prompt}\n</user_prompt>${turn.memoryBlock}${context ? `\n\n${context}` : ""}\n\nFiles:\n${files.join("\n")}`,
         },
-      });
+      ],
+    });
+    const answer = loop.finalMessage || "I could not find an answer in the codebase.";
+    state.finishedAt = Date.now();
+    await tracker.flushAll("OK");
+    appendConversationTurn(state, {
+      mode: "ask",
+      prompt: turn.prompt,
+      summary: answer.replace(/\s+/g, " ").slice(0, 200),
+      routes: state.appSpec?.routes ?? DEFAULT_SPEC_ROUTES,
+      filesChanged: [],
+      checkpoint: turn.baseCheckpoint,
+      status: "READY",
+      creditsUsed: roundCredits((state.creditsUsed ?? 0) - turn.creditsAtStart),
+      answer,
+      designHash: lastAppliedDesignHash(state.conversationTurns),
+    });
+    this.endFollowUpTurn(state);
+    tracker.emit("READY", "Answered your question.");
+    return { state };
+  }
 
-      if (lastVerification.passed) {
-        emit("GATE_CHECK", "All verification gates passed!");
-        return;
+  /**
+   * MD1 "edit": no clarifier, no planner, AppSpec unchanged. Returns "escalate" (after
+   * rolling back) when the diff touches the Prisma schema or SQL, which need the feature path.
+   */
+  private async applyEdit(
+    turn: FollowUpTurn,
+  ): Promise<{ state: RunState; server?: RunningServer } | "escalate"> {
+    const { state, sandbox, tracker } = turn;
+    const spec =
+      state.appSpec ??
+      AppSpecSchema.parse({ appName: "next-amber-app", summary: turn.prompt, routes: DEFAULT_SPEC_ROUTES });
+    tracker.emit("GENERATE_CODE", `Applying small edit: "${turn.prompt.slice(0, 80)}"...`);
+    await turn.beginMutation();
+
+    const templateCtx = loadTemplateContext();
+    const agentsMd = await sandbox.readFile("AGENTS.md").catch(() => templateCtx.agentsMd);
+    const uiPolicy = detectUiPolicyFromContext({
+      prompt: `${state.prompt} ${turn.prompt}`,
+      clarificationAnswers: state.clarificationAnswers,
+      design: state.design,
+    });
+    const designSummary = buildDesignPromptSummary(state.design, uiPolicy);
+    const envManifest = buildEnvManifestPrompt(state.envKeys, spec.envSpecs);
+    const files = toModelFileList(await sandbox.listFiles());
+    const context = await turn.codebaseContext();
+
+    const changed = new Set<string>();
+    const loop = await runToolLoop({
+      router: this.router,
+      telemetry: this.telemetry,
+      role: "coder",
+      usageKind: "LLM_CODER",
+      spanPrefix: "edit",
+      phase: "GENERATE_CODE",
+      parentSpanId: tracker.spanId(),
+      state,
+      sandbox,
+      maxSteps: this.config.maxStepsPerPhase,
+      maxLoopContextChars: this.config.maxLoopContextChars,
+      deadlineMs: Math.min(Date.now() + this.config.phaseBudgetsMs.generateMs, turn.hardDeadlineMs),
+      hardDeadlineMs: turn.hardDeadlineMs,
+      mutation: "require",
+      signal: turn.signal,
+      uiPolicy,
+      onStreamChunk: turn.onStreamChunk,
+      onTool: (name) => tracker.emit("GENERATE_CODE", `Tool: ${name}`),
+      messages: [
+        {
+          role: "system",
+          content: buildCoderSystemPrompt({
+            agentsMd,
+            designSummary,
+            envManifest,
+            maxToolCallsPerPhase: this.config.maxStepsPerPhase,
+            appSpec: spec,
+            mode: "edit",
+          }),
+        },
+        {
+          role: "user",
+          content: `Change Request: <user_prompt>\n${turn.prompt}\n</user_prompt>${turn.memoryBlock}${context ? `\n\n${context}` : ""}\n\nExisting Files:\n${files.join("\n")}`,
+        },
+      ],
+    });
+    for (const p of loop.changedPaths) changed.add(p);
+
+    const checkpoint = await sandbox.gitCheckpoint("chk-edit");
+    state.checkpoints.push(checkpoint);
+    const diff = await sandbox.gitDiff(turn.baseCheckpoint, checkpoint).catch(() => undefined);
+    for (const p of diffPaths(diff?.files)) changed.add(p);
+
+    if (needsFeatureProvisioning([...changed])) {
+      if (turn.baseCheckpoint) {
+        await sandbox.gitRollback(turn.baseCheckpoint);
+        state.checkpoints.push(turn.baseCheckpoint);
       }
-
-      if (attempt === this.config.maxRepairRetries) {
-        throw new Error(
-          `Max repair retries (${this.config.maxRepairRetries}) exhausted:\n${lastVerification.logs.slice(0, 600)}`,
-        );
-      }
-
-      emit("REPAIR", `Compacting ${lastVerification.failedGate} failure via triage...`);
-      const triageStartMs = Date.now();
-      const triageOut = await compactVerificationError(
-        this.router,
-        attempt + 1,
-        lastVerification,
-        params.signal,
+      tracker.emit(
+        "PLAN",
+        "The edit changes the database schema or SQL; rolled it back and re-running it as a planned feature.",
       );
-      if (triageOut.usage && triageOut.usage.totalTokens > 0) {
-        const triageCredits = await this.trackCredits(state, {
-          kind: "LLM_TRIAGE",
-          provider: triageOut.usage.provider,
-          model: triageOut.usage.model,
-          promptTokens: triageOut.usage.promptTokens,
-          completionTokens: triageOut.usage.completionTokens,
-          totalTokens: triageOut.usage.totalTokens,
-        });
-        await this.recordSpan(state, {
-          kind: "LLM_CALL",
-          name: "repair:triage",
-          phase: "REPAIR",
-          provider: triageOut.usage.provider,
-          model: triageOut.usage.model,
-          promptTokens: triageOut.usage.promptTokens,
-          completionTokens: triageOut.usage.completionTokens,
-          totalTokens: triageOut.usage.totalTokens,
-          credits: triageCredits,
-          durationMs: Date.now() - triageStartMs,
-          startedAtMs: triageStartMs,
-          attributes: triageOut.telemetry
-            ? this.buildLlmSpanAttributes({
-                runId: state.id,
-                role: "triage",
-                messages: triageOut.telemetry.messages,
-                responseText: triageOut.telemetry.responseText,
-                ttftMs: triageOut.telemetry.ttftMs,
-                attempts: triageOut.telemetry.attempts,
-              })
-            : undefined,
-        });
+      return "escalate";
+    }
+
+    turn.markBuild();
+    await runVerifyAndRepairLoop({
+      router: this.router,
+      telemetry: this.telemetry,
+      config: this.config,
+      state,
+      sandbox,
+      appSpec: spec,
+      agentsMd,
+      envManifest,
+      designSummary,
+      emit: tracker.emit,
+      checkBudget: turn.checkBudget,
+      hardDeadlineMs: turn.hardDeadlineMs,
+      allowDestructiveSql: () =>
+        destructiveSqlAllowed(sandbox, state.confirmDestructive, turn.baseCheckpoint, lastCheckpoint(state)),
+      signal: turn.signal,
+      uiPolicy,
+      onStreamChunk: turn.onStreamChunk,
+      skipRuntime: () => !touchesRuntimeSurface([...changed]),
+      onFilesChanged: (paths) => {
+        for (const p of paths) changed.add(p);
+      },
+    });
+
+    if (needsFeatureProvisioning([...changed])) {
+      // A repair touched the schema/SQL: never leave the database out of step.
+      throw new Error("A repair changed the database schema or SQL during a small edit; send it as a feature request.");
+    }
+
+    return this.finishFollowUpTurn(turn, {
+      mode: "edit",
+      summaryFallback: `Edit: ${turn.prompt.slice(0, 160)}`,
+      finalMessage: loop.finalMessage,
+      routes: spec.routes,
+      designHash: lastAppliedDesignHash(state.conversationTurns),
+      startServer: true,
+    });
+  }
+
+  /** MD1 "feature": today's full path with merged specs, numbered migrations and confirmations. */
+  private async applyFeature(
+    turn: FollowUpTurn,
+    params: {
+      planApproved?: boolean;
+      clarificationAnswers?: Record<string, string>;
+      destructiveJudgement?: { isDestructive: boolean; reason?: string };
+    },
+  ): Promise<{ state: RunState; server?: RunningServer }> {
+    const { state, sandbox, tracker } = turn;
+    const { emit, flushAll } = tracker;
+    const templateCtx = loadTemplateContext();
+    const agentsMd = await sandbox.readFile("AGENTS.md").catch(() => templateCtx.agentsMd);
+    const uiPolicy = detectUiPolicyFromContext({
+      prompt: `${state.prompt} ${turn.prompt}`,
+      clarificationAnswers: state.clarificationAnswers,
+      design: state.design,
+    });
+    const designSummary = buildDesignPromptSummary(state.design, uiPolicy);
+    const hasDatabase = Boolean(
+      state.supabaseProjectId ||
+        state.envKeys.includes("DATABASE_URL") ||
+        state.envKeys.includes("NEXT_PUBLIC_SUPABASE_URL"),
+    );
+    const answersBlock = params.clarificationAnswers
+      ? `\nUser Clarification Answers:\n${JSON.stringify(params.clarificationAnswers, null, 2)}`
+      : "";
+
+    if (!(params.planApproved && state.appSpec)) {
+      emit("PREFLIGHT", "Analyzing follow-up request safety & clarifying questions...");
+      const preflightStart = Date.now();
+      const preflight = await analyzePreflight({
+        prompt: turn.prompt,
+        envKeys: state.envKeys,
+        hasSupabase: Boolean(state.supabaseProjectId),
+        hasDbConnectionCredentials: true,
+        supabaseProjectName: state.supabaseProjectName,
+        clarificationAnswers: params.clarificationAnswers,
+        confirmDestructive: state.confirmDestructive,
+        interactiveMode: turn.interactiveMode,
+        isFollowUp: true,
+        hasUserProvidedSiteName: true,
+        hasUserProvidedDesign: false,
+        hasAssets: state.assets.length > 0,
+        destructiveJudgement: params.destructiveJudgement,
+        existingAppSpec: state.appSpec
+          ? {
+              appName: state.appSpec.appName,
+              summary: state.appSpec.summary,
+              routes: state.appSpec.routes,
+              dbTables: state.appSpec.dbTables,
+            }
+          : undefined,
+        router: this.router,
+        signal: turn.signal,
+      });
+      this.recordPreflight(state, preflight, "iterate:triage", preflightStart, tracker.spanId());
+
+      if (preflight.status === "NEEDS_CONFIRMATION") {
+        state.pendingConfirmation = preflight.confirmation;
+        emit("AWAITING_CONFIRMATION", preflight.confirmation.reason);
+        await flushAll("OK");
+        return { state };
       }
-
-      const compacted = triageOut.compacted;
-      const prevAttempt = state.attempts[state.attempts.length - 1];
-      state.attempts.push(compacted);
-
-      const currentRank = getGateRank(compacted.failedGate);
-      const isProgress =
-        currentRank > bestGateRank ||
-        (currentRank === bestGateRank && compacted.errorCount <= bestErrorCount);
-      const isRegression =
-        bestGateRank >= 0 &&
-        (currentRank < bestGateRank ||
-          (currentRank === bestGateRank && compacted.errorCount > bestErrorCount));
-
-      if (isProgress) {
-        bestGateRank = currentRank;
-        bestErrorCount = compacted.errorCount;
-        bestGoodCheckpoint = state.checkpoints[state.checkpoints.length - 1] ?? bestGoodCheckpoint;
-      } else if (isRegression && bestGoodCheckpoint) {
+      if (preflight.status === "NEEDS_CLARIFICATION") {
+        state.clarifyingQuestions = preflight.questions;
         emit(
-          "REPAIR",
-          `Regression detected (gate=${compacted.failedGate}, ${compacted.errorCount} vs best ${bestErrorCount} errors). Rolling back to ${bestGoodCheckpoint.slice(0, 7)}...`,
+          "AWAITING_CLARIFICATION",
+          `Waiting for your answers on ${preflight.questions.length} follow-up question(s).`,
         );
-        const rbStart = Date.now();
-        await sandbox.gitRollback(bestGoodCheckpoint);
-        await this.recordSpan(state, {
-          kind: "ROLLBACK",
-          name: `rollback:${bestGoodCheckpoint.slice(0, 7)}`,
-          phase: "REPAIR",
-          durationMs: Date.now() - rbStart,
-          startedAtMs: rbStart,
-          attributes: {
-            toCheckpoint: bestGoodCheckpoint,
-            errorCount: compacted.errorCount,
-            bestErrorCount,
-          },
-        });
+        await flushAll("OK");
+        return { state };
       }
 
-      let repeatedHashHint = "";
-      if (prevAttempt && compacted.errorHash === prevAttempt.errorHash) {
-        emit(
-          "REPAIR",
-          "Identical error hash repeated; injecting alternative strategy + doc lookup hint.",
-        );
-        repeatedHashHint =
-          "\nIMPORTANT: The previous repair attempt produced the EXACT SAME error. Call readFile on the target file(s) and listDocs before patching, and try a different fix strategy.";
-      }
-
-      await this.runToolLoop({
-        role: "fixer",
-        phase: "REPAIR",
+      turn.checkBudget();
+      emit("PLAN", `Planning follow-up changes for "${turn.prompt.slice(0, 80)}"...`);
+      const context = await turn.codebaseContext();
+      const files = toModelFileList(await sandbox.listFiles());
+      const plannedIter = await this.runPlanner({
         state,
-        sandbox,
-        requireFileMutation: false,
-        deadlineMs: state.startedAt + this.config.maxWallTimeMs,
-        signal: params.signal,
-        uiPolicy: params.uiPolicy,
-        onStreamChunk: params.onStreamChunk,
+        spanName: "iterate:planner",
+        parentSpanId: tracker.spanId(),
+        hardDeadlineMs: turn.hardDeadlineMs,
+        signal: turn.signal,
+        onStreamChunk: turn.onStreamChunk,
         messages: [
           {
             role: "system",
-            content: buildFixerSystemPrompt({
-              agentsMd: params.agentsMd,
-              designSummary: params.designSummary,
-              envManifest: params.envManifest,
-            }),
+            content: `${buildPlannerArchitectureContract(hasDatabase, templateCtx.agentsMd, templateCtx.dependencies)}\n\n${PLANNER_FOLLOW_UP_RULES}`,
           },
           {
             role: "user",
-            content: `Compacted Failure:\n${JSON.stringify(compacted, null, 2)}\n\nAppSpec Routes: ${appSpec.routes.join(", ")}${repeatedHashHint}`,
+            content: `Follow-up Request: <user_prompt>\n${turn.prompt}\n</user_prompt>${answersBlock}${turn.memoryBlock}${context ? `\n\n${context}` : ""}\n\nCurrent AppSpec:\n${JSON.stringify(state.appSpec, null, 2)}\n\nExisting Files:\n${files.join("\n")}\n\n${designSummary}\n\n${buildEnvManifestPrompt(state.envKeys)}`,
           },
         ],
-        onTool: (name) => emit("REPAIR", `Repair tool: ${name}`),
       });
+      const merged = mergeAppSpec(state.appSpec, plannedIter.appSpec);
+      state.appSpec = merged;
+      state.planApproved = false;
+      emit("PLAN", `Planned update "${merged.appName}" via ${plannedIter.provider}/${plannedIter.model}`);
 
-      const repairCheckpoint = await sandbox.gitCheckpoint(`chk-repair-${attempt + 1}`);
-      state.checkpoints.push(repairCheckpoint);
+      const unconfigured = getUnconfiguredRequiredEnvSpecs(merged.envSpecs, state.envKeys);
+      const reviewThisTurn = state.turnRequirePlanApproval ?? state.requirePlanApproval;
+      if (reviewThisTurn || (turn.interactiveMode && unconfigured.length > 0)) {
+        emit(
+          "AWAITING_PLAN_APPROVAL",
+          unconfigured.length > 0 && !reviewThisTurn
+            ? `Change plan requires environment variable(s) (${unconfigured.map((s) => s.name).join(", ")}). Provide them below to continue.`
+            : "Change plan ready for your review. Approve, edit, or revise before modifying code.",
+        );
+        await flushAll("OK");
+        return { state };
+      }
+      state.planApproved = true;
+    } else {
+      emit("PLAN", "Applying approved follow-up plan...");
     }
-  }
 
-  private async runToolLoop(params: {
-    role: "coder" | "fixer";
-    phase: RunPhase;
-    parentSpanId?: string;
-    state: RunState;
-    sandbox: SandboxInstance;
-    messages: ChatMessage[];
-    deadlineMs: number;
-    requireFileMutation?: boolean;
-    signal?: AbortSignal;
-    uiPolicy?: UiGuardPolicy;
-    onTool?: (name: string) => void;
-    onStreamChunk?: (chunk: StreamChunkEvent) => void;
-  }): Promise<{ hitToolCap: boolean; mutatedFiles: boolean }> {
-    let history = [...params.messages];
-    let hitToolCap = false;
-    let mutatedFiles = false;
-    let nudgedForEmptyExit = false;
+    const activeSpec = finalizeSpec(
+      AppSpecSchema.parse(
+        state.appSpec ?? { appName: "next-amber-app", summary: turn.prompt, routes: DEFAULT_SPEC_ROUTES },
+      ),
+    );
+    state.appSpec = activeSpec;
+    state.planApproved = true;
 
-    for (let step = 0; step < this.config.maxToolCallsPerPhase; step++) {
-      if (params.signal?.aborted) {
-        throw new Error("Run cancelled by user.");
+    // S10 / MD6 + C1: typed confirmation for risky SQL and unrequested model removals, whatever the review mode.
+    if (!state.confirmDestructive) {
+      const pendingSql = buildDestructiveSqlConfirmation(
+        activeSpec.sqlMigration,
+        "The planned SQL migration contains destructive or non-allowlisted statements.",
+      );
+      if (pendingSql) {
+        state.pendingConfirmation = pendingSql;
+        emit("AWAITING_CONFIRMATION", pendingSql.reason);
+        await flushAll("OK");
+        return { state };
       }
-      if (Date.now() > params.deadlineMs) {
-        throw new Error(`Wall-time budget exceeded (${this.config.maxWallTimeMs}ms)`);
+      if (activeSpec.prismaSchema.trim()) {
+        const currentSchema = await sandbox.readFile("prisma/schema.prisma").catch(() => "");
+        const requestText = [
+          turn.prompt,
+          ...Object.values(state.clarificationAnswers ?? {}),
+        ].join("\n");
+        const unrequested = diffPrismaModels(currentSchema, activeSpec.prismaSchema).removed.filter(
+          (m) => !promptRequestsModelRemoval(requestText, m),
+        );
+        if (unrequested.length > 0) {
+          const confirmation = buildModelRemovalConfirmation(unrequested);
+          state.pendingConfirmation = confirmation;
+          emit("AWAITING_CONFIRMATION", confirmation.reason);
+          await flushAll("OK");
+          return { state };
+        }
       }
+    }
 
-      history = compactLoopHistory(history, this.config.maxLoopContextChars);
+    await turn.beginMutation();
+    const envManifest = buildEnvManifestPrompt(state.envKeys, activeSpec.envSpecs);
+    const currentDesignHash = designHash(state.design);
+    const provisioned = await this.provisionWorkspace({
+      sandbox,
+      state,
+      appSpec: activeSpec,
+      effectiveEnv: turn.runtimeEnv ?? {},
+      emit,
+      phase: "GENERATE_CODE",
+      // H5: only when the design changed since the last turn that applied one.
+      writeDesign: currentDesignHash !== lastAppliedDesignHash(state.conversationTurns),
+      migrationSlug: turn.prompt,
+      signal: turn.signal,
+    });
+    if (provisioned.schemaChanged) turn.markSchemaChanged();
 
-      const llmStartMs = Date.now();
-      let res;
+    const migration = provisioned.migration;
+    if (migration && !migration.duplicate && turn.supabaseToken && state.supabaseProjectId) {
       try {
-        res = await this.router.chatCompletion({
-          role: params.role,
-          messages: history,
-          tools: CODING_TOOLS,
-          signal: params.signal,
-          onToken: (chunk) =>
-            this.emitStreamChunk(
-              params.state,
-              params.phase,
-              params.role,
-              chunk,
-              params.onStreamChunk,
-            ),
+        await runSupabaseSql(turn.supabaseToken, state.supabaseProjectId, migration.sql, {
+          allowDestructive: state.confirmDestructive,
         });
-      } catch (err) {
-        const failedAttempts = (err as { routerAttempts?: RouterAttemptRecord[] }).routerAttempts;
-        await this.recordSpan(params.state, {
-          parentSpanId: params.parentSpanId,
-          kind: "LLM_CALL",
-          name: `${params.role}:step-${step + 1}`,
-          phase: params.phase,
-          status: "ERROR",
-          durationMs: Date.now() - llmStartMs,
-          startedAtMs: llmStartMs,
-          error: err instanceof Error ? err.message : String(err),
-          attributes: this.buildLlmSpanAttributes({
-            runId: params.state.id,
-            role: params.role,
-            messages: history,
-            attempts: failedAttempts,
+        state.migrationApplied = true;
+        emit("GENERATE_CODE", `Applied SQL migration ${migration.path}.`);
+      } catch (migErr) {
+        state.migrationApplied = false;
+        state.migrationError = redactConnectionSecrets(errorText(migErr));
+        emit("GENERATE_CODE", `Migration warning: ${state.migrationError}`);
+      }
+    }
+
+    turn.checkBudget();
+    emit("GENERATE_CODE", `Applying follow-up edit: "${turn.prompt.slice(0, 80)}"...`);
+    const files = toModelFileList(await sandbox.listFiles());
+    const pkgWarning =
+      provisioned.failedPackages.length > 0
+        ? `\n\n<package_install_warnings>\nThese planned packages failed to install and must NOT be imported unless fixed via \`installPackage\`:\n${provisioned.failedPackages.map((p) => `- ${p}`).join("\n")}\n</package_install_warnings>`
+        : "";
+    const context = await turn.codebaseContext();
+    const loop = await runToolLoop({
+      router: this.router,
+      telemetry: this.telemetry,
+      role: "coder",
+      usageKind: "LLM_CODER",
+      spanPrefix: "coder",
+      phase: "GENERATE_CODE",
+      parentSpanId: tracker.spanId(),
+      state,
+      sandbox,
+      maxSteps: this.config.maxStepsPerPhase,
+      maxLoopContextChars: this.config.maxLoopContextChars,
+      deadlineMs: Math.min(Date.now() + this.config.phaseBudgetsMs.generateMs, turn.hardDeadlineMs),
+      hardDeadlineMs: turn.hardDeadlineMs,
+      mutation: "none",
+      signal: turn.signal,
+      uiPolicy,
+      onStreamChunk: turn.onStreamChunk,
+      onTool: (name) => emit("GENERATE_CODE", `Tool: ${name}`),
+      messages: [
+        {
+          role: "system",
+          content: buildCoderSystemPrompt({
+            agentsMd,
+            designSummary,
+            envManifest,
+            maxToolCallsPerPhase: this.config.maxStepsPerPhase,
+            appSpec: activeSpec,
+            mode: "iterate",
           }),
-        });
-        throw err;
-      }
+        },
+        {
+          role: "user",
+          content: `Follow-up Request: <user_prompt>\n${turn.prompt}\n</user_prompt>${answersBlock}${turn.memoryBlock}${context ? `\n\n${context}` : ""}${pkgWarning}\n\nApproved Updated AppSpec:\n${JSON.stringify(activeSpec, null, 2)}\n\nExisting Files:\n${files.join("\n")}`,
+        },
+      ],
+    });
+    state.checkpoints.push(await sandbox.gitCheckpoint("chk-iterate"));
 
-      const credits = await this.trackCredits(params.state, {
-        kind: params.role === "coder" ? "LLM_CODER" : "LLM_FIXER",
-        provider: res.provider,
-        model: res.model,
-        promptTokens: res.usage?.promptTokens ?? 0,
-        completionTokens: res.usage?.completionTokens ?? 0,
-        totalTokens: res.usage?.totalTokens ?? 0,
-      });
-      await this.recordSpan(params.state, {
-        parentSpanId: params.parentSpanId,
-        kind: "LLM_CALL",
-        name: `${params.role}:step-${step + 1}`,
-        phase: params.phase,
-        provider: res.provider,
-        model: res.model,
-        promptTokens: res.usage?.promptTokens ?? 0,
-        completionTokens: res.usage?.completionTokens ?? 0,
-        totalTokens: res.usage?.totalTokens ?? 0,
-        credits,
-        durationMs: Date.now() - llmStartMs,
-        startedAtMs: llmStartMs,
-        attributes: this.buildLlmSpanAttributes({
-          runId: params.state.id,
-          role: params.role,
-          messages: history,
-          responseText: res.message.content,
-          toolCalls: res.message.tool_calls,
-          ttftMs: res.ttftMs,
-          attempts: res.attempts,
-        }),
-      });
+    turn.markBuild();
+    await runVerifyAndRepairLoop({
+      router: this.router,
+      telemetry: this.telemetry,
+      config: this.config,
+      state,
+      sandbox,
+      appSpec: activeSpec,
+      agentsMd,
+      envManifest,
+      designSummary,
+      emit,
+      checkBudget: turn.checkBudget,
+      hardDeadlineMs: turn.hardDeadlineMs,
+      allowDestructiveSql: () =>
+        destructiveSqlAllowed(sandbox, state.confirmDestructive, turn.baseCheckpoint, lastCheckpoint(state)),
+      signal: turn.signal,
+      uiPolicy,
+      onStreamChunk: turn.onStreamChunk,
+    });
 
-      history.push(res.message);
-
-      const calls = res.message.tool_calls;
-      if (!calls || calls.length === 0) {
-        if (params.requireFileMutation && !mutatedFiles) {
-          if (!nudgedForEmptyExit) {
-            nudgedForEmptyExit = true;
-            history.push({
-              role: "user",
-              content:
-                "You have not written or modified any files yet. Use `writeFile` to implement the planned pages and API routes before concluding.",
-            });
-            continue;
-          }
-          throw new Error("Coder agent finished without creating or modifying any files.");
-        }
-        return { hitToolCap: false, mutatedFiles };
-      }
-
-      for (const call of calls) {
-        params.onTool?.(call.function.name);
-        const toolStartMs = Date.now();
-        const output = await executeCodingTool(
-          params.sandbox,
-          call.function.name,
-          call.function.arguments,
-          params.signal,
-          params.uiPolicy,
-        );
-        const toolFailed = /^error:/i.test(output);
-        if (
-          !toolFailed &&
-          (call.function.name === "writeFile" ||
-            call.function.name === "applyPatch" ||
-            call.function.name === "deleteFile")
-        ) {
-          mutatedFiles = true;
-        }
-        const boundedArgs = truncateBoundedText(
-          redactTelemetryText(call.function.arguments ?? ""),
-          24_000,
-        );
-        const boundedOut = truncateBoundedText(redactTelemetryText(output), 16_000);
-        await this.recordSpan(params.state, {
-          parentSpanId: params.parentSpanId,
-          kind: "TOOL_CALL",
-          name: call.function.name,
-          phase: params.phase,
-          status: toolFailed ? "ERROR" : "OK",
-          durationMs: Date.now() - toolStartMs,
-          startedAtMs: toolStartMs,
-          error: toolFailed ? output.slice(0, 300) : undefined,
-          attributes: {
-            toolArgs: boundedArgs.text,
-            argsTruncated: boundedArgs.truncated,
-            toolOutput: boundedOut.text,
-            outputTruncated: boundedOut.truncated,
-          },
-        });
-        history.push({
-          role: "tool",
-          tool_call_id: call.id,
-          content: output,
-        });
-      }
-
-      if (step === this.config.maxToolCallsPerPhase - 1) {
-        hitToolCap = true;
-      }
-    }
-
-    if (params.requireFileMutation && !mutatedFiles) {
-      throw new Error("Coder agent hit tool call cap without creating any files.");
-    }
-
-    return { hitToolCap, mutatedFiles };
+    return this.finishFollowUpTurn(turn, {
+      mode: "iterate",
+      summaryFallback: activeSpec.summary,
+      finalMessage: loop.finalMessage,
+      routes: activeSpec.routes,
+      designHash: currentDesignHash,
+      startServer: true,
+    });
   }
 }
+
+export { GateInfrastructureError, RepairExhaustedError } from "./repair-loop";

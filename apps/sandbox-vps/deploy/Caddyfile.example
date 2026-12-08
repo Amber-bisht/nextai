@@ -1,0 +1,40 @@
+# Example Caddy config for the next-amber VPS agent.
+#
+# Caddy terminates TLS for:
+#   - the agent API host (FIRECRACKER_VPS_URL on the API side), e.g. https://vps.example.com
+#   - every preview host, e.g. https://run-<uuid>.preview.example.com
+# and forwards both to the agent, which listens on loopback only:
+#   VPS_AGENT_HOST=127.0.0.1  VPS_AGENT_PORT=8443  PREVIEW_DOMAIN=preview.example.com
+# The agent routes a request by its Host header: <runId>.<PREVIEW_DOMAIN> is streamed to that
+# VM's app port; every other host serves the /vms API (bearer SANDBOX_VPS_SECRET).
+#
+# Wildcard certificates need the ACME DNS challenge, so build Caddy with your DNS provider's
+# module (https://caddyserver.com/docs/modules/, e.g. `xcaddy build --with github.com/caddy-dns/cloudflare`)
+# and set its API token in the environment. DNS: A/AAAA records for vps.example.com and
+# *.preview.example.com pointing at this VPS.
+
+{
+	email ops@example.com
+}
+
+vps.example.com {
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:8443 {
+		# Builds and Playwright checks can take minutes.
+		transport http {
+			read_timeout 20m
+			write_timeout 20m
+		}
+	}
+}
+
+*.preview.example.com {
+	tls {
+		dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+	}
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:8443 {
+		header_up Host {host}
+		header_up X-Forwarded-Proto https
+	}
+}

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -14,8 +14,7 @@ import {
   Terminal,
 } from "lucide-react";
 import { formatMs, PhasePill } from "@/components/SessionInspectorPanels";
-
-const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4000";
+import { apiFetch, fetchAuthStatus } from "@/lib/api";
 
 interface SessionListItem {
   id: string;
@@ -47,7 +46,6 @@ interface SessionsListResponse {
     activeCount: number;
     readyCount: number;
     failedCount: number;
-    hitlCount: number;
     totalTokens: number;
     totalCredits: number;
     distinctModels: string[];
@@ -58,6 +56,10 @@ export default function SessionsIndexPage() {
   const router = useRouter();
   const [authorized, setAuthorized] = useState(false);
   const [userEmail, setUserEmail] = useState<string | null>(null);
+  // Admins see every run (and the owner column); everyone else only their own runs (API-scoped).
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const inFlight = useRef<AbortController | null>(null);
   const [data, setData] = useState<SessionsListResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState("");
@@ -65,56 +67,65 @@ export default function SessionsIndexPage() {
   const [modelFilter, setModelFilter] = useState("ALL");
   const [autoRefresh, setAutoRefresh] = useState(false);
 
-  const loadSessions = useCallback(async (opts?: { q?: string; phase?: string; model?: string }) => {
-    setLoading(true);
-    try {
+  const loadSessions = useCallback(
+    async (opts?: { q?: string; phase?: string; model?: string; background?: boolean }) => {
+      // Auto-refresh never overlaps a running request; an explicit load replaces it.
+      if (opts?.background && inFlight.current) return;
+      inFlight.current?.abort();
+      const controller = new AbortController();
+      inFlight.current = controller;
+      setLoading(true);
       const qs = new URLSearchParams();
       if (opts?.q?.trim()) qs.set("q", opts.q.trim());
       if (opts?.phase && opts.phase !== "ALL") qs.set("phase", opts.phase);
       if (opts?.model && opts.model !== "ALL") qs.set("model", opts.model);
       qs.set("limit", "60");
 
-      const res = await fetch(`${API_URL}/api/sessions?${qs.toString()}`, {
-        credentials: "include",
+      const res = await apiFetch<SessionsListResponse>(`/api/sessions?${qs.toString()}`, {
+        signal: controller.signal,
+        fallbackError: "Could not load sessions.",
       });
+      if (res.aborted || controller.signal.aborted) return;
+      inFlight.current = null;
+      setLoading(false);
       if (res.status === 401) {
         router.replace("/");
         return;
       }
-      if (res.ok) {
-        const json = (await res.json()) as SessionsListResponse;
-        setData(json);
-      }
-    } finally {
-      setLoading(false);
-    }
-  }, [router]);
-
-  useEffect(() => {
-    void (async () => {
-      const authRes = await fetch(`${API_URL}/api/auth/me`, { credentials: "include" });
-      if (!authRes.ok) {
-        router.replace("/");
+      if (!res.ok || !res.data) {
+        setLoadError(res.error);
         return;
       }
-      const auth = (await authRes.json()) as {
-        authenticated: boolean;
-        user: { email: string } | null;
-      };
-      if (!auth.authenticated) {
+      setLoadError(null);
+      setData(res.data);
+    },
+    [router],
+  );
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void fetchAuthStatus(controller.signal).then((auth) => {
+      if (controller.signal.aborted) return;
+      if (!auth?.authenticated) {
         router.replace("/");
         return;
       }
       setUserEmail(auth.user?.email ?? null);
+      setIsAdmin(Boolean(auth.isAdmin));
       setAuthorized(true);
-      await loadSessions();
-    })();
+      void loadSessions();
+    });
+    return () => {
+      controller.abort();
+      inFlight.current?.abort();
+    };
   }, [router, loadSessions]);
 
   useEffect(() => {
     if (!authorized || !autoRefresh) return;
     const id = setInterval(() => {
-      void loadSessions({ q: query, phase: phaseFilter, model: modelFilter });
+      if (document.hidden) return;
+      void loadSessions({ q: query, phase: phaseFilter, model: modelFilter, background: true });
     }, 5000);
     return () => clearInterval(id);
   }, [authorized, autoRefresh, loadSessions, query, phaseFilter, modelFilter]);
@@ -147,7 +158,9 @@ export default function SessionsIndexPage() {
                 Session &amp; Trace Debugger
               </h1>
               <p className="text-xs text-neutral-400">
-                Full cross-session inspection: prompts, models, latency, credits, code &amp; diffs
+                {isAdmin
+                  ? "Cross-session inspection (admin): prompts, models, latency, credits, code & diffs"
+                  : "Your runs: prompts, models, latency, credits, code & diffs"}
               </p>
             </div>
           </div>
@@ -207,6 +220,15 @@ export default function SessionsIndexPage() {
           ))}
         </section>
 
+        {loadError && (
+          <p
+            role="alert"
+            className="text-xs text-rose-300 bg-rose-950/60 border border-rose-500/40 rounded-lg px-3 py-2"
+          >
+            {loadError}
+          </p>
+        )}
+
         {/* Search & Filters */}
         <search>
           <form
@@ -218,7 +240,9 @@ export default function SessionsIndexPage() {
           >
             <div className="flex-1 min-w-[220px] space-y-1">
               <label htmlFor="session-search" className="block text-[11px] text-neutral-400">
-                Search run ID, prompt, project, owner email, or error
+                {isAdmin
+                  ? "Search run ID, prompt, project, owner email, or error"
+                  : "Search run ID, prompt, project, or error"}
               </label>
               <div className="relative">
                 <Search className="w-3.5 h-3.5 text-neutral-500 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -300,12 +324,15 @@ export default function SessionsIndexPage() {
                 id="all-sessions-caption"
                 className="px-4 py-3 text-left text-xs font-medium text-neutral-400 border-b border-[#1B1E24]"
               >
-                All Recorded Runs &amp; Sessions ({data?.sessions.length ?? 0})
+                {isAdmin ? "All Recorded Runs & Sessions" : "Your Runs & Sessions"} (
+                {data?.sessions.length ?? 0})
               </caption>
               <thead className="sticky top-0 bg-[#08090B] z-10 border-b border-[#1B1E24] text-[11px] text-neutral-400">
                 <tr>
                   <th scope="col" className="px-3.5 py-2.5 font-medium whitespace-nowrap">Session / Prompt</th>
-                  <th scope="col" className="px-3.5 py-2.5 font-medium whitespace-nowrap">Owner</th>
+                  {isAdmin && (
+                    <th scope="col" className="px-3.5 py-2.5 font-medium whitespace-nowrap">Owner</th>
+                  )}
                   <th scope="col" className="px-3.5 py-2.5 font-medium whitespace-nowrap">Phase</th>
                   <th scope="col" className="px-3.5 py-2.5 font-medium whitespace-nowrap">Models</th>
                   <th scope="col" className="px-3.5 py-2.5 font-medium whitespace-nowrap">LLM / Tools</th>
@@ -318,13 +345,13 @@ export default function SessionsIndexPage() {
               <tbody>
                 {loading && !data ? (
                   <tr>
-                    <td colSpan={9} className="px-4 py-10 text-center text-neutral-400">
+                    <td colSpan={isAdmin ? 9 : 8} className="px-4 py-10 text-center text-neutral-400">
                       Loading sessions...
                     </td>
                   </tr>
                 ) : !data || data.sessions.length === 0 ? (
                   <tr>
-                    <td colSpan={9} className="px-4 py-10 text-center text-neutral-500">
+                    <td colSpan={isAdmin ? 9 : 8} className="px-4 py-10 text-center text-neutral-500">
                       No matching sessions found.
                     </td>
                   </tr>
@@ -346,9 +373,11 @@ export default function SessionsIndexPage() {
                           <p className="text-[11px] font-mono text-neutral-500 truncate">{s.id}</p>
                           <p className="text-xs text-neutral-300 truncate mt-0.5">{s.prompt}</p>
                         </th>
-                        <td className="px-3.5 py-3 font-mono text-[11px] text-neutral-300 whitespace-nowrap">
-                          {s.ownerEmail ?? "anonymous"}
-                        </td>
+                        {isAdmin && (
+                          <td className="px-3.5 py-3 font-mono text-[11px] text-neutral-300 whitespace-nowrap">
+                            {s.ownerEmail ?? "anonymous"}
+                          </td>
+                        )}
                         <td className="px-3.5 py-3 whitespace-nowrap">
                           <PhasePill phase={s.phase} />
                           <div className="text-[10px] font-mono text-neutral-500 mt-1">

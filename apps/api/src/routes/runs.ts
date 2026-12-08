@@ -1,10 +1,11 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { streamSSE } from "hono/streaming";
 import { timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import {
   assertSafeExternalPostgresUrl,
   detectUiPolicyFromContext,
+  isValidSupabaseProjectRef,
   redactConnectionSecrets,
   sanitizeAssetFilename,
   sanitizeEnvVars,
@@ -15,9 +16,11 @@ import { DesignPreferencesSchema, type DesignPreferences } from "../harness/pref
 import { MultiModelRouter } from "../harness/router";
 import {
   AppSpecSchema,
+  appendRunEvent,
   HarnessRunner,
   type AppSpec,
   type RunEvent,
+  type RunPhase,
   type RunState,
   type StreamChunkEvent,
   type UploadedAsset,
@@ -38,7 +41,6 @@ import {
   newTraceId,
   recordTraceSpan,
   runEventBus,
-  stripHeavyTracePayloads,
   summarizeRunTraces,
 } from "../infra/observability";
 import {
@@ -50,13 +52,21 @@ import {
   deletePersistedRunState,
   loadEncryptedRunSecrets,
   loadPersistedRunState,
+  reconcileStaleActiveRuns,
   saveEncryptedRunSecrets,
   savePersistedRunState,
+  touchRunActivity,
 } from "../infra/runs-store";
-import { createSandboxProvider, type RunningServer, type SandboxInstance } from "../infra/sandbox";
+import {
+  createSandboxProvider,
+  type RunningServer,
+  type SandboxInstance,
+  type SandboxProvider,
+} from "../infra/sandbox";
 import { getSession, getValidSupabaseToken, type SessionData } from "../infra/session";
 import {
   captureSandboxSnapshot,
+  isSnapshotPathAllowed,
   loadSnapshotFiles,
   loadSnapshotMetadata,
   markSnapshotGithubStatus,
@@ -65,25 +75,67 @@ import {
 } from "../infra/snapshots";
 import {
   buildSupabasePostgresUrls,
+  fetchSupabaseRuntimeEnv,
   getSupabaseProject,
   runSupabaseSql,
   verifyPostgresConnection,
 } from "../infra/supabase";
+import { creditCapResponse, zodErrorResponse } from "./http";
 
-const UploadedAssetSchema = z.object({
+/** Typed phrase required by `/migrate` before `prisma db push --accept-data-loss` / destructive SQL. */
+export const MIGRATE_DESTRUCTIVE_PHRASE = "CONFIRM DELETE";
+
+const SUPABASE_REF_MESSAGE =
+  "Supabase project id must be the 20-character project ref (lowercase letters and digits).";
+
+const SupabaseProjectRefSchema = z
+  .string()
+  .trim()
+  .refine((v) => isValidSupabaseProjectRef(v), SUPABASE_REF_MESSAGE);
+
+export const UploadedAssetSchema = z.object({
   filename: z.string().min(1).max(120),
+  // About 2.2 MB decoded; five of these must fit the default request body limit.
   base64: z.string().min(1).max(3_000_000),
-  mimeType: z.string().optional(),
+  mimeType: z.string().max(100).optional(),
 });
+
+const MAX_ASSETS = 5;
+const MAX_ENV_KEYS = 100;
+const MAX_ENV_KEY_CHARS = 128;
+const MAX_ENV_VALUE_CHARS = 8192;
+const MAX_ANSWERS = 30;
+const MAX_ANSWER_KEY_CHARS = 100;
+const MAX_ANSWER_VALUE_CHARS = 2000;
+
+const EnvVarsSchema = z
+  .record(z.string().max(MAX_ENV_KEY_CHARS), z.string().max(MAX_ENV_VALUE_CHARS))
+  .refine((o) => Object.keys(o).length <= MAX_ENV_KEYS, {
+    message: `At most ${MAX_ENV_KEYS} environment variables`,
+  });
+
+const AnswersSchema = z
+  .record(z.string().max(MAX_ANSWER_KEY_CHARS), z.string().max(MAX_ANSWER_VALUE_CHARS))
+  .refine((o) => Object.keys(o).length <= MAX_ANSWERS, {
+    message: `At most ${MAX_ANSWERS} answers`,
+  });
+
+/** GitHub repository names: letters, digits, `.`, `_`, `-`, up to 100 characters. */
+export const GithubRepoNameSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(100)
+  .regex(/^[A-Za-z0-9._-]+$/, "Repository name may only contain letters, digits, '.', '_' and '-'");
 
 const CreateRunSchema = z.object({
   prompt: z.string().min(3).max(4000),
   design: DesignPreferencesSchema.optional(),
-  supabaseProjectId: z.string().optional(),
-  supabaseProjectName: z.string().optional(),
+  supabaseProjectId: SupabaseProjectRefSchema.optional(),
+  supabaseProjectName: z.string().max(100).optional(),
   supabaseDbPassword: z.string().max(128).optional(),
-  assets: z.array(UploadedAssetSchema).max(5).optional(),
-  confirmDestructive: z.boolean().optional(),
+  assets: z.array(UploadedAssetSchema).max(MAX_ASSETS).optional(),
+  // `confirmDestructive` is deliberately not accepted from the client (S5).
   requirePlanApproval: z.boolean().optional(),
   requireDbSetup: z.boolean().optional(),
   interactiveMode: z.boolean().optional(),
@@ -91,8 +143,8 @@ const CreateRunSchema = z.object({
 
 const DbConfigSchema = z.object({
   mode: z.enum(["existing", "new", "custom", "none"]),
-  supabaseProjectId: z.string().optional(),
-  supabaseProjectName: z.string().optional(),
+  supabaseProjectId: SupabaseProjectRefSchema.optional(),
+  supabaseProjectName: z.string().max(100).optional(),
   dbPassword: z.string().max(128).optional(),
   customDatabaseUrl: z.string().max(2000).optional(),
   customDirectUrl: z.string().max(2000).optional(),
@@ -100,42 +152,56 @@ const DbConfigSchema = z.object({
 
 const ConfirmSchema = z.object({
   confirmed: z.boolean(),
-  confirmationPhrase: z.string().optional(),
+  confirmationPhrase: z.string().max(200).optional(),
 });
 
 const ApprovePlanSchema = z.object({
   approved: z.boolean(),
   appSpec: AppSpecSchema.optional(),
-  envVars: z.record(z.string(), z.string()).optional(),
+  envVars: EnvVarsSchema.optional(),
 });
 
 const ReplanSchema = z.object({
-  feedback: z.string().min(2).max(2000),
+  feedback: z.string().trim().min(2).max(2000),
 });
 
 const ResumeClarifySchema = z.object({
-  answers: z.record(z.string(), z.string()),
-  envVars: z.record(z.string(), z.string()).optional(),
+  answers: AnswersSchema,
+  envVars: EnvVarsSchema.optional(),
   design: DesignPreferencesSchema.optional(),
-  siteName: z.string().min(2).max(60).optional(),
-  assets: z.array(UploadedAssetSchema).max(5).optional(),
+  siteName: z.string().trim().min(2).max(60).optional(),
+  assets: z.array(UploadedAssetSchema).max(MAX_ASSETS).optional(),
 });
 
 const IterateSchema = z.object({
-  prompt: z.string().min(3).max(4000),
-  confirmDestructive: z.boolean().optional(),
+  prompt: z.string().trim().min(3).max(4000),
+  requirePlanApproval: z.boolean().optional(),
+  mode: z.enum(["auto", "ask", "edit", "feature"]).optional(),
+  // `confirmDestructive` is deliberately not accepted from the client (S5).
+});
+
+const MigrateSchema = z.object({
+  allowDestructive: z.boolean().optional(),
+  confirmationPhrase: z.string().max(200).optional(),
+});
+
+const PublishSchema = z.object({
+  repoName: GithubRepoNameSchema.optional(),
+  visibility: z.enum(["public", "private"]).optional(),
 });
 
 const PreDestroyBackupSchema = z.object({
-  vmId: z.string().optional(),
-  commitHash: z.string().optional(),
-  files: z.array(
-    z.object({
-      path: z.string().min(1),
-      encoding: z.enum(["utf-8", "base64"]),
-      content: z.string(),
-    }),
-  ),
+  vmId: z.string().max(200).optional(),
+  commitHash: z.string().max(64).optional(),
+  files: z
+    .array(
+      z.object({
+        path: z.string().min(1).max(1000),
+        encoding: z.enum(["utf-8", "base64"]),
+        content: z.string(),
+      }),
+    )
+    .max(20_000),
 });
 
 const RollbackSchema = z.object({
@@ -146,10 +212,17 @@ const SAFE_GIT_HASH_RE = /^[a-f0-9]{4,40}$/i;
 const BINARY_EXT_RE = /\.(png|jpe?g|webp|gif|ico|woff2?|ttf|eot|pdf|zip|mp4|mp3)$/i;
 const IDLE_SANDBOX_TTL_MS = Number(process.env.SANDBOX_IDLE_TTL_MS ?? 15 * 60_000);
 const RUN_CACHE_TTL_MS = 30 * 60_000;
+const RUN_HEARTBEAT_MS = 30_000;
+const STALE_RECONCILE_MS = 60_000;
+const PREVIEW_PROBE_TIMEOUT_MS = 3_000;
+const PREVIEW_START_WAIT_MS = 5_000;
+let streamHeartbeatMs = 15_000;
 
 type BusEnvelope =
   | { kind: "phase"; event: RunEvent; phase: RunState["phase"]; previewUrl?: string }
   | { kind: "token"; chunk: StreamChunkEvent };
+
+type IterateIntent = "auto" | "ask" | "edit" | "feature";
 
 export interface StoredRun {
   state: RunState;
@@ -163,12 +236,29 @@ export interface StoredRun {
   pendingSupabaseToken?: string;
   pendingDbPassword?: string;
   pendingFollowUpPrompt?: string;
+  /** Per-turn plan-review override of the follow-up in progress (survives pauses, not restarts). */
+  pendingTurnRequirePlanApproval?: boolean;
   siteNameProvided?: boolean;
+  /** Phase last written to the project row, so the row is only updated on a phase change. */
+  projectPhase?: string;
   activeStreams: number;
 }
 
 const runStore = new Map<string, StoredRun>();
-const sandboxProvider = createSandboxProvider();
+const loadingRuns = new Map<string, Promise<StoredRun | undefined>>();
+let sandboxProvider: SandboxProvider = createSandboxProvider();
+
+/** Test hook: swap the sandbox provider used by the routes. Returns the previous one. */
+export function setSandboxProviderForTests(provider: SandboxProvider): SandboxProvider {
+  const prev = sandboxProvider;
+  sandboxProvider = provider;
+  return prev;
+}
+
+/** Test hook: shorten the SSE heartbeat interval. */
+export function setStreamHeartbeatMsForTests(ms: number): void {
+  streamHeartbeatMs = ms;
+}
 
 function isValidSandboxSecret(provided?: string): boolean {
   const expected = process.env.SANDBOX_VPS_SECRET ?? "";
@@ -178,6 +268,10 @@ function isValidSandboxSecret(provided?: string): boolean {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
+/**
+ * Background jobs have no request, so the owner's GitHub token comes from their newest stored
+ * session. Only used to push to a repository the owner already published (S4 / S11).
+ */
 async function lookupLatestGithubTokenForUser(ownerEmail?: string): Promise<string | undefined> {
   if (!ownerEmail || !isDatabaseConfigured()) return undefined;
   try {
@@ -187,7 +281,7 @@ async function lookupLatestGithubTokenForUser(ownerEmail?: string): Promise<stri
       take: 3,
     });
     for (const s of sessions) {
-      const data = await decryptJson<SessionData>(s.data);
+      const data = await decryptJson<SessionData>(s.data, "session-data");
       if (data?.githubToken) return data.githubToken;
     }
   } catch {
@@ -196,62 +290,91 @@ async function lookupLatestGithubTokenForUser(ownerEmail?: string): Promise<stri
   return undefined;
 }
 
-async function pushFilesToUserGithubIfAvailable(params: {
-  runId: string;
-  ownerEmail?: string;
-  githubToken?: string;
-  files: RepoFilePayload[];
-}): Promise<{ pushed: boolean; repoUrl?: string; error?: string }> {
-  const token = params.githubToken ?? (await lookupLatestGithubTokenForUser(params.ownerEmail));
-  if (!token) {
-    return { pushed: false };
-  }
-  const proj = await getProjectByRunId(params.runId).catch(() => undefined);
-  try {
-    if (proj?.repoUrl) {
-      const pushed = await pushFilesToExistingRepoUrl({
-        token,
-        repoUrl: proj.repoUrl,
-        files: params.files,
-      });
-      await markSnapshotGithubStatus(params.runId, {
-        pushedToGithub: true,
-        githubRepoUrl: pushed.repoUrl,
-      });
-      return { pushed: true, repoUrl: pushed.repoUrl };
-    }
+/** The same pre-push scan as manual publish. */
+function scanFilesBeforePush(
+  state: RunState,
+  textFiles: Array<{ path: string; content: string }>,
+) {
+  const uiPolicy = detectUiPolicyFromContext({
+    prompt: state.pendingFollowUpPrompt || state.prompt,
+    clarificationAnswers: state.clarificationAnswers,
+    design: state.design,
+  });
+  return scanAntiLegacyAndSecrets(textFiles, {
+    allowDestructiveSql: state.confirmDestructive,
+    ...uiPolicy,
+  });
+}
 
-    const baseName =
-      proj?.githubRepoName ||
-      proj?.name.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-|-$/g, "") ||
-      `next-amber-${params.runId.slice(-4)}`;
-    const repoName = `${baseName}-${params.runId.slice(-4)}`;
-    const pushed = await createRepoAndPush({
+export interface IdlePushResult {
+  pushed: boolean;
+  repoUrl?: string;
+  error?: string;
+  skippedReason?: "no_published_repo" | "no_github_token" | "scan_failed";
+}
+
+/**
+ * Idle auto-push (sandbox reaper and VPS pre-destroy backup). Pushes only to a repository the user
+ * already published, only after the secret scan passes, and never creates a repository.
+ */
+export async function pushIdleSnapshotToPublishedRepo(params: {
+  state: RunState;
+  files: RepoFilePayload[];
+  githubToken?: string;
+}): Promise<IdlePushResult> {
+  const runId = params.state.id;
+  const proj = await getProjectByRunId(runId).catch(() => undefined);
+  if (!proj?.repoUrl) {
+    return { pushed: false, skippedReason: "no_published_repo" };
+  }
+
+  const textFiles = params.files
+    .filter((f) => f.encoding !== "base64")
+    .map((f) => ({ path: f.path, content: f.content }));
+  const violations = scanFilesBeforePush(params.state, textFiles);
+  if (violations.length > 0) {
+    const msg = `Auto-push skipped: pre-push guardrail found ${violations.length} issue(s).`;
+    await markSnapshotGithubStatus(runId, { pushedToGithub: false, pushError: msg }).catch(() => {});
+    return { pushed: false, error: msg, skippedReason: "scan_failed" };
+  }
+
+  const token = params.githubToken ?? (await lookupLatestGithubTokenForUser(params.state.ownerEmail));
+  if (!token) {
+    return { pushed: false, skippedReason: "no_github_token" };
+  }
+
+  try {
+    const pushed = await pushFilesToExistingRepoUrl({
       token,
-      repoName,
-      description: proj?.prompt.slice(0, 140),
+      repoUrl: proj.repoUrl,
       files: params.files,
-      isPrivate: proj?.githubVisibility === "private",
-      commitMessage: "chore: auto-push verified code before idle sandbox shutdown",
     });
-    await updateProjectByRunId(params.runId, {
-      repoUrl: pushed.repoUrl,
-      vercelDeployUrl: buildVercelCloneUrl(pushed.repoUrl, repoName, proj?.envKeys ?? []),
-      status: "DEPLOYED",
-    });
-    await markSnapshotGithubStatus(params.runId, {
+    await markSnapshotGithubStatus(runId, {
       pushedToGithub: true,
       githubRepoUrl: pushed.repoUrl,
     });
     return { pushed: true, repoUrl: pushed.repoUrl };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    await markSnapshotGithubStatus(params.runId, {
+    await markSnapshotGithubStatus(runId, {
       pushedToGithub: false,
       pushError: msg.slice(0, 300),
     }).catch(() => {});
     return { pushed: false, error: msg };
   }
+}
+
+/** A rehydrated handle is only kept when the provider confirms the sandbox still exists (H9). */
+async function rehydrateLiveSandbox(state: RunState): Promise<SandboxInstance | undefined> {
+  if (state.sandboxState === "DESTROYED" || !state.workDir || !sandboxProvider.rehydrate) {
+    return undefined;
+  }
+  const handle = sandboxProvider.rehydrate(state.id, state.workDir) ?? undefined;
+  if (!handle) return undefined;
+  if (sandboxProvider.isAlive && !(await sandboxProvider.isAlive(handle).catch(() => false))) {
+    return undefined;
+  }
+  return handle;
 }
 
 async function loadRunEntryInternal(
@@ -260,23 +383,35 @@ async function loadRunEntryInternal(
 ): Promise<StoredRun | undefined> {
   let entry = runStore.get(runId);
   if (!entry) {
-    const persisted = await loadPersistedRunState(runId);
-    if (!persisted) return undefined;
-    const encryptedSecrets = opts.loadSecrets ? await loadEncryptedRunSecrets(runId) : undefined;
-    const rehydratedSandbox =
-      persisted.sandboxState !== "DESTROYED" && persisted.workDir && sandboxProvider.rehydrate
-        ? (sandboxProvider.rehydrate(runId, persisted.workDir) ?? undefined)
-        : undefined;
-    entry = {
-      state: persisted,
-      sandbox: rehydratedSandbox,
-      pendingEnvVars: encryptedSecrets?.envVars,
-      pendingDbPassword: encryptedSecrets?.dbPassword,
-      pendingFollowUpPrompt: persisted.pendingFollowUpPrompt,
-      activeStreams: 0,
-    };
-    runStore.set(runId, entry);
-  } else if (opts.loadSecrets && !entry.pendingEnvVars && !entry.pendingDbPassword) {
+    let loading = loadingRuns.get(runId);
+    if (!loading) {
+      loading = (async () => {
+        const persisted = await loadPersistedRunState(runId);
+        if (!persisted) return undefined;
+        const sandbox = await rehydrateLiveSandbox(persisted);
+        if (!sandbox && persisted.sandboxState === "RUNNING") {
+          persisted.sandboxState = "DESTROYED";
+          persisted.workDir = undefined;
+          persisted.previewUrl = undefined;
+        }
+        // Another request may have created the entry while this one was loading.
+        const existing = runStore.get(runId);
+        if (existing) return existing;
+        const created: StoredRun = {
+          state: persisted,
+          sandbox,
+          pendingFollowUpPrompt: persisted.pendingFollowUpPrompt,
+          activeStreams: 0,
+        };
+        runStore.set(runId, created);
+        return created;
+      })().finally(() => loadingRuns.delete(runId));
+      loadingRuns.set(runId, loading);
+    }
+    entry = await loading;
+    if (!entry) return undefined;
+  }
+  if (opts.loadSecrets && !entry.pendingEnvVars && !entry.pendingDbPassword) {
     const encryptedSecrets = await loadEncryptedRunSecrets(runId);
     if (encryptedSecrets) {
       entry.pendingEnvVars = encryptedSecrets.envVars;
@@ -286,17 +421,18 @@ async function loadRunEntryInternal(
   return entry;
 }
 
+/** Owner-only lookup. Runs without an owner are never readable through user routes (S14). */
 async function getOrLoadRun(runId: string, ownerEmail: string): Promise<StoredRun | undefined> {
-  const entry = await loadRunEntryInternal(runId, { loadSecrets: true });
+  const entry = await loadRunEntryInternal(runId, { loadSecrets: false });
   if (!entry) return undefined;
-  if (entry.state.ownerEmail && entry.state.ownerEmail !== ownerEmail) {
+  if (!entry.state.ownerEmail || entry.state.ownerEmail !== ownerEmail) {
     return undefined;
   }
-  return entry;
+  return loadRunEntryInternal(runId, { loadSecrets: true });
 }
 
 /**
- * Read-only session lookup across owners for `/api/sessions*` debug inspection.
+ * Lookup across owners for `/api/sessions*`; callers enforce owner/admin access.
  * Never loads or attaches encrypted run secrets.
  */
 export async function loadRunEntryAnyOwner(runId: string): Promise<StoredRun | undefined> {
@@ -310,8 +446,11 @@ export function listCachedRuns(): StoredRun[] {
 function broadcastEvent(entry: StoredRun, evt: RunEvent, state: RunState) {
   state.phase = evt.phase;
   entry.state = state;
-  void savePersistedRunState(state).catch(() => {});
-  void updateProjectByRunId(state.id, { status: state.phase }).catch(() => {});
+  void savePersistedRunState(state, { debounce: true }).catch(() => {});
+  if (entry.projectPhase !== state.phase) {
+    entry.projectPhase = state.phase;
+    void syncProjectRow(state.id, { status: state.phase });
+  }
   const envelope: BusEnvelope = {
     kind: "phase",
     event: evt,
@@ -319,6 +458,50 @@ function broadcastEvent(entry: StoredRun, evt: RunEvent, state: RunState) {
     previewUrl: state.previewUrl,
   };
   runEventBus.publish(state.id, envelope);
+}
+
+/** Appends an event through the harness helper (monotonic ids, trimmed list) and broadcasts it. */
+function emitRunEvent(entry: StoredRun, phase: RunPhase, message: string): RunEvent {
+  const evt = appendRunEvent(entry.state, phase, message);
+  broadcastEvent(entry, evt, entry.state);
+  return evt;
+}
+
+/** Project rows exist only with a database; a failed project write must not fail the run. */
+async function syncProjectRow(
+  runId: string,
+  patch: Parameters<typeof updateProjectByRunId>[1],
+): Promise<void> {
+  if (!isDatabaseConfigured()) return;
+  await updateProjectByRunId(runId, patch).catch((err) => {
+    logStructured("warn", "project.update_failed", {
+      runId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  });
+}
+
+/** Durable save plus project status, used when a transition ends. */
+async function persistFinalState(entry: StoredRun): Promise<void> {
+  await savePersistedRunState(entry.state);
+  entry.projectPhase = entry.state.phase;
+  await syncProjectRow(entry.state.id, { status: entry.state.phase });
+}
+
+/** Launcher `.catch`: the run must end in FAILED with an event, persisted, and not stay busy (H8). */
+async function failTransitionFromError(entry: StoredRun, err: unknown, what: string): Promise<void> {
+  const reason = redactConnectionSecrets(err instanceof Error ? err.message : String(err)).slice(0, 500);
+  logStructured("error", "run.transition_crashed", { runId: entry.state.id, what, error: reason });
+  try {
+    entry.state.error = `${what} failed: ${reason}`;
+    entry.state.finishedAt = Date.now();
+    emitRunEvent(entry, "FAILED", entry.state.error);
+    await persistFinalState(entry);
+  } catch {
+    // Persisting is best effort here; the busy flag is cleared below either way.
+  } finally {
+    entry.transitionBusy = false;
+  }
 }
 
 function createTokenCoalescer(runId: string) {
@@ -337,6 +520,12 @@ function createTokenCoalescer(runId: string) {
   };
 
   const push = (chunk: StreamChunkEvent) => {
+    if (chunk.channel === "reset") {
+      // The model call starts over: deliver what is pending, then tell the UI to drop it.
+      flush();
+      runEventBus.publish(runId, { kind: "token", chunk: { ...chunk } } satisfies BusEnvelope);
+      return;
+    }
     if (!chunk.delta) return;
     if (
       pending &&
@@ -357,6 +546,20 @@ function createTokenCoalescer(runId: string) {
   };
 
   return { push, flush };
+}
+
+type HarnessRunnerLike = Pick<HarnessRunner, "run" | "iterate" | "replan">;
+
+let createRunner: () => HarnessRunnerLike = () =>
+  new HarnessRunner(new MultiModelRouter(), sandboxProvider);
+
+/** Test hook: replace the harness runner the routes launch. Returns a restore function. */
+export function setHarnessRunnerFactoryForTests(factory: () => HarnessRunnerLike): () => void {
+  const prev = createRunner;
+  createRunner = factory;
+  return () => {
+    createRunner = prev;
+  };
 }
 
 function launchRunExecution(
@@ -384,41 +587,47 @@ function launchRunExecution(
   entry.abortController?.abort();
   const ac = new AbortController();
   entry.abortController = ac;
-  const runner = new HarnessRunner(new MultiModelRouter(), sandboxProvider);
   const tokens = createTokenCoalescer(entry.state.id);
 
-  void runner
-    .run({
-      runId: entry.state.id,
-      ownerEmail: entry.state.ownerEmail,
-      prompt: params.prompt,
-      design: params.design,
-      envVars: params.envVars,
-      assets: params.assets,
-      supabaseProjectId: params.supabaseProjectId,
-      supabaseProjectName: params.supabaseProjectName,
-      supabaseDbPassword: params.supabaseDbPassword,
-      supabaseToken: params.supabaseToken,
-      clarificationAnswers: params.clarificationAnswers,
-      confirmDestructive: params.confirmDestructive,
-      requirePlanApproval: params.requirePlanApproval,
-      requireDbSetup: params.requireDbSetup,
-      dbSetupCompleted: params.dbSetupCompleted,
-      siteNameProvided: params.siteNameProvided,
-      planApproved: params.planApproved,
-      interactiveMode: params.interactiveMode,
-      existingState: params.existingState,
-      signal: ac.signal,
-      onEvent: (evt, state) => {
-        tokens.flush();
-        broadcastEvent(entry, evt, state);
-      },
-      onStreamChunk: (chunk) => tokens.push(chunk),
-    })
+  void Promise.resolve()
+    .then(() =>
+      createRunner().run({
+        runId: entry.state.id,
+        ownerEmail: entry.state.ownerEmail,
+        prompt: params.prompt,
+        design: params.design,
+        envVars: params.envVars,
+        assets: params.assets,
+        supabaseProjectId: params.supabaseProjectId,
+        supabaseProjectName: params.supabaseProjectName,
+        supabaseDbPassword: params.supabaseDbPassword,
+        supabaseToken: params.supabaseToken,
+        clarificationAnswers: params.clarificationAnswers,
+        confirmDestructive: params.confirmDestructive,
+        requirePlanApproval: params.requirePlanApproval,
+        requireDbSetup: params.requireDbSetup,
+        dbSetupCompleted: params.dbSetupCompleted,
+        siteNameProvided: params.siteNameProvided,
+        planApproved: params.planApproved,
+        interactiveMode: params.interactiveMode,
+        existingState: params.existingState,
+        signal: ac.signal,
+        onEvent: (evt, state) => {
+          tokens.flush();
+          broadcastEvent(entry, evt, state);
+        },
+        onStreamChunk: (chunk) => tokens.push(chunk),
+      }),
+    )
     .then(async ({ state, sandbox, server }) => {
       tokens.flush();
+      if (entry.abortController !== ac) {
+        // Superseded by a newer transition: keep the sandbox handle, touch nothing else.
+        if (sandbox && !entry.sandbox) entry.sandbox = sandbox;
+        return;
+      }
       entry.state = state;
-      entry.transitionBusy = false;
+      // On a failed build the harness keeps the sandbox alive and returns it, so /iterate works from FAILED (H3).
       if (sandbox) entry.sandbox = sandbox;
       if (server) entry.server = server;
       if (state.phase === "READY" || state.phase === "FAILED") {
@@ -427,12 +636,17 @@ function launchRunExecution(
         entry.pendingSupabaseToken = undefined;
         entry.pendingDbPassword = undefined;
       }
-      await savePersistedRunState(state);
-      await updateProjectByRunId(state.id, { status: state.phase });
+      try {
+        await persistFinalState(entry);
+      } finally {
+        entry.transitionBusy = false;
+      }
     })
-    .catch(() => {
+    .catch((err) => {
       tokens.flush();
-      entry.transitionBusy = false;
+      // Cancelled (the cancel route already recorded FAILED) or superseded by a newer transition.
+      if (ac.signal.aborted || entry.abortController !== ac) return;
+      return failTransitionFromError(entry, err, "Build");
     });
 }
 
@@ -445,42 +659,57 @@ function launchIterateExecution(
     planApproved?: boolean;
     interactiveMode?: boolean;
     supabaseToken?: string;
+    requirePlanApproval?: boolean;
+    intent?: IterateIntent;
+    runtimeEnv?: Record<string, string>;
   },
 ) {
-  if (!entry.sandbox) {
-    entry.transitionBusy = false;
+  const sandbox = entry.sandbox;
+  if (!sandbox) {
+    void failTransitionFromError(entry, new Error("the workspace sandbox is not available"), "Follow-up");
     return;
   }
   entry.abortController?.abort();
   const ac = new AbortController();
   entry.abortController = ac;
-  const runner = new HarnessRunner(new MultiModelRouter(), sandboxProvider);
   const tokens = createTokenCoalescer(entry.state.id);
 
-  void runner
-    .iterate({
-      state: entry.state,
-      sandbox: entry.sandbox,
-      followUpPrompt: params.followUpPrompt,
-      clarificationAnswers: params.clarificationAnswers,
-      confirmDestructive: params.confirmDestructive,
-      planApproved: params.planApproved,
-      interactiveMode: params.interactiveMode ?? true,
-      supabaseToken: params.supabaseToken,
-      signal: ac.signal,
-      onEvent: (evt, state) => {
-        tokens.flush();
-        broadcastEvent(entry, evt, state);
-      },
-      onStreamChunk: (chunk) => tokens.push(chunk),
-    })
+  void Promise.resolve()
+    .then(() =>
+      createRunner().iterate({
+        state: entry.state,
+        sandbox,
+        followUpPrompt: params.followUpPrompt,
+        clarificationAnswers: params.clarificationAnswers,
+        confirmDestructive: params.confirmDestructive,
+        planApproved: params.planApproved,
+        interactiveMode: params.interactiveMode ?? true,
+        supabaseToken: params.supabaseToken,
+        requirePlanApproval: params.requirePlanApproval,
+        intent: params.intent,
+        runtimeEnv: params.runtimeEnv,
+        // The preview keeps running until the turn actually changes files (an "ask" turn never does).
+        onBeforeMutation: async () => {
+          const server = entry.server;
+          entry.server = undefined;
+          await server?.stop().catch(() => {});
+        },
+        signal: ac.signal,
+        onEvent: (evt, state) => {
+          tokens.flush();
+          broadcastEvent(entry, evt, state);
+        },
+        onStreamChunk: (chunk) => tokens.push(chunk),
+      }),
+    )
     .then(async ({ state, server }) => {
       tokens.flush();
+      if (entry.abortController !== ac) return;
       entry.state = state;
-      entry.transitionBusy = false;
       if (server) entry.server = server;
       if (state.phase === "READY" || state.phase === "FAILED") {
         entry.pendingFollowUpPrompt = undefined;
+        entry.pendingTurnRequirePlanApproval = undefined;
         entry.pendingEnvVars = undefined;
         entry.pendingDbPassword = undefined;
         entry.pendingAssets = undefined;
@@ -489,13 +718,118 @@ function launchIterateExecution(
           state.pendingFollowUpPrompt = undefined;
         }
       }
-      await savePersistedRunState(state);
-      await updateProjectByRunId(state.id, { status: state.phase });
+      try {
+        await persistFinalState(entry);
+      } finally {
+        entry.transitionBusy = false;
+      }
     })
-    .catch(() => {
+    .catch((err) => {
       tokens.flush();
-      entry.transitionBusy = false;
+      if (ac.signal.aborted || entry.abortController !== ac) return;
+      return failTransitionFromError(entry, err, "Follow-up");
     });
+}
+
+/**
+ * Makes sure the run has a live sandbox for a follow-up (H1 / H9 / E1). A live handle is kept as is.
+ * Otherwise a new sandbox is booted and the snapshot restored (the new sandbox is destroyed if the
+ * restore fails), then the Supabase runtime env is fetched and written with the user's secrets.
+ * Returns that env so it can be passed to `iterate` as `runtimeEnv`.
+ */
+export async function ensureLiveSandbox(
+  entry: StoredRun,
+  opts: { supabaseToken?: string },
+): Promise<{ rehydrated: boolean; runtimeEnv?: Record<string, string> }> {
+  const runId = entry.state.id;
+  if (entry.sandbox) {
+    const alive = sandboxProvider.isAlive
+      ? await sandboxProvider.isAlive(entry.sandbox).catch(() => false)
+      : true;
+    if (alive) return { rehydrated: false };
+    logStructured("warn", "run.sandbox_gone", { runId });
+    entry.sandbox = undefined;
+    entry.server = undefined;
+    entry.state.previewUrl = undefined;
+  }
+
+  const snapFiles = await loadSnapshotFiles(runId).catch(() => undefined);
+  if (!snapFiles || snapFiles.length === 0) {
+    throw new SandboxUnavailableError(
+      "The workspace for this run is gone and no saved snapshot exists, so it cannot be changed. Start a new project.",
+    );
+  }
+
+  const secrets = await loadEncryptedRunSecrets(runId).catch(() => undefined);
+  const userEnv = { ...(secrets?.envVars ?? entry.pendingEnvVars ?? {}) };
+  const dbPassword = secrets?.dbPassword ?? entry.pendingDbPassword;
+
+  const booted = await sandboxProvider.boot(runId, userEnv);
+  let runtimeEnv: Record<string, string>;
+  try {
+    await restoreSnapshotToSandbox(runId, booted);
+
+    let supabaseEnv: Record<string, string> = {};
+    const projectRef = entry.state.supabaseProjectId;
+    if (opts.supabaseToken && projectRef && isValidSupabaseProjectRef(projectRef)) {
+      try {
+        supabaseEnv = await fetchSupabaseRuntimeEnv({
+          token: opts.supabaseToken,
+          projectRef,
+          dbPassword,
+        });
+      } catch (err) {
+        logStructured("warn", "run.rehydrate_supabase_env_failed", {
+          runId,
+          error: redactConnectionSecrets(err instanceof Error ? err.message : String(err)),
+        });
+      }
+    }
+    // User-entered values (for example a custom DATABASE_URL) win over the fetched ones.
+    runtimeEnv = { ...supabaseEnv, ...userEnv };
+    if (Object.keys(runtimeEnv).length > 0) {
+      await booted.writeEnvFiles(runtimeEnv);
+    }
+  } catch (err) {
+    await booted.destroy().catch(() => {});
+    entry.state.sandboxState = "DESTROYED";
+    throw err;
+  }
+
+  entry.sandbox = booted;
+  entry.server = undefined;
+  entry.state.workDir = booted.workDir;
+  entry.state.sandboxState = "RUNNING";
+  entry.state.envKeys = Array.from(new Set([...entry.state.envKeys, ...Object.keys(runtimeEnv)]));
+  return { rehydrated: true, runtimeEnv };
+}
+
+export class SandboxUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SandboxUnavailableError";
+  }
+}
+
+/** `run-<uuid v4>`: unguessable, and also the public preview hostname label. */
+export function newRunId(): string {
+  return `run-${crypto.randomUUID()}`;
+}
+
+/** Validates asset file names up front so a bad name is a 400, not a stuck QUEUED run (H8). */
+export function sanitizeUploadedAssets(
+  assets: UploadedAsset[] | undefined,
+): { ok: true; assets: UploadedAsset[] | undefined } | { ok: false; error: string } {
+  if (!assets) return { ok: true, assets: undefined };
+  const out: UploadedAsset[] = [];
+  for (const a of assets) {
+    try {
+      out.push({ ...a, filename: sanitizeAssetFilename(a.filename) });
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : "Invalid asset file name" };
+    }
+  }
+  return { ok: true, assets: out };
 }
 
 export async function startHarnessRun(params: {
@@ -517,7 +851,18 @@ export async function startHarnessRun(params: {
   siteNameProvided?: boolean;
   interactiveMode?: boolean;
 }): Promise<string> {
-  const runId = params.existingRunId ?? `run-${crypto.randomUUID().slice(0, 8)}`;
+  let runId: string;
+  if (params.existingRunId) {
+    runId = params.existingRunId;
+    const existing = runStore.get(runId);
+    if (existing && existing.state.ownerEmail !== params.ownerEmail) {
+      throw new Error(`Run ${runId} belongs to another owner`);
+    }
+  } else {
+    // A freshly generated id must never pick up an existing entry (S12).
+    runId = newRunId();
+    while (runStore.has(runId) || loadingRuns.has(runId)) runId = newRunId();
+  }
   const cleanEnv = sanitizeEnvVars(params.envVars);
   const dbPass = params.supabaseDbPassword?.trim() || cleanEnv.SUPABASE_DB_PASSWORD;
   delete cleanEnv.SUPABASE_DB_PASSWORD;
@@ -620,41 +965,49 @@ export async function shutdownAllActiveSandboxes(): Promise<void> {
 }
 
 /**
- * Local idle-sandbox reaper (also guarantees snapshot + optional GitHub push before destroy).
+ * Local idle-sandbox reaper: always saves a snapshot before destroying; pushes only to a
+ * repository the user already published (see `pushIdleSnapshotToPublishedRepo`).
  */
-async function sweepIdleSandboxes(): Promise<void> {
+export async function sweepIdleSandboxes(opts: { idleTtlMs?: number } = {}): Promise<void> {
   const now = Date.now();
+  const ttl = opts.idleTtlMs ?? IDLE_SANDBOX_TTL_MS;
   for (const [runId, entry] of runStore.entries()) {
     if (entry.sandbox && entry.sandbox.provider === "local") {
-      const idleMs = now - entry.sandbox.lastActivityAt;
-      if (idleMs > IDLE_SANDBOX_TTL_MS && !entry.transitionBusy) {
+      const sandbox = entry.sandbox;
+      const idleMs = now - sandbox.lastActivityAt;
+      if (idleMs > ttl && !entry.transitionBusy) {
         entry.transitionBusy = true;
         try {
           const snap = await captureSandboxSnapshot(
             runId,
-            entry.sandbox,
+            sandbox,
             entry.state.checkpoints[entry.state.checkpoints.length - 1],
           );
           const files = (await loadSnapshotFiles(runId)) ?? [];
-          await pushFilesToUserGithubIfAvailable({
-            runId,
-            ownerEmail: entry.state.ownerEmail,
+          const pushRes = await pushIdleSnapshotToPublishedRepo({
+            state: entry.state,
             files: files.map((f) => ({ path: f.path, content: f.content, encoding: f.encoding })),
           });
           await entry.server?.stop().catch(() => {});
-          await entry.sandbox.destroy().catch(() => {});
+          await sandbox.destroy().catch(() => {});
           entry.sandbox = undefined;
           entry.server = undefined;
           entry.state.workDir = undefined;
           entry.state.previewUrl = undefined;
           entry.state.sandboxState = "DESTROYED";
-          entry.state.events.push({
-            id: `${runId}-${entry.state.events.length + 1}`,
-            timestamp: new Date().toISOString(),
-            phase: entry.state.phase,
-            message: `Idle sandbox saved (${snap.fileCount} files) and safely destroyed to reclaim memory.`,
-          });
+          appendRunEvent(
+            entry.state,
+            entry.state.phase,
+            pushRes.pushed
+              ? `Idle sandbox saved (${snap.fileCount} files), pushed to ${pushRes.repoUrl}, and destroyed to reclaim memory.`
+              : `Idle sandbox saved (${snap.fileCount} files) and safely destroyed to reclaim memory.`,
+          );
           await savePersistedRunState(entry.state);
+        } catch (err) {
+          logStructured("warn", "run.idle_sweep_failed", {
+            runId,
+            error: err instanceof Error ? err.message : String(err),
+          });
         } finally {
           entry.transitionBusy = false;
         }
@@ -665,6 +1018,7 @@ async function sweepIdleSandboxes(): Promise<void> {
     if (
       !entry.sandbox &&
       !entry.server &&
+      !entry.transitionBusy &&
       entry.activeStreams === 0 &&
       now - (entry.state.lastActivityAt ?? entry.state.startedAt) > RUN_CACHE_TTL_MS
     ) {
@@ -673,11 +1027,77 @@ async function sweepIdleSandboxes(): Promise<void> {
   }
 }
 
-setInterval(() => {
-  void sweepIdleSandboxes();
-}, 60_000).unref?.();
+/** Heartbeat for runs with a transition in flight, so other workers' reconcile leaves them alone (H9). */
+export async function heartbeatActiveRuns(): Promise<number> {
+  let touched = 0;
+  for (const entry of runStore.values()) {
+    if (!entry.transitionBusy) continue;
+    entry.state.lastActivityAt = Date.now();
+    await touchRunActivity(entry.state.id);
+    touched += 1;
+  }
+  return touched;
+}
+
+/**
+ * Starts the background jobs: heartbeat every 30 s, stale-run reconcile now and every minute, and
+ * the idle sandbox reaper every minute. Returns a stop function. Called by index.ts only.
+ */
+export function startRunMaintenance(): () => void {
+  const reconcile = () =>
+    void reconcileStaleActiveRuns().catch((err) => {
+      logStructured("warn", "run.reconcile_failed", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
+  reconcile();
+  const timers = [
+    setInterval(() => void heartbeatActiveRuns().catch(() => {}), RUN_HEARTBEAT_MS),
+    setInterval(reconcile, STALE_RECONCILE_MS),
+    setInterval(() => void sweepIdleSandboxes().catch(() => {}), 60_000),
+  ];
+  for (const t of timers) (t as { unref?: () => void }).unref?.();
+  return () => {
+    for (const t of timers) clearInterval(t);
+  };
+}
 
 export const runsRoute = new Hono();
+
+function sandboxErrorResponse(c: Context, err: unknown) {
+  const message = redactConnectionSecrets(err instanceof Error ? err.message : String(err));
+  if (err instanceof SandboxUnavailableError) {
+    return c.json({ error: message, code: "SANDBOX_UNAVAILABLE" }, 409);
+  }
+  return c.json({ error: `Could not restore the workspace: ${message}`, code: "SANDBOX_RESTORE_FAILED" }, 503);
+}
+
+/**
+ * Resumes a follow-up that paused (clarification, confirmation, plan approval). The sandbox may
+ * have been reaped while the run waited, so it is restored first. Throws when that fails.
+ */
+async function resumePausedFollowUp(
+  entry: StoredRun,
+  params: {
+    followUpPrompt: string;
+    clarificationAnswers?: Record<string, string>;
+    confirmDestructive?: boolean;
+    planApproved?: boolean;
+    supabaseToken?: string;
+  },
+): Promise<void> {
+  const { runtimeEnv } = await ensureLiveSandbox(entry, { supabaseToken: params.supabaseToken });
+  launchIterateExecution(entry, {
+    followUpPrompt: params.followUpPrompt,
+    clarificationAnswers: params.clarificationAnswers,
+    confirmDestructive: params.confirmDestructive,
+    planApproved: params.planApproved,
+    interactiveMode: true,
+    supabaseToken: params.supabaseToken,
+    requirePlanApproval: entry.pendingTurnRequirePlanApproval,
+    runtimeEnv,
+  });
+}
 
 runsRoute.post("/", async (c) => {
   const session = await getSession(c);
@@ -691,6 +1111,7 @@ runsRoute.post("/", async (c) => {
       return c.json(
         {
           error: `Project limit reached (${MAX_PROJECTS_PER_ACCOUNT} max active projects per account).`,
+          code: "PROJECT_LIMIT_REACHED",
         },
         403,
       );
@@ -700,8 +1121,15 @@ runsRoute.post("/", async (c) => {
   const body = await c.req.json().catch(() => null);
   const parsed = CreateRunSchema.safeParse(body);
   if (!parsed.success) {
-    return c.json({ error: parsed.error.flatten() }, 400);
+    return zodErrorResponse(c, parsed.error);
   }
+  const assets = sanitizeUploadedAssets(parsed.data.assets);
+  if (!assets.ok) {
+    return c.json({ error: assets.error }, 400);
+  }
+
+  const capped = await creditCapResponse(c, session.googleUser.email);
+  if (capped) return capped;
 
   const supabaseToken = await getValidSupabaseToken(c);
   const runId = await startHarnessRun({
@@ -713,8 +1141,7 @@ runsRoute.post("/", async (c) => {
     supabaseDbPassword: parsed.data.supabaseDbPassword,
     supabaseToken,
     envVars: {},
-    assets: parsed.data.assets,
-    confirmDestructive: parsed.data.confirmDestructive,
+    assets: assets.assets,
     requirePlanApproval: parsed.data.requirePlanApproval ?? true,
     requireDbSetup: parsed.data.requireDbSetup ?? false,
     interactiveMode: parsed.data.interactiveMode ?? true,
@@ -725,7 +1152,8 @@ runsRoute.post("/", async (c) => {
 
 /**
  * Callback invoked by remote VPS Firecracker idle reaper BEFORE destroying an idle VM.
- * Guarantees code is persisted in WorkspaceSnapshot and auto-pushed to GitHub if available.
+ * Always saves the snapshot; pushes only to a repository the user already published, after the
+ * pre-push scan passes. Never creates a repository (S4).
  */
 runsRoute.post("/:id/pre-destroy-backup", async (c) => {
   if (!isValidSandboxSecret(c.req.header("X-Sandbox-Secret"))) {
@@ -736,16 +1164,18 @@ runsRoute.post("/:id/pre-destroy-backup", async (c) => {
   const body = await c.req.json().catch(() => null);
   const parsed = PreDestroyBackupSchema.safeParse(body);
   if (!parsed.success) {
-    return c.json({ error: parsed.error.flatten() }, 400);
+    return zodErrorResponse(c, parsed.error);
   }
 
-  const persisted = await loadPersistedRunState(id);
-  if (!persisted) {
+  const entry = runStore.get(id);
+  const persisted = entry ? undefined : await loadPersistedRunState(id);
+  const state = entry?.state ?? persisted;
+  if (!state) {
     return c.json({ error: "Run not found" }, 404);
   }
 
-  // Persist snapshot bundle in Postgres via virtual sandbox adapter or direct upsert
-  const files = parsed.data.files;
+  // Persist snapshot bundle in Postgres (env files and `.git` never stored)
+  const files = parsed.data.files.filter((f) => isSnapshotPathAllowed(f.path));
   const manifest = files.map((f) => f.path);
   const { gzipSync } = await import("node:zlib");
   const compressed = gzipSync(Buffer.from(JSON.stringify({ files }), "utf8"));
@@ -770,39 +1200,35 @@ runsRoute.post("/:id/pre-destroy-backup", async (c) => {
     });
   }
 
-  const pushRes = await pushFilesToUserGithubIfAvailable({
-    runId: id,
-    ownerEmail: persisted.ownerEmail,
+  const pushRes = await pushIdleSnapshotToPublishedRepo({
+    state,
     files: files.map((f) => ({ path: f.path, content: f.content, encoding: f.encoding })),
   });
 
-  const entry = runStore.get(id);
+  const message = pushRes.pushed
+    ? `Idle Firecracker VM backed up (${files.length} files) and pushed to ${pushRes.repoUrl} before destruction.`
+    : `Idle Firecracker VM snapshot saved (${files.length} files) before destruction.`;
   if (entry) {
     entry.sandbox = undefined;
     entry.server = undefined;
     entry.state.workDir = undefined;
     entry.state.previewUrl = undefined;
     entry.state.sandboxState = "DESTROYED";
-    broadcastEvent(
-      entry,
-      {
-        id: `${id}-${entry.state.events.length + 1}`,
-        timestamp: new Date().toISOString(),
-        phase: entry.state.phase,
-        message: pushRes.pushed
-          ? `Idle Firecracker VM backed up (${files.length} files) and pushed to ${pushRes.repoUrl} before destruction.`
-          : `Idle Firecracker VM snapshot saved (${files.length} files) before destruction.`,
-      },
-      entry.state,
-    );
-  } else {
+    emitRunEvent(entry, entry.state.phase, message);
+  } else if (persisted) {
     persisted.sandboxState = "DESTROYED";
     persisted.workDir = undefined;
     persisted.previewUrl = undefined;
+    appendRunEvent(persisted, persisted.phase, message);
     await savePersistedRunState(persisted);
   }
 
-  return c.json({ ok: true, pushedToGithub: pushRes.pushed, repoUrl: pushRes.repoUrl });
+  return c.json({
+    ok: true,
+    pushedToGithub: pushRes.pushed,
+    repoUrl: pushRes.repoUrl,
+    pushSkippedReason: pushRes.skippedReason,
+  });
 });
 
 runsRoute.post("/:id/db-config", async (c) => {
@@ -825,7 +1251,7 @@ runsRoute.post("/:id/db-config", async (c) => {
   const body = await c.req.json().catch(() => null);
   const parsed = DbConfigSchema.safeParse(body);
   if (!parsed.success) {
-    return c.json({ error: parsed.error.flatten() }, 400);
+    return zodErrorResponse(c, parsed.error);
   }
 
   const submittedDbPass = parsed.data.dbPassword?.trim();
@@ -834,6 +1260,7 @@ runsRoute.post("/:id/db-config", async (c) => {
   const mergedEnv: Record<string, string> = {
     ...(prevSecrets?.envVars ?? entry.pendingEnvVars ?? {}),
   };
+  const removedKeys = new Set<string>();
 
   let finalDbPass: string | undefined =
     submittedDbPass || prevSecrets?.dbPassword || entry.pendingDbPassword;
@@ -844,6 +1271,8 @@ runsRoute.post("/:id/db-config", async (c) => {
     finalDbPass = undefined;
     delete mergedEnv.DATABASE_URL;
     delete mergedEnv.DIRECT_URL;
+    removedKeys.add("DATABASE_URL");
+    removedKeys.add("DIRECT_URL");
     entry.state.supabaseProjectId = undefined;
     entry.state.supabaseProjectName = undefined;
     entry.state.requireDbSetup = false;
@@ -881,6 +1310,9 @@ runsRoute.post("/:id/db-config", async (c) => {
         { error: "Select or create a Supabase project, paste a custom Postgres URL, or choose Skip DB." },
         400,
       );
+    }
+    if (!isValidSupabaseProjectRef(projectId)) {
+      return c.json({ error: SUPABASE_REF_MESSAGE }, 400);
     }
     if (!finalDbPass && !mergedEnv.DATABASE_URL) {
       return c.json(
@@ -927,15 +1359,19 @@ runsRoute.post("/:id/db-config", async (c) => {
 
   entry.pendingEnvVars = mergedEnv;
   entry.pendingDbPassword = finalDbPass;
-  entry.state.envKeys = Object.keys(mergedEnv);
+  // Union with keys provisioned earlier (E4); only keys this request removed are dropped.
+  entry.state.envKeys = Array.from(
+    new Set([...entry.state.envKeys, ...Object.keys(mergedEnv)]),
+  ).filter((k) => !removedKeys.has(k));
   entry.state.dbSetupCompleted = true;
   await savePersistedRunState(entry.state);
-  await updateProjectByRunId(id, {
+  await syncProjectRow(id, {
     envKeys: entry.state.envKeys,
     supabaseProjectId: entry.state.supabaseProjectId,
     supabaseProjectName: entry.state.supabaseProjectName,
     status: "QUEUED",
   });
+  entry.projectPhase = "QUEUED";
 
   launchRunExecution(entry, {
     prompt: entry.state.prompt,
@@ -968,12 +1404,16 @@ runsRoute.get("/:id", async (c) => {
     return c.json({ error: "Run not found" }, 404);
   }
 
-  if (entry.state.phase === "READY" && entry.sandbox && !entry.server) {
+  if (entry.state.phase === "READY" && entry.sandbox && !entry.server && !entry.transitionBusy) {
     if (!entry.startingServerPromise) {
       entry.startingServerPromise = (async () => {
         try {
           const alive = entry.state.previewUrl
-            ? await fetch(`${entry.state.previewUrl}/api/health`).then((r) => r.ok).catch(() => false)
+            ? await fetch(`${entry.state.previewUrl}/api/health`, {
+                signal: AbortSignal.timeout(PREVIEW_PROBE_TIMEOUT_MS),
+              })
+                .then((r) => r.ok)
+                .catch(() => false)
             : false;
           if (!alive && entry.sandbox) {
             entry.server = await entry.sandbox.startServer();
@@ -987,7 +1427,15 @@ runsRoute.get("/:id", async (c) => {
         }
       })();
     }
-    await entry.startingServerPromise;
+    // Do not hold the request for a slow `next start`; the client polls and picks up previewUrl later.
+    let waitTimer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      entry.startingServerPromise,
+      new Promise<void>((resolve) => {
+        waitTimer = setTimeout(resolve, PREVIEW_START_WAIT_MS);
+      }),
+    ]);
+    if (waitTimer) clearTimeout(waitTimer);
   }
 
   const snapshotMeta = await loadSnapshotMetadata(entry.state.id).catch(() => undefined);
@@ -1009,19 +1457,12 @@ runsRoute.post("/:id/cancel", async (c) => {
   entry.abortController?.abort();
   entry.transitionBusy = false;
   await entry.server?.stop().catch(() => {});
-  entry.state.phase = "FAILED";
+  entry.server = undefined;
+  entry.state.confirmDestructive = false;
   entry.state.error = "Cancelled by user.";
   entry.state.finishedAt = Date.now();
-  broadcastEvent(
-    entry,
-    {
-      id: `${entry.state.id}-${entry.state.events.length + 1}`,
-      timestamp: new Date().toISOString(),
-      phase: "FAILED",
-      message: entry.state.error,
-    },
-    entry.state,
-  );
+  emitRunEvent(entry, "FAILED", entry.state.error);
+  await persistFinalState(entry).catch(() => {});
   return c.json({ ok: true });
 });
 
@@ -1044,26 +1485,18 @@ runsRoute.post("/:id/confirm", async (c) => {
   const body = await c.req.json().catch(() => null);
   const parsed = ConfirmSchema.safeParse(body);
   if (!parsed.success) {
-    return c.json({ error: parsed.error.flatten() }, 400);
+    return zodErrorResponse(c, parsed.error);
   }
 
   if (!parsed.data.confirmed) {
-    entry.state.phase = "FAILED";
     entry.state.pendingConfirmation = undefined;
     entry.state.pendingFollowUpMode = undefined;
     entry.state.pendingFollowUpPrompt = undefined;
+    entry.state.confirmDestructive = false;
     entry.state.error = "Destructive operation cancelled by user.";
     entry.state.finishedAt = Date.now();
-    broadcastEvent(
-      entry,
-      {
-        id: `${entry.state.id}-${entry.state.events.length + 1}`,
-        timestamp: new Date().toISOString(),
-        phase: "FAILED",
-        message: entry.state.error,
-      },
-      entry.state,
-    );
+    emitRunEvent(entry, "FAILED", entry.state.error);
+    await persistFinalState(entry).catch(() => {});
     return c.json({ ok: true, state: entry.state });
   }
 
@@ -1076,6 +1509,8 @@ runsRoute.post("/:id/confirm", async (c) => {
   }
 
   entry.transitionBusy = true;
+  // Single use: valid for the turn this confirmation resumes; the harness clears it when that turn
+  // ends and /iterate resets it for every new turn (S5).
   entry.state.confirmDestructive = true;
   entry.state.pendingConfirmation = undefined;
   entry.state.phase = "PLAN";
@@ -1083,15 +1518,19 @@ runsRoute.post("/:id/confirm", async (c) => {
 
   const supabaseToken = await getValidSupabaseToken(c);
   const followUp = entry.state.pendingFollowUpPrompt || entry.pendingFollowUpPrompt;
-  if (followUp && entry.sandbox) {
-    launchIterateExecution(entry, {
-      followUpPrompt: followUp,
-      clarificationAnswers: entry.state.clarificationAnswers,
-      confirmDestructive: true,
-      planApproved: entry.state.planApproved,
-      interactiveMode: true,
-      supabaseToken,
-    });
+  if (followUp) {
+    try {
+      await resumePausedFollowUp(entry, {
+        followUpPrompt: followUp,
+        clarificationAnswers: entry.state.clarificationAnswers,
+        confirmDestructive: true,
+        planApproved: entry.state.planApproved,
+        supabaseToken,
+      });
+    } catch (err) {
+      await failTransitionFromError(entry, err, "Follow-up");
+      return sandboxErrorResponse(c, err);
+    }
     return c.json({ ok: true, status: "RESUMED_ITERATE" });
   }
 
@@ -1139,7 +1578,7 @@ runsRoute.post("/:id/resume", async (c) => {
   const body = await c.req.json().catch(() => null);
   const parsed = ResumeClarifySchema.safeParse(body);
   if (!parsed.success) {
-    return c.json({ error: parsed.error.flatten() }, 400);
+    return zodErrorResponse(c, parsed.error);
   }
 
   let extraEnv: Record<string, string> = {};
@@ -1160,22 +1599,18 @@ runsRoute.post("/:id/resume", async (c) => {
     );
   }
 
+  const assetCheck = sanitizeUploadedAssets(parsed.data.assets);
+  if (!assetCheck.ok) {
+    return c.json({ error: assetCheck.error }, 400);
+  }
+  const sanitizedAssets = assetCheck.assets ?? [];
+
   const existingSecrets = await loadEncryptedRunSecrets(id);
   const mergedEnv: Record<string, string> = {
     ...(existingSecrets?.envVars ?? entry.pendingEnvVars ?? {}),
   };
   const mergedDbPass =
     submittedDbPass || existingSecrets?.dbPassword || entry.pendingDbPassword;
-
-  // Validate and sanitize uploaded assets before writing
-  const sanitizedAssets: UploadedAsset[] = [];
-  for (const a of parsed.data.assets ?? []) {
-    try {
-      sanitizedAssets.push({ ...a, filename: sanitizeAssetFilename(a.filename) });
-    } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Invalid asset" }, 400);
-    }
-  }
 
   entry.transitionBusy = true;
   entry.state.phase = "PLAN";
@@ -1194,7 +1629,7 @@ runsRoute.post("/:id/resume", async (c) => {
     }
   }
 
-  const cleanSiteName = parsed.data.siteName?.trim() || sanitizedAnswers.site_name?.trim();
+  const cleanSiteName = parsed.data.siteName?.trim() || sanitizedAnswers.site_name?.trim().slice(0, 60);
   if (cleanSiteName) {
     sanitizedAnswers.site_name = cleanSiteName;
     entry.siteNameProvided = true;
@@ -1205,7 +1640,8 @@ runsRoute.post("/:id/resume", async (c) => {
 
   entry.pendingEnvVars = mergedEnv;
   entry.pendingDbPassword = mergedDbPass;
-  entry.state.envKeys = Object.keys(mergedEnv);
+  // Never shrink: keys provisioned by the harness (Supabase URL/keys) are not in the user secrets (E4).
+  entry.state.envKeys = Array.from(new Set([...entry.state.envKeys, ...Object.keys(mergedEnv)]));
   entry.state.clarificationAnswers = {
     ...(entry.state.clarificationAnswers ?? {}),
     ...sanitizedAnswers,
@@ -1234,25 +1670,30 @@ runsRoute.post("/:id/resume", async (c) => {
   }
 
   await savePersistedRunState(entry.state);
-  await updateProjectByRunId(id, {
+  await syncProjectRow(id, {
     name: cleanSiteName || undefined,
     design: entry.state.design,
     envKeys: entry.state.envKeys,
     assets: entry.state.assets,
     status: "PLAN",
   });
+  entry.projectPhase = "PLAN";
 
   const supabaseToken = await getValidSupabaseToken(c);
 
-  if (entry.state.pendingFollowUpMode && entry.state.pendingFollowUpPrompt && entry.sandbox) {
-    launchIterateExecution(entry, {
-      followUpPrompt: entry.state.pendingFollowUpPrompt,
-      clarificationAnswers: sanitizedAnswers,
-      confirmDestructive: entry.state.confirmDestructive,
-      planApproved: entry.state.planApproved,
-      interactiveMode: true,
-      supabaseToken,
-    });
+  if (entry.state.pendingFollowUpMode && entry.state.pendingFollowUpPrompt) {
+    try {
+      await resumePausedFollowUp(entry, {
+        followUpPrompt: entry.state.pendingFollowUpPrompt,
+        clarificationAnswers: sanitizedAnswers,
+        confirmDestructive: entry.state.confirmDestructive,
+        planApproved: entry.state.planApproved,
+        supabaseToken,
+      });
+    } catch (err) {
+      await failTransitionFromError(entry, err, "Follow-up");
+      return sandboxErrorResponse(c, err);
+    }
     return c.json({ ok: true, status: "RESUMED_ITERATE" });
   }
 
@@ -1372,25 +1813,17 @@ runsRoute.post("/:id/approve-plan", async (c) => {
   const body = await c.req.json().catch(() => null);
   const parsed = ApprovePlanSchema.safeParse(body);
   if (!parsed.success) {
-    return c.json({ error: parsed.error.flatten() }, 400);
+    return zodErrorResponse(c, parsed.error);
   }
 
   if (!parsed.data.approved) {
-    entry.state.phase = "FAILED";
     entry.state.error = "Build cancelled by user during plan review.";
     entry.state.finishedAt = Date.now();
     entry.state.pendingFollowUpMode = undefined;
     entry.state.pendingFollowUpPrompt = undefined;
-    broadcastEvent(
-      entry,
-      {
-        id: `${id}-${entry.state.events.length + 1}`,
-        timestamp: new Date().toISOString(),
-        phase: "FAILED",
-        message: entry.state.error,
-      },
-      entry.state,
-    );
+    entry.state.confirmDestructive = false;
+    emitRunEvent(entry, "FAILED", entry.state.error);
+    await persistFinalState(entry).catch(() => {});
     return c.json({ ok: true, state: entry.state });
   }
 
@@ -1407,15 +1840,19 @@ runsRoute.post("/:id/approve-plan", async (c) => {
   entry.transitionBusy = true;
   const supabaseToken = await getValidSupabaseToken(c);
 
-  if (entry.state.pendingFollowUpMode && entry.state.pendingFollowUpPrompt && entry.sandbox) {
-    launchIterateExecution(entry, {
-      followUpPrompt: entry.state.pendingFollowUpPrompt,
-      clarificationAnswers: entry.state.clarificationAnswers,
-      confirmDestructive: entry.state.confirmDestructive,
-      planApproved: true,
-      interactiveMode: true,
-      supabaseToken,
-    });
+  if (entry.state.pendingFollowUpMode && entry.state.pendingFollowUpPrompt) {
+    try {
+      await resumePausedFollowUp(entry, {
+        followUpPrompt: entry.state.pendingFollowUpPrompt,
+        clarificationAnswers: entry.state.clarificationAnswers,
+        confirmDestructive: entry.state.confirmDestructive,
+        planApproved: true,
+        supabaseToken,
+      });
+    } catch (err) {
+      await failTransitionFromError(entry, err, "Follow-up");
+      return sandboxErrorResponse(c, err);
+    }
     return c.json({ ok: true, status: "PLAN_APPROVED" });
   }
 
@@ -1461,39 +1898,61 @@ runsRoute.post("/:id/replan", async (c) => {
   const body = await c.req.json().catch(() => null);
   const parsed = ReplanSchema.safeParse(body);
   if (!parsed.success) {
-    return c.json({ error: parsed.error.flatten() }, 400);
+    return zodErrorResponse(c, parsed.error);
   }
+
+  const capped = await creditCapResponse(c, session.googleUser.email);
+  if (capped) return capped;
 
   entry.transitionBusy = true;
   entry.state.phase = "PLAN";
   await savePersistedRunState(entry.state);
 
+  entry.abortController?.abort();
   const ac = new AbortController();
   entry.abortController = ac;
-  const runner = new HarnessRunner(new MultiModelRouter(), sandboxProvider);
   const tokens = createTokenCoalescer(entry.state.id);
-  void runner
-    .replan({
-      state: entry.state,
-      feedback: parsed.data.feedback,
-      sandbox: entry.sandbox,
-      signal: ac.signal,
-      onEvent: (evt, state) => {
-        tokens.flush();
-        broadcastEvent(entry, evt, state);
-      },
-      onStreamChunk: (chunk) => tokens.push(chunk),
-    })
+  void Promise.resolve()
+    .then(() =>
+      createRunner().replan({
+        state: entry.state,
+        feedback: parsed.data.feedback,
+        sandbox: entry.sandbox,
+        signal: ac.signal,
+        onEvent: (evt, state) => {
+          tokens.flush();
+          broadcastEvent(entry, evt, state);
+        },
+        onStreamChunk: (chunk) => tokens.push(chunk),
+      }),
+    )
     .then(async (state) => {
       tokens.flush();
+      if (entry.abortController !== ac) return;
       entry.state = state;
-      entry.transitionBusy = false;
-      await savePersistedRunState(state);
-      await updateProjectByRunId(state.id, { status: state.phase });
+      try {
+        await persistFinalState(entry);
+      } finally {
+        entry.transitionBusy = false;
+      }
     })
-    .catch(() => {
+    .catch(async (err) => {
       tokens.flush();
-      entry.transitionBusy = false;
+      if (ac.signal.aborted || entry.abortController !== ac) return;
+      // The previous plan is still valid: go back to review instead of failing the run (MD5).
+      try {
+        const reason = redactConnectionSecrets(err instanceof Error ? err.message : String(err));
+        emitRunEvent(
+          entry,
+          "AWAITING_PLAN_APPROVAL",
+          `Plan revision failed: ${reason.slice(0, 300)}. The previous plan is still available for review.`,
+        );
+        await persistFinalState(entry);
+      } catch {
+        // best effort
+      } finally {
+        entry.transitionBusy = false;
+      }
     });
 
   return c.json({ ok: true, status: "REPLANNING" }, 202);
@@ -1522,45 +1981,49 @@ runsRoute.post("/:id/iterate", async (c) => {
   const body = await c.req.json().catch(() => null);
   const parsed = IterateSchema.safeParse(body);
   if (!parsed.success) {
-    return c.json({ error: parsed.error.flatten() }, 400);
+    return zodErrorResponse(c, parsed.error);
   }
 
-  // Lazy rehydration if idle Firecracker/local sandbox was previously destroyed after snapshot
-  if (!entry.sandbox) {
-    const snapFiles = await loadSnapshotFiles(id).catch(() => undefined);
-    if (!snapFiles || snapFiles.length === 0) {
-      return c.json({ error: "Sandbox and snapshot not available for iteration" }, 404);
-    }
-    const secrets = await loadEncryptedRunSecrets(id);
-    const booted = await sandboxProvider.boot(id, secrets?.envVars ?? entry.pendingEnvVars ?? {});
-    await restoreSnapshotToSandbox(id, booted);
-    entry.sandbox = booted;
-    entry.state.workDir = booted.workDir;
-    entry.state.sandboxState = "RUNNING";
-  }
+  const capped = await creditCapResponse(c, session.googleUser.email);
+  if (capped) return capped;
 
   entry.transitionBusy = true;
-  await entry.server?.stop().catch(() => {});
-  entry.server = undefined;
+  const supabaseToken = await getValidSupabaseToken(c);
+
+  // Reuse a live sandbox, or restore the snapshot into a new one (with the Supabase runtime env).
+  let rehydrated = false;
+  let runtimeEnv: Record<string, string> | undefined;
+  try {
+    ({ rehydrated, runtimeEnv } = await ensureLiveSandbox(entry, { supabaseToken }));
+  } catch (err) {
+    entry.transitionBusy = false;
+    await savePersistedRunState(entry.state).catch(() => {});
+    return sandboxErrorResponse(c, err);
+  }
+
   entry.pendingFollowUpPrompt = parsed.data.prompt;
+  entry.pendingTurnRequirePlanApproval = parsed.data.requirePlanApproval;
   entry.state.pendingFollowUpPrompt = parsed.data.prompt;
   entry.state.pendingFollowUpMode = true;
   entry.state.planApproved = false;
   entry.state.clarificationAnswers = undefined;
   entry.state.clarifyingQuestions = undefined;
+  // A destructive confirmation never carries over into a new turn (S5).
+  entry.state.confirmDestructive = false;
   entry.state.phase = "PREFLIGHT";
   await savePersistedRunState(entry.state);
 
-  const supabaseToken = await getValidSupabaseToken(c);
-
   launchIterateExecution(entry, {
     followUpPrompt: parsed.data.prompt,
-    confirmDestructive: parsed.data.confirmDestructive,
+    confirmDestructive: false,
     interactiveMode: true,
     supabaseToken,
+    requirePlanApproval: parsed.data.requirePlanApproval,
+    intent: parsed.data.mode ?? "auto",
+    runtimeEnv,
   });
 
-  return c.json({ ok: true, status: "ITERATING" }, 202);
+  return c.json({ ok: true, status: "ITERATING", rehydrated }, 202);
 });
 
 runsRoute.post("/:id/migrate", async (c) => {
@@ -1569,56 +2032,99 @@ runsRoute.post("/:id/migrate", async (c) => {
     return c.json({ error: "Unauthorized" }, 401);
   }
   const entry = await getOrLoadRun(c.req.param("id"), session.googleUser.email);
-  if (!entry?.sandbox) {
-    return c.json({ error: "Sandbox not available" }, 404);
+  if (!entry) {
+    return c.json({ error: "Run not found" }, 404);
   }
-
-  const body = (await c.req.json().catch(() => ({}))) as { allowDestructive?: boolean };
-  const allowDestructive = Boolean(body.allowDestructive);
-
-  const files = await entry.sandbox.listFiles();
-  const hasPrismaSchema = files.includes("prisma/schema.prisma");
-  const sql = await entry.sandbox.readFile("supabase/migrations/001_init.sql").catch(() => "");
-
-  if (!hasPrismaSchema && !sql.trim()) {
-    return c.json({ error: "No prisma/schema.prisma or SQL migration found in sandbox" }, 404);
-  }
-
-  const supabaseToken = await getValidSupabaseToken(c);
-
-  try {
-    if (hasPrismaSchema) {
-      const pushArgv = allowDestructive
-        ? ["npx", "prisma", "db", "push", "--accept-data-loss"]
-        : ["npx", "prisma", "db", "push"];
-      const pushRes = await entry.sandbox.execArgv(pushArgv, { timeoutMs: 60_000 });
-      if (pushRes.exitCode !== 0) {
-        throw new Error(
-          redactConnectionSecrets(`${pushRes.stdout}\n${pushRes.stderr}`.trim()),
-        );
-      }
-    }
-
-    if (sql.trim() && supabaseToken && entry.state.supabaseProjectId) {
-      await runSupabaseSql(supabaseToken, entry.state.supabaseProjectId, sql, {
-        allowDestructive,
-      });
-    }
-
-    entry.state.migrationApplied = true;
-    entry.state.migrationError = undefined;
-    await savePersistedRunState(entry.state);
-    return c.json({ ok: true });
-  } catch (err) {
-    const message = redactConnectionSecrets(
-      err instanceof Error ? err.message : String(err),
+  if (entry.transitionBusy) {
+    return c.json(
+      { error: "A build or follow-up is running. Wait for it to finish before applying migrations." },
+      409,
     );
-    entry.state.migrationApplied = false;
-    entry.state.migrationError = message;
-    await savePersistedRunState(entry.state);
-    return c.json({ error: message }, 400);
+  }
+
+  const body = await c.req.json().catch(() => ({}));
+  const parsed = MigrateSchema.safeParse(body ?? {});
+  if (!parsed.success) {
+    return zodErrorResponse(c, parsed.error);
+  }
+  const allowDestructive = parsed.data.allowDestructive === true;
+  if (allowDestructive && (parsed.data.confirmationPhrase ?? "").trim() !== MIGRATE_DESTRUCTIVE_PHRASE) {
+    return c.json(
+      {
+        error: `Destructive migrations can delete data. Type "${MIGRATE_DESTRUCTIVE_PHRASE}" exactly to proceed.`,
+        code: "CONFIRMATION_REQUIRED",
+      },
+      400,
+    );
+  }
+
+  entry.transitionBusy = true;
+  try {
+    const supabaseToken = await getValidSupabaseToken(c);
+    try {
+      await ensureLiveSandbox(entry, { supabaseToken });
+    } catch (err) {
+      return sandboxErrorResponse(c, err);
+    }
+    const sandbox = entry.sandbox!;
+
+    const files = await sandbox.listFiles();
+    const hasPrismaSchema = files.includes("prisma/schema.prisma");
+    // Follow-ups write numbered migrations (001_init.sql, 002_<slug>.sql, ...) and the harness
+    // runs only the newest file per turn, so a manual retry re-applies the newest file.
+    const latestMigration = files
+      .filter((p) => /^supabase\/migrations\/\d{3}_[^/]+\.sql$/.test(p))
+      .sort()
+      .pop();
+    const sql = latestMigration ? await sandbox.readFile(latestMigration).catch(() => "") : "";
+
+    if (!hasPrismaSchema && !sql.trim()) {
+      return c.json({ error: "No prisma/schema.prisma or SQL migration found in sandbox" }, 404);
+    }
+
+    try {
+      if (hasPrismaSchema) {
+        const pushArgv = allowDestructive
+          ? ["npx", "prisma", "db", "push", "--accept-data-loss"]
+          : ["npx", "prisma", "db", "push"];
+        const pushRes = await sandbox.execArgv(pushArgv, { timeoutMs: 60_000 });
+        if (pushRes.exitCode !== 0) {
+          throw new Error(
+            redactConnectionSecrets(`${pushRes.stdout}\n${pushRes.stderr}`.trim()),
+          );
+        }
+      }
+
+      if (sql.trim() && supabaseToken && entry.state.supabaseProjectId) {
+        await runSupabaseSql(supabaseToken, entry.state.supabaseProjectId, sql, {
+          allowDestructive,
+        });
+      }
+
+      entry.state.migrationApplied = true;
+      entry.state.migrationError = undefined;
+      await savePersistedRunState(entry.state);
+      return c.json({ ok: true });
+    } catch (err) {
+      const message = redactConnectionSecrets(
+        err instanceof Error ? err.message : String(err),
+      );
+      entry.state.migrationApplied = false;
+      entry.state.migrationError = message;
+      await savePersistedRunState(entry.state);
+      return c.json({ error: message }, 400);
+    }
+  } finally {
+    entry.transitionBusy = false;
   }
 });
+
+/** Sequence number of an event id `${runId}-${n}`; undefined when it does not have that shape. */
+function eventSequence(eventId: string | undefined, runId: string): number | undefined {
+  if (!eventId || !eventId.startsWith(`${runId}-`)) return undefined;
+  const n = Number(eventId.slice(runId.length + 1));
+  return Number.isInteger(n) && n >= 0 ? n : undefined;
+}
 
 runsRoute.get("/:id/stream", async (c) => {
   const session = await getSession(c);
@@ -1630,78 +2136,115 @@ runsRoute.get("/:id/stream", async (c) => {
   if (!entry) {
     return c.json({ error: "Run not found" }, 404);
   }
+  const lastEventHeader = c.req.header("Last-Event-ID") ?? c.req.query("lastEventId");
 
-  return streamSSE(c, async (stream) => {
-    for (let i = 0; i < entry.state.events.length; i++) {
-      const evt = entry.state.events[i]!;
-      await stream.writeSSE({
-        id: evt.id ?? `${entry.state.id}-${i + 1}`,
-        event: evt.phase,
-        data: JSON.stringify(evt),
-      });
-    }
+  const response = streamSSE(c, async (stream) => {
+    const history = entry.state.events;
+    const seqOf = (evt: RunEvent, index: number) => eventSequence(evt.id, runId) ?? index + 1;
+    const maxSeq = history.reduce((m, evt, i) => Math.max(m, seqOf(evt, i)), 0);
+    // A client id beyond what this server knows (events lost in a crash) must not hide new events.
+    let lastSent = Math.min(eventSequence(lastEventHeader, runId) ?? 0, maxSeq);
 
-    if (entry.state.phase === "READY" || entry.state.phase === "FAILED") {
+    let settled = false;
+    let replaying = true;
+    const buffered: string[] = [];
+    let chain: Promise<void> = Promise.resolve();
+    let resolveDone: () => void = () => {};
+    const done = new Promise<void>((resolve) => {
+      resolveDone = resolve;
+    });
+    let heartbeat: ReturnType<typeof setInterval> | undefined;
+    let unsubscribe: (() => void) | undefined;
+
+    const cleanup = () => {
+      if (settled) return;
+      settled = true;
+      unsubscribe?.();
+      if (heartbeat) clearInterval(heartbeat);
+      entry.activeStreams = Math.max(0, entry.activeStreams - 1);
+      resolveDone();
+    };
+
+    // All writes go through one chain so replayed, live and heartbeat writes never interleave.
+    const enqueue = (fn: () => Promise<unknown>) => {
+      chain = chain
+        .then(async () => {
+          if (!settled) await fn();
+        })
+        .catch(() => cleanup());
+      return chain;
+    };
+
+    const writePhaseEvent = async (evt: RunEvent, seq: number) => {
+      if (seq <= lastSent) return;
+      lastSent = seq;
+      const id = evt.id ?? `${runId}-${seq}`;
+      // The id is also in the payload: the client de-duplicates stream events against refreshed state.
+      await stream.writeSSE({ id, event: evt.phase, data: JSON.stringify({ ...evt, id }) });
+    };
+
+    const writeDone = async (phase: RunPhase, previewUrl?: string) => {
       await stream.writeSSE({
         event: "DONE",
-        data: JSON.stringify({
-          phase: entry.state.phase,
-          previewUrl: entry.state.previewUrl,
-        }),
+        data: JSON.stringify({ phase, previewUrl }),
       });
-      return;
-    }
+    };
 
-    entry.activeStreams += 1;
-    await new Promise<void>((resolve) => {
-      let settled = false;
-      let unsubscribe: (() => void) | undefined;
-
-      const cleanup = () => {
-        if (settled) return;
-        settled = true;
-        unsubscribe?.();
-        entry.activeStreams = Math.max(0, entry.activeStreams - 1);
-        resolve();
-      };
-
-      unsubscribe = runEventBus.subscribe(runId, (rawPayload) => {
-        void (async () => {
-          try {
-            const msg = JSON.parse(rawPayload) as BusEnvelope;
-            if (msg.kind === "token") {
-              await stream.writeSSE({
-                event: "TOKEN",
-                data: JSON.stringify(msg.chunk),
-              });
-              return;
-            }
-            if (msg.kind === "phase") {
-              await stream.writeSSE({
-                id: msg.event.id ?? `${runId}-${Date.now()}`,
-                event: msg.event.phase,
-                data: JSON.stringify(msg.event),
-              });
-              if (msg.phase === "READY" || msg.phase === "FAILED") {
-                await stream.writeSSE({
-                  event: "DONE",
-                  data: JSON.stringify({
-                    phase: msg.phase,
-                    previewUrl: msg.previewUrl,
-                  }),
-                });
-                cleanup();
-              }
-            }
-          } catch {
+    const handleLive = (rawPayload: string) =>
+      enqueue(async () => {
+        const msg = JSON.parse(rawPayload) as BusEnvelope;
+        if (msg.kind === "token") {
+          await stream.writeSSE({ event: "TOKEN", data: JSON.stringify(msg.chunk) });
+          return;
+        }
+        if (msg.kind === "phase") {
+          await writePhaseEvent(msg.event, eventSequence(msg.event.id, runId) ?? lastSent + 1);
+          if (msg.phase === "READY" || msg.phase === "FAILED") {
+            await writeDone(msg.phase, msg.previewUrl);
             cleanup();
           }
-        })();
+        }
       });
 
-      stream.onAbort(cleanup);
+    entry.activeStreams += 1;
+    stream.onAbort(cleanup);
+    // Subscribe before replaying so nothing published in between is lost; duplicates are skipped by id.
+    unsubscribe = runEventBus.subscribe(runId, (raw) => {
+      if (replaying) buffered.push(raw);
+      else void handleLive(raw);
     });
+
+    history.forEach((evt, i) => {
+      void enqueue(() => writePhaseEvent(evt, seqOf(evt, i)));
+    });
+
+    const phaseNow = entry.state.phase;
+    if ((phaseNow === "READY" || phaseNow === "FAILED") && !entry.transitionBusy) {
+      void enqueue(async () => {
+        await writeDone(phaseNow, entry.state.previewUrl);
+        cleanup();
+      });
+    } else {
+      replaying = false;
+      for (const raw of buffered.splice(0)) void handleLive(raw);
+      heartbeat = setInterval(() => {
+        void enqueue(() => stream.write(": ping\n\n"));
+      }, streamHeartbeatMs);
+    }
+
+    await chain;
+    await done;
   });
+  // `no-transform` stops proxies (the Next.js `/api` rewrite) from compressing and buffering events.
+  // Set on the context too: middleware that rebuilds the response re-applies the context headers.
+  for (const [name, value] of [
+    ["Cache-Control", "no-cache, no-transform"],
+    ["X-Accel-Buffering", "no"],
+  ] as const) {
+    c.header(name, value);
+    response.headers.set(name, value);
+  }
+  return response;
 });
 
 runsRoute.get("/:id/checkpoints", async (c) => {
@@ -1801,10 +2344,11 @@ runsRoute.post("/:id/rollback", async (c) => {
   const body = await c.req.json().catch(() => null);
   const parsed = RollbackSchema.safeParse(body);
   if (!parsed.success) {
-    return c.json({ error: parsed.error.flatten() }, 400);
+    return zodErrorResponse(c, parsed.error);
   }
 
   const targetHash = parsed.data.commitHash;
+  const sandbox = entry.sandbox;
   entry.transitionBusy = true;
   const startedAtMs = Date.now();
 
@@ -1812,19 +2356,18 @@ runsRoute.post("/:id/rollback", async (c) => {
     await entry.server?.stop().catch(() => {});
     entry.server = undefined;
 
-    await entry.sandbox.gitRollback(targetHash);
-    const files = await entry.sandbox.listFiles();
+    await sandbox.gitRollback(targetHash);
+    const files = await sandbox.listFiles();
     if (files.includes("prisma/schema.prisma")) {
-      await entry.sandbox.execArgv(["npx", "prisma", "generate"], { timeoutMs: 60_000 });
+      await sandbox.execArgv(["npx", "prisma", "generate"], { timeoutMs: 60_000 });
     }
-    const buildRes = await entry.sandbox.execArgv(["npm", "run", "build"], { timeoutMs: 120_000 });
+    const buildRes = await sandbox.execArgv(["npm", "run", "build"], { timeoutMs: 120_000 });
 
     if (buildRes.exitCode !== 0) {
       const errMsg = redactConnectionSecrets(`${buildRes.stdout}\n${buildRes.stderr}`.trim()).slice(0, 500);
       entry.state.error = `Rolled back to ${targetHash.slice(0, 7)}, but build failed: ${errMsg}`;
-      entry.state.phase = "FAILED";
       entry.state.previewUrl = undefined;
-      await captureSandboxSnapshot(id, entry.sandbox, targetHash).catch(() => {});
+      await captureSandboxSnapshot(id, sandbox, targetHash).catch(() => {});
       await recordTraceSpan({
         runId: id,
         ownerEmail: entry.state.ownerEmail,
@@ -1838,26 +2381,16 @@ runsRoute.post("/:id/rollback", async (c) => {
         error: errMsg,
         attributes: { targetHash },
       });
-      broadcastEvent(
-        entry,
-        {
-          id: `${id}-${entry.state.events.length + 1}`,
-          timestamp: new Date().toISOString(),
-          phase: "FAILED",
-          message: entry.state.error,
-        },
-        entry.state,
-      );
+      emitRunEvent(entry, "FAILED", entry.state.error);
       return c.json({ ok: true, commitHash: targetHash, rebuilt: false, error: errMsg });
     }
 
-    entry.server = await entry.sandbox.startServer();
+    entry.server = await sandbox.startServer();
     entry.state.previewUrl = entry.server.previewUrl;
     entry.state.error = undefined;
-    entry.state.phase = "READY";
     entry.state.finishedAt = Date.now();
 
-    const snap = await captureSandboxSnapshot(id, entry.sandbox, targetHash).catch(() => undefined);
+    const snap = await captureSandboxSnapshot(id, sandbox, targetHash).catch(() => undefined);
     await recordTraceSpan({
       runId: id,
       ownerEmail: entry.state.ownerEmail,
@@ -1871,15 +2404,10 @@ runsRoute.post("/:id/rollback", async (c) => {
       attributes: { targetHash },
     });
     logStructured("info", "run.rollback", { runId: id, targetHash });
-    broadcastEvent(
+    emitRunEvent(
       entry,
-      {
-        id: `${id}-${entry.state.events.length + 1}`,
-        timestamp: new Date().toISOString(),
-        phase: "READY",
-        message: `Rolled back workspace to checkpoint ${targetHash.slice(0, 7)} and restarted preview.`,
-      },
-      entry.state,
+      "READY",
+      `Rolled back workspace to checkpoint ${targetHash.slice(0, 7)} and restarted preview.`,
     );
 
     return c.json({
@@ -1906,7 +2434,7 @@ runsRoute.post("/:id/rollback", async (c) => {
     return c.json({ error: message }, 400);
   } finally {
     entry.transitionBusy = false;
-    await savePersistedRunState(entry.state).catch(() => {});
+    await persistFinalState(entry).catch(() => {});
   }
 });
 
@@ -1921,8 +2449,8 @@ runsRoute.get("/:id/traces", async (c) => {
     return c.json({ error: "Run not found" }, 404);
   }
 
-  const allSpans = await listTraceSpans(id);
-  const spans = stripHeavyTracePayloads(allSpans);
+  // Slim by default (no prompts, messages, tool args/output); the database query skips them too.
+  const spans = await listTraceSpans(id);
   const summary = summarizeRunTraces(spans);
   let usageEvents: Array<{
     id: string;
@@ -1980,7 +2508,7 @@ runsRoute.get("/:id/files", async (c) => {
   }
   if (entry.sandbox) {
     const files = await entry.sandbox.listFiles();
-    return c.json({ files, source: "sandbox" });
+    return c.json({ files: files.filter(isSnapshotPathAllowed), source: "sandbox" });
   }
   const snapMeta = await loadSnapshotMetadata(id);
   if (snapMeta) {
@@ -1999,6 +2527,9 @@ runsRoute.get("/:id/file", async (c) => {
   const path = c.req.query("path");
   if (!entry || !path) {
     return c.json({ error: "Run or path not available" }, 404);
+  }
+  if (!isSnapshotPathAllowed(path)) {
+    return c.json({ error: "This file cannot be viewed." }, 403);
   }
 
   if (entry.sandbox) {
@@ -2026,6 +2557,30 @@ runsRoute.get("/:id/file", async (c) => {
   return c.json({ path, content: matched.content });
 });
 
+/** Reads every publishable file from a live sandbox (text in one batch, binaries one by one). */
+export async function collectSandboxFilesForPublish(sandbox: SandboxInstance): Promise<{
+  files: RepoFilePayload[];
+  textFiles: Array<{ path: string; content: string }>;
+}> {
+  const paths = (await sandbox.listFiles()).filter(isSnapshotPathAllowed);
+  const binaryPaths = paths.filter((p) => BINARY_EXT_RE.test(p));
+  const textPaths = paths.filter((p) => !BINARY_EXT_RE.test(p));
+  const files: RepoFilePayload[] = [];
+  const textFiles: Array<{ path: string; content: string }> = [];
+
+  const texts = await sandbox.readFiles(textPaths);
+  for (const t of texts) {
+    if (t.content === null) continue;
+    textFiles.push({ path: t.path, content: t.content });
+    files.push({ path: t.path, content: t.content, encoding: "utf-8" });
+  }
+  for (const path of binaryPaths) {
+    const buf = await sandbox.readFileBuffer(path).catch(() => undefined);
+    if (buf) files.push({ path, content: buf.toString("base64"), encoding: "base64" });
+  }
+  return { files, textFiles };
+}
+
 runsRoute.post("/:id/publish", async (c) => {
   const session = await getSession(c);
   if (!session.googleUser) {
@@ -2037,23 +2592,28 @@ runsRoute.post("/:id/publish", async (c) => {
   if (!entry) {
     return c.json({ error: "Run not found" }, 404);
   }
+  if (entry.transitionBusy) {
+    return c.json({ error: "Run transition already in progress" }, 409);
+  }
   if (!session.githubToken) {
     return c.json({ error: "GitHub not connected" }, 401);
   }
 
-  const body = (await c.req.json().catch(() => ({}))) as {
-    repoName?: string;
-    visibility?: "public" | "private";
-  };
+  const body = await c.req.json().catch(() => ({}));
+  const parsed = PublishSchema.safeParse(body ?? {});
+  if (!parsed.success) {
+    return zodErrorResponse(c, parsed.error);
+  }
   const project = await getProjectByRunId(id).catch(() => undefined);
   const repoName =
-    body.repoName?.trim() ||
+    parsed.data.repoName ||
     project?.githubRepoName ||
-    `${entry.state.appSpec?.appName ?? "next-amber-app"}-${id.slice(-4)}`;
-  const isPrivate = (body.visibility ?? project?.githubVisibility) === "private";
+    `${(entry.state.appSpec?.appName ?? "next-amber-app").replace(/[^A-Za-z0-9._-]+/g, "-")}-${id.slice(-4)}`;
+  // New repositories are private unless the user asked for public (S4).
+  const isPrivate = (parsed.data.visibility ?? project?.githubVisibility ?? "private") === "private";
 
   let files: RepoFilePayload[] = [];
-  const textFilesForScan: Array<{ path: string; content: string }> = [];
+  let textFilesForScan: Array<{ path: string; content: string }> = [];
 
   if (entry.sandbox) {
     // Capture durable snapshot before publishing & destroying sandbox
@@ -2062,47 +2622,31 @@ runsRoute.post("/:id/publish", async (c) => {
       entry.sandbox,
       entry.state.checkpoints[entry.state.checkpoints.length - 1],
     ).catch(() => {});
-
-    const paths = await entry.sandbox.listFiles();
-    const safePaths = paths.filter(
-      (p) => p === ".env.example" || (!p.startsWith(".env") && !p.startsWith(".git")),
-    );
-
-    files = await Promise.all(
-      safePaths.map(async (path) => {
-        if (BINARY_EXT_RE.test(path)) {
-          const buf = await entry.sandbox!.readFileBuffer(path);
-          return { path, content: buf.toString("base64"), encoding: "base64" as const };
-        }
-        const content = await entry.sandbox!.readFile(path);
-        textFilesForScan.push({ path, content });
-        return { path, content, encoding: "utf-8" as const };
-      }),
-    );
+    ({ files, textFiles: textFilesForScan } = await collectSandboxFilesForPublish(entry.sandbox));
   } else {
     const snapFiles: SnapshotFileEntry[] | undefined = await loadSnapshotFiles(id);
     if (!snapFiles || snapFiles.length === 0) {
       return c.json({ error: "Run sandbox and snapshot not found" }, 404);
     }
-    files = snapFiles.map((f) => {
+    for (const f of snapFiles) {
+      if (!isSnapshotPathAllowed(f.path)) continue;
       if (f.encoding === "utf-8") {
         textFilesForScan.push({ path: f.path, content: f.content });
       }
-      return { path: f.path, content: f.content, encoding: f.encoding };
-    });
+      files.push({ path: f.path, content: f.content, encoding: f.encoding });
+    }
   }
 
-  const uiPolicy = detectUiPolicyFromContext({
-    prompt: entry.state.pendingFollowUpPrompt || entry.state.prompt,
-    clarificationAnswers: entry.state.clarificationAnswers,
-    design: entry.state.design,
-  });
-  const violations = scanAntiLegacyAndSecrets(textFilesForScan, {
-    allowDestructiveSql: entry.state.confirmDestructive,
-    ...uiPolicy,
-  });
+  const violations = scanFilesBeforePush(entry.state, textFilesForScan);
   if (violations.length > 0) {
-    return c.json({ error: "Pre-push guardrail failed", violations }, 400);
+    return c.json(
+      {
+        error: `Pre-push guardrail failed: ${violations.length} issue(s) must be fixed before publishing.`,
+        details: violations,
+        violations,
+      },
+      400,
+    );
   }
 
   try {
@@ -2128,6 +2672,7 @@ runsRoute.post("/:id/publish", async (c) => {
       githubVisibility: isPrivate ? "private" : "public",
       status: "DEPLOYED",
     });
+    entry.projectPhase = "DEPLOYED";
     await markSnapshotGithubStatus(id, { pushedToGithub: true, githubRepoUrl: repoUrl }).catch(
       () => {},
     );

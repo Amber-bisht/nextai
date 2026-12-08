@@ -57,70 +57,107 @@ function getCookieSecurity(): { sameSite: "Lax" | "None"; secure: boolean } {
   };
 }
 
-export async function getSession(c: Context): Promise<SessionData> {
-  const raw = getCookie(c, COOKIE_NAME);
-  if (!raw) return {};
+interface RequestSessionCache {
+  session?: Promise<SessionData>;
+  sid?: string;
+}
 
-  const env = await decryptJson<SessionCookieEnvelope>(raw);
-  if (!env || !env.exp || env.exp < Date.now()) {
-    return {};
+// Keyed by the Hono context so getSession + getValidSupabaseToken in one request read the database once.
+const requestSessionCache = new WeakMap<Context, RequestSessionCache>();
+
+function getRequestCache(c: Context): RequestSessionCache {
+  let entry = requestSessionCache.get(c);
+  if (!entry) {
+    entry = {};
+    requestSessionCache.set(c, entry);
   }
+  return entry;
+}
 
-  if (env.sid && isDatabaseConfigured()) {
+async function readCookieEnvelope(c: Context): Promise<SessionCookieEnvelope | null> {
+  const raw = getCookie(c, COOKIE_NAME);
+  if (!raw) return null;
+  const env = await decryptJson<SessionCookieEnvelope>(raw, "session-cookie");
+  if (!env || typeof env.exp !== "number" || env.exp < Date.now()) return null;
+  return env;
+}
+
+async function loadSession(c: Context, cache: RequestSessionCache): Promise<SessionData> {
+  const env = await readCookieEnvelope(c);
+  if (!env) return {};
+
+  if (isDatabaseConfigured()) {
+    // With a session table, only a server-side row is a session: cookie-carried data is never trusted.
+    if (!env.sid || env.fallbackData !== undefined) return {};
     try {
       const row = await getPrisma().userSession.findUnique({ where: { id: env.sid } });
       if (!row || row.expiresAt.getTime() < Date.now()) {
         return {};
       }
-      const decrypted = await decryptJson<SessionData>(row.data);
-      return decrypted ?? {};
+      cache.sid = env.sid;
+      return (await decryptJson<SessionData>(row.data, "session-data")) ?? {};
     } catch {
-      return env.fallbackData ?? {};
+      return {};
     }
   }
 
   return env.fallbackData ?? {};
 }
 
+export function getSession(c: Context): Promise<SessionData> {
+  const cache = getRequestCache(c);
+  if (!cache.session) {
+    cache.session = loadSession(c, cache);
+  }
+  return cache.session;
+}
+
+export function isAdminEmail(email?: string): boolean {
+  if (!email) return false;
+  const normalized = email.trim().toLowerCase();
+  if (!normalized) return false;
+  const admins = (process.env.ADMIN_EMAILS ?? "")
+    .split(",")
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean);
+  return admins.includes(normalized);
+}
+
 export async function saveSession(c: Context, data: SessionData): Promise<void> {
   const expiresAt = new Date(Date.now() + SESSION_TTL_SECONDS * 1000);
-  let sid: string | undefined;
+  const cache = getRequestCache(c);
+  let envelope: SessionCookieEnvelope;
 
-  const existingRaw = getCookie(c, COOKIE_NAME);
-  if (existingRaw) {
-    const prevEnv = await decryptJson<SessionCookieEnvelope>(existingRaw);
-    sid = prevEnv?.sid;
-  }
-
-  let useCookieFallback = !isDatabaseConfigured();
   if (isDatabaseConfigured()) {
-    try {
-      sid = sid ?? `sess-${crypto.randomUUID()}`;
-      const encryptedPayload = await encryptJson(data);
-      await getPrisma().userSession.upsert({
-        where: { id: sid },
-        create: {
-          id: sid,
-          email: data.googleUser?.email ?? null,
-          data: encryptedPayload,
-          expiresAt,
-        },
-        update: {
-          email: data.googleUser?.email ?? null,
-          data: encryptedPayload,
-          expiresAt,
-        },
-      });
-    } catch {
-      useCookieFallback = true;
+    let sid = cache.sid;
+    if (!sid) {
+      const prevEnv = await readCookieEnvelope(c);
+      sid = prevEnv?.sid && prevEnv.fallbackData === undefined ? prevEnv.sid : undefined;
     }
+    sid = sid ?? `sess-${crypto.randomUUID()}`;
+    const encryptedPayload = await encryptJson(data, "session-data");
+    // A failed write must not silently fall back to cookie-carried data; let the caller report it.
+    await getPrisma().userSession.upsert({
+      where: { id: sid },
+      create: {
+        id: sid,
+        email: data.googleUser?.email ?? null,
+        data: encryptedPayload,
+        expiresAt,
+      },
+      update: {
+        email: data.googleUser?.email ?? null,
+        data: encryptedPayload,
+        expiresAt,
+      },
+    });
+    cache.sid = sid;
+    envelope = { sid, exp: expiresAt.getTime() };
+  } else {
+    envelope = { exp: expiresAt.getTime(), fallbackData: data };
   }
 
-  const envelope: SessionCookieEnvelope = useCookieFallback
-    ? { exp: expiresAt.getTime(), fallbackData: data }
-    : { sid, exp: expiresAt.getTime() };
-
-  const token = await encryptJson(envelope);
+  const token = await encryptJson(envelope, "session-cookie");
   const { sameSite, secure } = getCookieSecurity();
   setCookie(c, COOKIE_NAME, token, {
     httpOnly: true,
@@ -129,18 +166,21 @@ export async function saveSession(c: Context, data: SessionData): Promise<void> 
     path: "/",
     maxAge: SESSION_TTL_SECONDS,
   });
+  cache.session = Promise.resolve(data);
 }
 
 export async function clearSession(c: Context): Promise<void> {
-  const raw = getCookie(c, COOKIE_NAME);
-  if (raw && isDatabaseConfigured()) {
-    const env = await decryptJson<SessionCookieEnvelope>(raw);
-    if (env?.sid) {
-      await getPrisma().userSession.deleteMany({ where: { id: env.sid } }).catch(() => {});
+  const cache = getRequestCache(c);
+  if (isDatabaseConfigured()) {
+    const sid = cache.sid ?? (await readCookieEnvelope(c))?.sid;
+    if (sid) {
+      await getPrisma().userSession.deleteMany({ where: { id: sid } }).catch(() => {});
     }
   }
   const { sameSite, secure } = getCookieSecurity();
   deleteCookie(c, COOKIE_NAME, { path: "/", sameSite, secure });
+  cache.sid = undefined;
+  cache.session = Promise.resolve({});
 }
 
 /**

@@ -9,7 +9,9 @@ Use this offline guide whenever internet search is unavailable.
 - `src/lib/supabase/client.ts` — Browser Supabase client (Auth + Storage ONLY)
 - `src/lib/supabase/server.ts` — Server Supabase client (`await cookies()` + `getAll`/`setAll`)
 - `src/lib/supabase/proxy.ts` + `src/proxy.ts` — Next.js 16 request proxy (replaces `middleware.ts`)
-- `src/lib/env.ts` — `hasSupabaseEnv()`, `getRequiredEnv()`, `getOptionalEnv()`
+- `src/lib/env.ts` — zod v4 env schemas: `getServerEnv()` (server only), `getPublicEnv()`, `hasSupabaseEnv()`, `getRequiredEnv()`, `getOptionalEnv()` (validated lazily, never throws on import)
+- `src/lib/validation.ts` — `parseBody(schema, request)` for Route Handlers (typed data or a ready 400 response)
+- `src/app/error.tsx`, `src/app/not-found.tsx`, `src/app/loading.tsx` — default error, 404 and loading UI (theme tokens only)
 - `src/app/globals.css` — Tailwind v4 `@import "tailwindcss";` + `@theme inline` CSS tokens
 
 ## 2. Clean Architecture Split (No Client DB Calls / No RLS Bugs)
@@ -36,6 +38,39 @@ Use this offline guide whenever internet search is unavailable.
     return NextResponse.json({ items });
   }
   ```
+
+### Validating input (zod v4)
+```ts
+import { NextResponse } from "next/server";
+import { z } from "zod";
+import { parseBody } from "@/lib/validation";
+import { createClient } from "@/lib/supabase/server";
+import { getPrisma } from "@/lib/prisma";
+
+const CreateItem = z.object({
+  title: z.string().trim().min(1).max(200),
+  done: z.boolean().default(false),
+});
+
+export async function POST(request: Request) {
+  const supabase = await createClient();
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+
+  const parsed = await parseBody(CreateItem, request);
+  if (!parsed.ok) return parsed.response; // 400 { error, issues }
+
+  const item = await getPrisma().item.create({ data: { ...parsed.data, userId: user.id } });
+  return NextResponse.json({ item }, { status: 201 });
+}
+```
+- Env: add new variables to the schemas in `src/lib/env.ts`, then read them with `getServerEnv()` (server) or `getPublicEnv()` (`NEXT_PUBLIC_*` only). zod v4 errors are in `error.issues` (not `error.errors`).
+
+### Protecting routes
+- `src/proxy.ts` contains a commented route-guard example (optimistic cookie check that redirects to `/login`). Always confirm the user with `supabase.auth.getUser()` in the page or Route Handler as well.
+
+### Remote images
+- `next/image` only allows Supabase Storage (`*.supabase.co`, `*.supabase.in`). For any other remote image use a plain `<img>` or `<Image unoptimized />`.
 
 ## 3. Prisma 7 Rules (Do NOT Use Prisma 6 Syntax)
 - Keep the top of `prisma/schema.prisma` exact:

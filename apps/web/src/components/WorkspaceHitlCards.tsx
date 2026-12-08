@@ -1,6 +1,6 @@
 "use client";
 
-import type { FormEvent } from "react";
+import { memo, useState, type FormEvent } from "react";
 import {
   AlertTriangle,
   Check,
@@ -14,6 +14,7 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
+import { MIN_REPLAN_FEEDBACK_CHARS } from "@/lib/types";
 
 export interface HitlDesignPreferences {
   themeMode?: "light" | "dark" | "system";
@@ -80,6 +81,13 @@ export interface HitlAppSpec {
   implementationPlan: string[];
 }
 
+function splitList(text: string, sep: string): string[] {
+  return text
+    .split(sep)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
 const PALETTE_PRESETS = [
   { id: "modern-slate", label: "Modern Slate", swatches: ["#FFFFFF", "#0F172A", "#2563EB"] },
   { id: "midnight-amber", label: "Midnight Amber", swatches: ["#08090B", "#0F1115", "#FFC900"] },
@@ -89,7 +97,7 @@ const PALETTE_PRESETS = [
   { id: "custom", label: "Custom Hex", swatches: ["#111827", "#6366F1", "#EC4899"] },
 ] as const;
 
-export function DbSetupBannerCard({
+export const DbSetupBannerCard = memo(function DbSetupBannerCard({
   submittingDb,
   onOpenPopup,
   onSkipDb,
@@ -131,9 +139,9 @@ export function DbSetupBannerCard({
       </div>
     </div>
   );
-}
+});
 
-export function DestructiveConfirmCard({
+export const DestructiveConfirmCard = memo(function DestructiveConfirmCard({
   confirmation,
   confirmPhrase,
   submittingConfirm,
@@ -146,6 +154,7 @@ export function DestructiveConfirmCard({
   onChangePhrase: (val: string) => void;
   onConfirm: (confirmed: boolean) => void;
 }) {
+  const phraseMatches = confirmPhrase.trim() === confirmation.requiredPhrase;
   return (
     <div className="rounded-xl border border-rose-500/50 bg-[#0F1115] p-4 space-y-3 font-sans">
       <div className="flex items-start gap-2">
@@ -165,12 +174,20 @@ export function DestructiveConfirmCard({
         value={confirmPhrase}
         onChange={(e) => onChangePhrase(e.target.value)}
         placeholder={confirmation.requiredPhrase}
+        aria-label={`Type ${confirmation.requiredPhrase} to confirm`}
+        autoComplete="off"
+        spellCheck={false}
         className="w-full px-3 py-2 rounded-lg border border-[#1B1E24] bg-[#08090B] text-xs text-[#F5F3EF] focus:outline-none focus:border-rose-400"
       />
+      {confirmPhrase.trim().length > 0 && !phraseMatches && (
+        <p className="text-[11px] text-rose-300">
+          The text must match <code>{confirmation.requiredPhrase}</code> exactly.
+        </p>
+      )}
       <div className="flex gap-2">
         <button
           type="button"
-          disabled={submittingConfirm}
+          disabled={submittingConfirm || !phraseMatches}
           onClick={() => onConfirm(true)}
           className="flex-1 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-xs font-semibold text-white disabled:opacity-50"
         >
@@ -187,9 +204,9 @@ export function DestructiveConfirmCard({
       </div>
     </div>
   );
-}
+});
 
-export function ClarifyingQuestionsCard({
+export const ClarifyingQuestionsCard = memo(function ClarifyingQuestionsCard({
   pendingFollowUpMode,
   questions,
   answers,
@@ -496,9 +513,9 @@ export function ClarifyingQuestionsCard({
       </button>
     </form>
   );
-}
+});
 
-export function PlanApprovalCard({
+export const PlanApprovalCard = memo(function PlanApprovalCard({
   pendingFollowUpMode,
   pendingFollowUpPrompt,
   editedPlan,
@@ -533,6 +550,13 @@ export function PlanApprovalCard({
 }) {
   const configuredSet = new Set(configuredEnvKeys);
   const envSpecs = editedPlan.envSpecs ?? [];
+  // Raw text is kept while typing and only split into lists for the plan (W5); the parent
+  // remounts this card (key) when the server sends a new plan.
+  const [showSteps] = useState(editedPlan.implementationPlan.length > 0);
+  const [stepsText, setStepsText] = useState(editedPlan.implementationPlan.join("\n"));
+  const [routesText, setRoutesText] = useState(editedPlan.routes.join(", "));
+  const [tablesText, setTablesText] = useState(editedPlan.dbTables.join(", "));
+  const feedbackTooShort = planFeedback.trim().length < MIN_REPLAN_FEEDBACK_CHARS;
 
   return (
     <div className="rounded-xl border border-[#FFC900]/50 bg-[#0F1115] p-4 space-y-3 font-sans">
@@ -556,27 +580,21 @@ export function PlanApprovalCard({
 
       <p className="text-xs text-neutral-200 leading-relaxed">{editedPlan.summary}</p>
 
-      {editedPlan.implementationPlan.length > 0 && (
+      {showSteps && (
         <div className="space-y-1">
           <span className="text-[11px] font-medium text-neutral-400">
             Implementation Steps (one per line)
           </span>
           <textarea
-            rows={Math.min(7, Math.max(3, editedPlan.implementationPlan.length))}
-            value={editedPlan.implementationPlan.join("\n")}
-            onChange={(e) =>
+            rows={Math.min(7, Math.max(3, stepsText.split("\n").length))}
+            value={stepsText}
+            onChange={(e) => {
+              const text = e.target.value;
+              setStepsText(text);
               onChangePlan((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      implementationPlan: e.target.value
-                        .split("\n")
-                        .map((s) => s.trim())
-                        .filter(Boolean),
-                    }
-                  : prev,
-              )
-            }
+                prev ? { ...prev, implementationPlan: splitList(text, "\n") } : prev,
+              );
+            }}
             className="w-full px-2.5 py-2 rounded-lg border border-[#1B1E24] bg-[#08090B] text-[11px] text-[#F5F3EF] leading-relaxed focus:outline-none focus:border-[#FFC900]"
           />
         </div>
@@ -587,20 +605,13 @@ export function PlanApprovalCard({
           <span className="text-neutral-400">Pages / Routes</span>
           <input
             type="text"
-            value={editedPlan.routes.join(", ")}
-            onChange={(e) =>
-              onChangePlan((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      routes: e.target.value
-                        .split(",")
-                        .map((s) => s.trim())
-                        .filter(Boolean),
-                    }
-                  : prev,
-              )
-            }
+            aria-label="Pages / Routes (comma separated)"
+            value={routesText}
+            onChange={(e) => {
+              const text = e.target.value;
+              setRoutesText(text);
+              onChangePlan((prev) => (prev ? { ...prev, routes: splitList(text, ",") } : prev));
+            }}
             className="w-full px-2 py-1.5 rounded border border-[#1B1E24] bg-[#08090B] text-[11px] font-mono text-[#F5F3EF]"
           />
         </div>
@@ -608,20 +619,13 @@ export function PlanApprovalCard({
           <span className="text-neutral-400">DB Models</span>
           <input
             type="text"
-            value={editedPlan.dbTables.join(", ")}
-            onChange={(e) =>
-              onChangePlan((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      dbTables: e.target.value
-                        .split(",")
-                        .map((s) => s.trim())
-                        .filter(Boolean),
-                    }
-                  : prev,
-              )
-            }
+            aria-label="DB Models (comma separated)"
+            value={tablesText}
+            onChange={(e) => {
+              const text = e.target.value;
+              setTablesText(text);
+              onChangePlan((prev) => (prev ? { ...prev, dbTables: splitList(text, ",") } : prev));
+            }}
             className="w-full px-2 py-1.5 rounded border border-[#1B1E24] bg-[#08090B] text-[11px] font-mono text-[#F5F3EF]"
           />
         </div>
@@ -718,7 +722,7 @@ export function PlanApprovalCard({
                     <select
                       id={inputId}
                       value={val}
-                      required={Boolean(spec.required && !isConfigured)}
+                      aria-required={Boolean(spec.required && !isConfigured)}
                       aria-describedby={spec.description ? descId : undefined}
                       onChange={(e) => onChangePlanEnvVar(spec.name, e.target.value)}
                       className="w-full px-2.5 py-2 rounded-lg border border-[#1B1E24] bg-[#08090B] text-xs font-mono text-[#F5F3EF] focus:outline-none focus:border-[#FFC900]"
@@ -738,7 +742,7 @@ export function PlanApprovalCard({
                         autoCorrect="off"
                         autoCapitalize="none"
                         spellCheck={false}
-                        required={Boolean(spec.required && !isConfigured)}
+                        aria-required={Boolean(spec.required && !isConfigured)}
                         aria-describedby={spec.description ? descId : undefined}
                         value={val}
                         onChange={(e) => onChangePlanEnvVar(spec.name, e.target.value)}
@@ -774,7 +778,7 @@ export function PlanApprovalCard({
                       autoCorrect="off"
                       autoCapitalize="none"
                       spellCheck={false}
-                      required={Boolean(spec.required && !isConfigured)}
+                      aria-required={Boolean(spec.required && !isConfigured)}
                       aria-describedby={spec.description ? descId : undefined}
                       value={val}
                       onChange={(e) => onChangePlanEnvVar(spec.name, e.target.value)}
@@ -799,7 +803,8 @@ export function PlanApprovalCard({
         />
         <button
           type="submit"
-          disabled={replanning || !planFeedback.trim()}
+          disabled={replanning || feedbackTooShort}
+          title={feedbackTooShort ? `Enter at least ${MIN_REPLAN_FEEDBACK_CHARS} characters` : undefined}
           className="px-2.5 py-1.5 rounded-lg border border-[#1B1E24] bg-[#08090B] hover:border-[#FFC900] text-[11px] text-neutral-200 disabled:opacity-40"
         >
           {replanning ? "Revising..." : "Revise"}
@@ -830,4 +835,4 @@ export function PlanApprovalCard({
       </div>
     </div>
   );
-}
+});

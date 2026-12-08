@@ -2,76 +2,173 @@
   {
     "id": "landing-saas",
     "category": "landing",
-    "prompt": "Build a clean developer-tool SaaS landing page with pricing tiers, FAQ accordion, and a newsletter signup API route."
+    "prompt": "Build a clean developer-tool SaaS landing page with pricing tiers, FAQ accordion, and a newsletter signup API route at /api/newsletter.",
+    "checks": {
+      "files": ["src/app/page.tsx", "src/app/api/newsletter/route.ts"],
+      "routes": ["/"],
+      "text": [
+        { "route": "/", "contains": "pricing" },
+        { "route": "/", "contains": "faq" }
+      ],
+      "api": [
+        { "method": "POST", "path": "/api/newsletter", "body": { "email": "not-an-email" }, "expectStatus": [400, 422] },
+        { "method": "GET", "path": "/api/newsletter", "expectStatus": [200, 405] }
+      ]
+    }
   },
   {
     "id": "landing-waitlist",
     "category": "landing",
-    "prompt": "Build a product waitlist landing page with email validation, referral counter UI, and a /api/waitlist POST endpoint."
+    "prompt": "Build a product waitlist landing page with email validation, referral counter UI, and a /api/waitlist POST endpoint.",
+    "checks": {
+      "files": ["src/app/page.tsx", "src/app/api/waitlist/route.ts"],
+      "routes": ["/"],
+      "text": [{ "route": "/", "contains": "waitlist" }],
+      "api": [
+        { "method": "POST", "path": "/api/waitlist", "body": { "email": "not-an-email" }, "expectStatus": [400, 422] },
+        { "method": "POST", "path": "/api/waitlist", "body": {}, "expectStatus": [400, 422] }
+      ]
+    }
   },
   {
     "id": "landing-portfolio",
     "category": "landing",
-    "prompt": "Build a minimalist AI engineer portfolio with /projects and /writing routes and dynamic project detail pages."
+    "prompt": "Build a minimalist AI engineer portfolio with /projects and /writing routes and dynamic project detail pages at /projects/[slug].",
+    "checks": {
+      "files": ["src/app/page.tsx", "src/app/projects/page.tsx", "src/app/writing/page.tsx", "src/app/projects/[slug]/page.tsx"],
+      "routes": ["/", "/projects", "/writing", { "path": "/projects/does-not-exist-eval", "expectStatus": [404] }],
+      "text": [{ "route": "/projects", "contains": "project" }]
+    }
   },
   {
     "id": "crud-feedback",
     "category": "crud-dashboard",
-    "prompt": "Build a public feature-request & upvoting board with category filters, status badges, and /api/ideas CRUD routes."
+    "prompt": "Build a public feature-request & upvoting board with category filters, status badges, and /api/ideas CRUD routes.",
+    "checks": {
+      "files": ["src/app/page.tsx", "src/app/api/ideas/route.ts"],
+      "routes": ["/"],
+      "text": [{ "route": "/", "contains": "idea" }],
+      "api": [{ "method": "POST", "path": "/api/ideas", "body": {}, "expectStatus": [400, 422] }]
+    }
   },
   {
     "id": "crud-bookmarks",
     "category": "crud-dashboard",
-    "prompt": "Build a developer bookmark manager with tag filtering, search bar, and /api/bookmarks create/delete endpoints."
+    "prompt": "Build a developer bookmark manager with tag filtering, search bar, and /api/bookmarks create/delete endpoints.",
+    "checks": {
+      "files": ["src/app/page.tsx", "src/app/api/bookmarks/route.ts"],
+      "routes": ["/"],
+      "text": [{ "route": "/", "contains": "bookmark" }],
+      "api": [{ "method": "POST", "path": "/api/bookmarks", "body": { "url": "not a url" }, "expectStatus": [400, 422] }]
+    }
   },
   {
     "id": "crud-expenses",
     "category": "crud-dashboard",
-    "prompt": "Build a personal expense tracker dashboard with monthly summary cards, category breakdown, and /api/expenses CRUD."
+    "prompt": "Build a personal expense tracker dashboard with monthly summary cards, category breakdown, and /api/expenses CRUD.",
+    "checks": {
+      "files": ["src/app/page.tsx", "src/app/api/expenses/route.ts"],
+      "routes": ["/"],
+      "text": [{ "route": "/", "contains": "expense" }],
+      "api": [{ "method": "POST", "path": "/api/expenses", "body": { "amount": "abc" }, "expectStatus": [400, 422] }]
+    }
   },
   {
     "id": "crud-habits",
     "category": "crud-dashboard",
-    "prompt": "Build a daily habit tracker with streak calculation, 7-day grid view, and /api/habits toggle endpoint."
+    "prompt": "Build a daily habit tracker with streak calculation, 7-day grid view, and /api/habits toggle endpoint.",
+    "checks": {
+      "files": ["src/app/page.tsx"],
+      "routes": ["/"],
+      "text": [{ "route": "/", "contains": "habit" }],
+      "api": [{ "method": "POST", "path": "/api/habits", "body": {}, "expectStatus": [400, 422] }]
+    }
   },
   {
     "id": "crud-snippets",
     "category": "crud-dashboard",
-    "prompt": "Build a code snippet vault with language tags, copy-to-clipboard button, and /api/snippets CRUD routes."
+    "prompt": "Build a code snippet vault with language tags, copy-to-clipboard button, and /api/snippets CRUD routes.",
+    "checks": {
+      "files": ["src/app/page.tsx", "src/app/api/snippets/route.ts"],
+      "routes": ["/"],
+      "text": [{ "route": "/", "contains": "snippet" }],
+      "api": [{ "method": "POST", "path": "/api/snippets", "body": {}, "expectStatus": [400, 422] }]
+    }
   },
   {
     "id": "auth-notes",
     "category": "auth-db",
-    "prompt": "Build a Supabase-backed private notes app with login/signup flow using @supabase/ssr and a /dashboard route."
+    "prompt": "Build a Supabase-backed private notes app with login/signup flow using @supabase/ssr and a /dashboard route.",
+    "checks": {
+      "files": ["src/app/page.tsx", "src/app/dashboard/page.tsx", "src/app/login/page.tsx"],
+      "routes": ["/", "/login", { "path": "/dashboard", "expectStatus": [200, 302, 303, 307, 308] }],
+      "text": [{ "route": "/login", "contains": "password" }]
+    }
   },
   {
     "id": "auth-tasks",
     "category": "auth-db",
-    "prompt": "Build a team kanban task board with Supabase SSR auth guard, status columns, and task creation form."
+    "prompt": "Build a team kanban task board with Supabase SSR auth guard at /board, status columns, and a task creation form; /login lets users sign in.",
+    "checks": {
+      "files": ["src/app/board/page.tsx", "src/app/login/page.tsx"],
+      "routes": ["/", "/login", { "path": "/board", "expectStatus": [200, 302, 303, 307, 308] }],
+      "text": [{ "route": "/login", "contains": "sign in" }]
+    }
   },
   {
     "id": "auth-crm",
     "category": "auth-db",
-    "prompt": "Build a lightweight freelance client CRM with Supabase SSR auth, client status pipeline, and notes."
+    "prompt": "Build a lightweight freelance client CRM with Supabase SSR auth, a /clients pipeline page guarded by login, and notes per client.",
+    "checks": {
+      "files": ["src/app/clients/page.tsx"],
+      "routes": ["/", { "path": "/clients", "expectStatus": [200, 302, 303, 307, 308] }],
+      "text": [{ "route": "/", "contains": "client" }]
+    }
   },
   {
     "id": "auth-changelog",
     "category": "auth-db",
-    "prompt": "Build a SaaS changelog publisher with public /changelog feed and authenticated /admin composer."
+    "prompt": "Build a SaaS changelog publisher with public /changelog feed and authenticated /admin composer.",
+    "checks": {
+      "files": ["src/app/changelog/page.tsx", "src/app/admin/page.tsx"],
+      "routes": ["/changelog", { "path": "/admin", "expectStatus": [200, 302, 303, 307, 308] }],
+      "text": [{ "route": "/changelog", "contains": "changelog" }]
+    }
   },
   {
     "id": "api-webhook-inspector",
     "category": "api-webhook",
-    "prompt": "Build a webhook receiver & payload inspector with /api/webhooks/ingest POST endpoint and live event list UI."
+    "prompt": "Build a webhook receiver & payload inspector with /api/webhooks/ingest POST endpoint and live event list UI.",
+    "checks": {
+      "files": ["src/app/page.tsx", "src/app/api/webhooks/ingest/route.ts"],
+      "routes": ["/"],
+      "text": [{ "route": "/", "contains": "webhook" }],
+      "api": [
+        { "method": "POST", "path": "/api/webhooks/ingest", "body": { "event": "eval.ping", "data": { "ok": true } }, "expectStatus": [200, 201, 202] },
+        { "method": "GET", "path": "/api/webhooks/ingest", "expectStatus": [200, 405] }
+      ]
+    }
   },
   {
     "id": "api-url-shortener",
     "category": "api-webhook",
-    "prompt": "Build a URL shortener with custom slug support, click counter, /api/shorten POST, and /[slug] redirect route."
+    "prompt": "Build a URL shortener with custom slug support, click counter, /api/shorten POST, and /[slug] redirect route.",
+    "checks": {
+      "files": ["src/app/page.tsx", "src/app/api/shorten/route.ts"],
+      "routes": ["/"],
+      "text": [{ "route": "/", "contains": "shorten" }],
+      "api": [{ "method": "POST", "path": "/api/shorten", "body": { "url": "not a url" }, "expectStatus": [400, 422] }]
+    }
   },
   {
     "id": "api-uptime-monitor",
     "category": "api-webhook",
-    "prompt": "Build an endpoint uptime monitor dashboard with /api/check route that pings target URLs and reports latency."
+    "prompt": "Build an endpoint uptime monitor dashboard with /api/check route that pings target URLs and reports latency.",
+    "checks": {
+      "files": ["src/app/page.tsx", "src/app/api/check/route.ts"],
+      "routes": ["/"],
+      "text": [{ "route": "/", "contains": "uptime" }],
+      "api": [{ "method": "POST", "path": "/api/check", "body": {}, "expectStatus": [400, 422] }]
+    }
   }
 ]

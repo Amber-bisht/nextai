@@ -313,6 +313,7 @@ export async function GET() {
         state: { ...first.state, requirePlanApproval: true },
         sandbox: first.sandbox!,
         followUpPrompt: "Update pricing logic: keep price 100 and add 10 percent cutoff price 110 via api",
+        intent: "feature",
         interactiveMode: false,
         keepServerAlive: false,
       });
@@ -347,6 +348,12 @@ export async function GET() {
       expect(router.coderUserPrompts[0]).toContain("src/app/api/products/route.ts");
       const updatedRoute = await first.sandbox!.readFile("src/app/api/products/route.ts");
       expect(updatedRoute).toContain("originalPrice: Math.round(basePrice * 1.1)");
+      // C3: the turn summary comes from the coder's closing message plus the diff.
+      const lastTurn = applied.state.conversationTurns!.at(-1)!;
+      expect(lastTurn.summary).toContain("Updated pricing API.");
+      expect(lastTurn.summary).toContain("src/app/api/products/route.ts");
+      // H6: the follow-up plan was merged into the existing spec.
+      expect(applied.state.appSpec!.apiRoutes).toContain("/api/products");
     } finally {
       await first.server?.stop().catch(() => {});
       await first.sandbox?.destroy().catch(() => {});

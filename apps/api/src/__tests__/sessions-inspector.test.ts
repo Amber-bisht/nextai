@@ -88,11 +88,13 @@ describe("Session Inspector (/api/sessions & telemetry capture)", () => {
     }
   });
 
-  test("/api/sessions exposes cross-user read-only prompts, models, latency, diffs & code even after sandbox hibernation, while blocking .env.local", async () => {
+  test("/api/sessions is scoped: owner and admins read prompts, models, diffs & code after hibernation; other users get 404; .env.local blocked", async () => {
     const prevDb = process.env.DATABASE_URL;
     const prevSilent = process.env.SILENT_STRUCTURED_LOGS;
+    const prevAdmins = process.env.ADMIN_EMAILS;
     delete process.env.DATABASE_URL;
     process.env.SILENT_STRUCTURED_LOGS = "1";
+    process.env.ADMIN_EMAILS = "Admin@Example.com, ops@example.com";
 
     class TelemetryMockRouter extends MultiModelRouter {
       private coderStep = 0;
@@ -228,6 +230,12 @@ describe("Session Inspector (/api/sessions & telemetry capture)", () => {
       });
       return c.json({ ok: true });
     });
+    app.get("/login-admin", async (c) => {
+      await saveSession(c, {
+        googleUser: { id: "u-c", email: "admin@example.com", name: "Admin User" },
+      });
+      return c.json({ ok: true });
+    });
     app.route("/api/runs", runsRoute);
     app.route("/api/sessions", sessionsRoute);
 
@@ -263,6 +271,8 @@ describe("Session Inspector (/api/sessions & telemetry capture)", () => {
       const ownerCookie = ownerLogin.headers.get("set-cookie")!.split(";")[0]!;
       const viewerLogin = await app.request("/login-viewer");
       const viewerCookie = viewerLogin.headers.get("set-cookie")!.split(";")[0]!;
+      const adminLogin = await app.request("/login-admin");
+      const adminCookie = adminLogin.headers.get("set-cookie")!.split(";")[0]!;
 
       // Wait—startHarnessRun created its own StoredRun in runStore; update its state snapshot for HTTP route test
       const { loadRunEntryAnyOwner } = await import("../routes/runs");
@@ -276,9 +286,36 @@ describe("Session Inspector (/api/sessions & telemetry capture)", () => {
       const unauth = await app.request("/api/sessions");
       expect(unauth.status).toBe(401);
 
-      // 2. Another signed-in user (viewer@example.com) CAN list and inspect owner@example.com's run
-      const listRes = await app.request(`/api/sessions?q=${runId}`, {
+      // 2. Another signed-in, non-admin user cannot see or open the owner's run (S1)
+      const viewerList = await app.request(`/api/sessions?q=${runId}`, {
         headers: { Cookie: viewerCookie },
+      });
+      expect(viewerList.status).toBe(200);
+      const viewerListJson = (await viewerList.json()) as { sessions: Array<{ id: string }>; isAdmin: boolean };
+      expect(viewerListJson.isAdmin).toBe(false);
+      expect(viewerListJson.sessions.some((s) => s.id === runId)).toBe(false);
+      for (const path of [
+        `/api/sessions/${runId}`,
+        `/api/sessions/${runId}/diff`,
+        `/api/sessions/${runId}/file?path=${encodeURIComponent("src/app/page.tsx")}`,
+        `/api/runs/${runId}`,
+        `/api/runs/${runId}/traces`,
+      ]) {
+        const denied = await app.request(path, { headers: { Cookie: viewerCookie } });
+        expect(denied.status).toBe(404);
+        expect(await denied.text()).not.toContain("Inspector OK");
+      }
+
+      // 2b. The owner sees their own run in the list; an admin sees it too
+      const ownerList = await app.request(`/api/sessions?q=${runId}`, {
+        headers: { Cookie: ownerCookie },
+      });
+      expect(((await ownerList.json()) as { sessions: Array<{ id: string }> }).sessions.some((s) => s.id === runId)).toBe(true);
+      const ownerDetail = await app.request(`/api/sessions/${runId}`, { headers: { Cookie: ownerCookie } });
+      expect(ownerDetail.status).toBe(200);
+
+      const listRes = await app.request(`/api/sessions?q=${runId}`, {
+        headers: { Cookie: adminCookie },
       });
       expect(listRes.status).toBe(200);
       const listJson = (await listRes.json()) as {
@@ -294,7 +331,7 @@ describe("Session Inspector (/api/sessions & telemetry capture)", () => {
 
       // 3. Full detail inspector returns deduplicated systemPrompts, prompts/responses, tool args, model breakdown, snapshot diffs & files
       const detailRes = await app.request(`/api/sessions/${runId}`, {
-        headers: { Cookie: viewerCookie },
+        headers: { Cookie: adminCookie },
       });
       expect(detailRes.status).toBe(200);
       const detailText = await detailRes.text();
@@ -341,7 +378,7 @@ describe("Session Inspector (/api/sessions & telemetry capture)", () => {
       // 4. Snapshot file viewer reads code after VM destruction and strictly blocks .env.local
       const fileRes = await app.request(
         `/api/sessions/${runId}/file?path=${encodeURIComponent("src/app/page.tsx")}`,
-        { headers: { Cookie: viewerCookie } },
+        { headers: { Cookie: adminCookie } },
       );
       expect(fileRes.status).toBe(200);
       const fileJson = (await fileRes.json()) as { content: string };
@@ -349,7 +386,7 @@ describe("Session Inspector (/api/sessions & telemetry capture)", () => {
 
       const blockedEnvRes = await app.request(
         `/api/sessions/${runId}/file?path=${encodeURIComponent(".env.local")}`,
-        { headers: { Cookie: viewerCookie } },
+        { headers: { Cookie: adminCookie } },
       );
       expect(blockedEnvRes.status).toBe(403);
 
@@ -373,6 +410,8 @@ describe("Session Inspector (/api/sessions & telemetry capture)", () => {
       clearMemoryTracesForRun(runId);
       if (prevSilent === undefined) delete process.env.SILENT_STRUCTURED_LOGS;
       else process.env.SILENT_STRUCTURED_LOGS = prevSilent;
+      if (prevAdmins === undefined) delete process.env.ADMIN_EMAILS;
+      else process.env.ADMIN_EMAILS = prevAdmins;
       if (prevDb !== undefined) process.env.DATABASE_URL = prevDb;
     }
   }, 60_000);

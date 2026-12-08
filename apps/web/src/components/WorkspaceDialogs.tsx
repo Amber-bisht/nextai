@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { memo, useRef } from "react";
 import {
   Database,
   Eye,
@@ -14,6 +14,8 @@ import {
   X,
 } from "lucide-react";
 import type { GitCheckpointItem } from "@/components/WorkspacePhase4Panels";
+import { apiUrl } from "@/lib/api";
+import { useModalDialog } from "@/lib/hooks";
 
 export interface SupabaseProjectOption {
   id: string;
@@ -26,9 +28,8 @@ export interface SupabaseOrgOption {
   name: string;
 }
 
-export function DbSetupDialog({
+export const DbSetupDialog = memo(function DbSetupDialog({
   open,
-  apiUrl,
   projectId,
   supabaseConnected,
   supaProjects,
@@ -43,6 +44,7 @@ export function DbSetupDialog({
   customDirectUrl,
   submittingDb,
   dbError,
+  createdProjectNote,
   onMinimize,
   onSetDbMode,
   onSetSelectedSupaId,
@@ -56,7 +58,6 @@ export function DbSetupDialog({
   onSubmit,
 }: {
   open: boolean;
-  apiUrl: string;
   projectId: string;
   supabaseConnected: boolean;
   supaProjects: SupabaseProjectOption[];
@@ -71,6 +72,8 @@ export function DbSetupDialog({
   customDirectUrl: string;
   submittingDb: boolean;
   dbError: string | null;
+  /** Shown when a Supabase project was already created by an earlier attempt and will be reused. */
+  createdProjectNote?: string | null;
   onMinimize: () => void;
   onSetDbMode: (mode: "existing" | "new" | "custom") => void;
   onSetSelectedSupaId: (id: string) => void;
@@ -85,12 +88,7 @@ export function DbSetupDialog({
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
 
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) return;
-    if (open && !dialog.open) dialog.showModal();
-    if (!open && dialog.open) dialog.close();
-  }, [open]);
+  useModalDialog(dialogRef, open);
 
   return (
     <dialog
@@ -135,7 +133,7 @@ export function DbSetupDialog({
               </p>
             </div>
             <a
-              href={`${apiUrl}/api/auth/supabase?returnTo=/workspace/${projectId}`}
+              href={apiUrl(`/api/auth/supabase?returnTo=/workspace/${projectId}`)}
               className="px-3 py-2 rounded-lg bg-[#FFC900] text-[#08090B] text-xs font-semibold hover:brightness-110 inline-flex items-center gap-1.5"
             >
               <Database className="w-3.5 h-3.5" />
@@ -204,7 +202,7 @@ export function DbSetupDialog({
                   id="existing-db-password"
                   type={showDbPassword ? "text" : "password"}
                   autoFocus
-                  autoComplete="current-password"
+                  autoComplete="new-password"
                   value={dbPassword}
                   onChange={(e) => onSetDbPassword(e.target.value)}
                   placeholder="Paste your Supabase database password"
@@ -230,6 +228,11 @@ export function DbSetupDialog({
 
         {dbMode === "new" && (
           <div className="space-y-3 text-xs">
+            {createdProjectNote && (
+              <p className="rounded-lg border border-[#1B1E24] bg-[#08090B] p-2.5 text-neutral-300">
+                {createdProjectNote}
+              </p>
+            )}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="space-y-1.5">
                 <label htmlFor="new-supa-org" className="block text-neutral-300 font-medium">
@@ -316,6 +319,7 @@ export function DbSetupDialog({
                 id="custom-db-url"
                 type={showDbPassword ? "text" : "password"}
                 autoFocus
+                autoComplete="off"
                 value={customDatabaseUrl}
                 onChange={(e) => onSetCustomDatabaseUrl(e.target.value)}
                 placeholder="postgresql://postgres.ref:[PASSWORD]@...pooler.supabase.com:6543/postgres?pgbouncer=true"
@@ -329,6 +333,7 @@ export function DbSetupDialog({
               <input
                 id="custom-direct-url"
                 type={showDbPassword ? "text" : "password"}
+                autoComplete="off"
                 value={customDirectUrl}
                 onChange={(e) => onSetCustomDirectUrl(e.target.value)}
                 placeholder="postgresql://postgres.ref:[PASSWORD]@...pooler.supabase.com:5432/postgres"
@@ -370,11 +375,10 @@ export function DbSetupDialog({
       </div>
     </dialog>
   );
-}
+});
 
-export function ExportGithubDialog({
+export const ExportGithubDialog = memo(function ExportGithubDialog({
   open,
-  apiUrl,
   projectId,
   githubConnected,
   githubUser,
@@ -386,7 +390,6 @@ export function ExportGithubDialog({
   onPublish,
 }: {
   open: boolean;
-  apiUrl: string;
   projectId: string;
   githubConnected: boolean;
   githubUser: string | null;
@@ -399,12 +402,7 @@ export function ExportGithubDialog({
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
 
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) return;
-    if (open && !dialog.open) dialog.showModal();
-    if (!open && dialog.open) dialog.close();
-  }, [open]);
+  useModalDialog(dialogRef, open);
 
   return (
     <dialog
@@ -442,7 +440,7 @@ export function ExportGithubDialog({
               secrets (only <code className="text-[#FFC900]">.env.example</code>).
             </p>
             <a
-              href={`${apiUrl}/api/auth/github?returnTo=/workspace/${projectId}`}
+              href={apiUrl(`/api/auth/github?returnTo=/workspace/${projectId}`)}
               className="w-full py-2.5 px-4 rounded-lg bg-[#FFC900] text-[#08090B] font-semibold flex items-center justify-center gap-2 hover:brightness-110 transition"
             >
               <Github className="w-4 h-4" />
@@ -504,27 +502,24 @@ export function ExportGithubDialog({
       </div>
     </dialog>
   );
-}
+});
 
-export function RollbackConfirmDialog({
+export const RollbackConfirmDialog = memo(function RollbackConfirmDialog({
   candidate,
   rollingBack,
+  error,
   onClose,
   onConfirm,
 }: {
   candidate: GitCheckpointItem | null;
   rollingBack: boolean;
+  error?: string | null;
   onClose: () => void;
   onConfirm: () => void;
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
 
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) return;
-    if (candidate && !dialog.open) dialog.showModal();
-    if (!candidate && dialog.open) dialog.close();
-  }, [candidate]);
+  useModalDialog(dialogRef, Boolean(candidate));
 
   return (
     <dialog
@@ -561,6 +556,15 @@ export function RollbackConfirmDialog({
           preview server. Uncommitted edits after that checkpoint will be discarded.
         </p>
 
+        {error && (
+          <p
+            role="alert"
+            className="text-xs text-rose-300 bg-rose-950/60 border border-rose-500/40 rounded-lg px-3 py-2"
+          >
+            {error}
+          </p>
+        )}
+
         <div className="flex justify-end gap-2 pt-1">
           <button
             type="button"
@@ -584,4 +588,4 @@ export function RollbackConfirmDialog({
       </div>
     </dialog>
   );
-}
+});

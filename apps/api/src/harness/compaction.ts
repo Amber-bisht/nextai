@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { redactConnectionSecrets } from "./guardrails";
+import { redactConnectionSecrets, redactTelemetryText } from "./guardrails";
 import type { ChatMessage, MultiModelRouter, ProviderId, RouterAttemptRecord } from "./router";
 import type { VerificationResult } from "./verifier";
 
@@ -11,6 +11,8 @@ export interface CompactedAttempt {
   rootCauseSummary: string;
   targetFiles: string[];
   minimalFixHint: string;
+  /** Raw, de-duplicated error lines (head + tail), secrets redacted, <= ~4000 chars in total. */
+  errorLines: string[];
 }
 
 export interface CompactionOutput {
@@ -30,11 +32,24 @@ export interface CompactionOutput {
   };
 }
 
+export interface TscError {
+  file: string;
+  line: number;
+  col: number;
+  code: string;
+  message: string;
+}
+
 const TriageSchema = z.object({
   rootCauseSummary: z.string(),
   targetFiles: z.array(z.string()).max(6),
   minimalFixHint: z.string(),
 });
+
+const MAX_TARGET_FILES = 8;
+const ERROR_LINES_MAX_CHARS = 4_000;
+const ERROR_LINE_MAX_CHARS = 400;
+const TRIAGE_LOG_MAX_CHARS = 6_000;
 
 export function countErrors(logs: string): number {
   const matches = logs.match(
@@ -47,6 +62,7 @@ function hashLogs(logs: string): string {
   const normalized = logs
     .replace(/\d+ms/g, "")
     .replace(/:\d+:\d+/g, "")
+    .replace(/\(\d+,\d+\)/g, "")
     .slice(0, 1500);
   const hasher = new Bun.CryptoHasher("sha256");
   hasher.update(normalized);
@@ -58,9 +74,158 @@ function extractTargetFiles(logs: string): string[] {
   return Array.from(new Set(matches)).slice(0, 6);
 }
 
+// `src/a.ts(3,5): error TS2322: msg` (--pretty false) and `src/a.ts:3:5 - error TS2322: msg` (pretty).
+const TSC_LINE_RE =
+  /^(.+?)(?:\((\d+),(\d+)\)|:(\d+):(\d+))\s*(?::|-)\s*error\s+(TS\d+)\s*:\s*(.*)$/;
+
 /**
- * Compresses noisy compiler/runtime logs into a <=15-line structured summary
- * via Groq (`triage` role), returning token usage for credit metering.
+ * Parses `tsc` diagnostics (either output style) into file/line/col/code/message.
+ * Indented continuation lines are appended to the previous error's message.
+ */
+export function parseTscErrors(logs: string): TscError[] {
+  const errors: TscError[] = [];
+  let current: TscError | null = null;
+  for (const rawLine of logs.split(/\r?\n/)) {
+    const line = rawLine.replace(/\x1b\[[0-9;]*m/g, "");
+    const m = TSC_LINE_RE.exec(line.trim());
+    if (m) {
+      current = {
+        file: m[1]!.trim().replace(/^\.\//, ""),
+        line: Number(m[2] ?? m[4]),
+        col: Number(m[3] ?? m[5]),
+        code: m[6]!,
+        message: m[7]!.trim(),
+      };
+      errors.push(current);
+      continue;
+    }
+    if (current && /^\s+\S/.test(line) && !/^\s*\d+\s/.test(line) && !/^\s*~+\s*$/.test(line)) {
+      current.message = `${current.message} ${line.trim()}`.slice(0, 600);
+      continue;
+    }
+    current = null;
+  }
+  return errors;
+}
+
+function headTail(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const half = Math.floor((maxChars - 60) / 2);
+  const omitted = text.length - half * 2;
+  return `${text.slice(0, half)}\n...[${omitted} chars omitted]...\n${text.slice(-half)}`;
+}
+
+/**
+ * Raw error lines for the fixer: redacted, de-duplicated, each line capped,
+ * keeping the head and the tail of the log within ~4000 characters.
+ */
+export function buildErrorLines(logs: string, maxChars = ERROR_LINES_MAX_CHARS): string[] {
+  const seen = new Set<string>();
+  const lines: string[] = [];
+  for (const raw of redactTelemetryText(logs).split(/\r?\n/)) {
+    const line = raw.replace(/\x1b\[[0-9;]*m/g, "").replace(/\s+$/, "");
+    if (!line.trim()) continue;
+    const key = line.trim();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    lines.push(line.length > ERROR_LINE_MAX_CHARS ? `${line.slice(0, ERROR_LINE_MAX_CHARS)}...` : line);
+  }
+
+  const total = lines.reduce((n, l) => n + l.length + 1, 0);
+  if (total <= maxChars) return lines;
+
+  const headBudget = Math.floor(maxChars * 0.6);
+  const tailBudget = maxChars - headBudget - 40;
+  const head: string[] = [];
+  let used = 0;
+  for (const line of lines) {
+    if (used + line.length + 1 > headBudget) break;
+    head.push(line);
+    used += line.length + 1;
+  }
+  const tail: string[] = [];
+  used = 0;
+  for (let i = lines.length - 1; i >= head.length; i--) {
+    const line = lines[i]!;
+    if (used + line.length + 1 > tailBudget) break;
+    tail.unshift(line);
+    used += line.length + 1;
+  }
+  const omitted = lines.length - head.length - tail.length;
+  return omitted > 0 ? [...head, `... (${omitted} more lines) ...`, ...tail] : [...head, ...tail];
+}
+
+function uniqueFiles(files: Array<string | undefined>): string[] {
+  const out: string[] = [];
+  for (const f of files) {
+    if (f && !out.includes(f)) out.push(f);
+    if (out.length >= MAX_TARGET_FILES) break;
+  }
+  return out;
+}
+
+const TSC_CODE_HINTS: Record<string, string> = {
+  TS2307: "A module import cannot be resolved: fix the import path or use a package that is installed.",
+  TS2305: "An imported name is not exported by that module: check the exact export name (e.g. lucide-react icon names).",
+  TS2724: "An imported name is not exported by that module: use the suggested name.",
+  TS2339: "A property does not exist on the type: check the model/field names against the Prisma schema and types.",
+  TS2322: "A value does not match the expected type: align the value or the declared type.",
+  TS2345: "An argument does not match the parameter type: align the call with the function signature.",
+  TS7006: "A parameter implicitly has an 'any' type: add an explicit type.",
+  TS2304: "A name is not defined: import or declare it.",
+};
+
+function compactFromTsc(errors: TscError[]): Pick<CompactedAttempt, "rootCauseSummary" | "targetFiles" | "minimalFixHint"> {
+  const files = uniqueFiles(errors.map((e) => e.file));
+  const first = errors
+    .slice(0, 3)
+    .map((e) => `${e.file}:${e.line}:${e.col} ${e.code} ${e.message}`)
+    .join("; ");
+  const fileCount = new Set(errors.map((e) => e.file)).size;
+  const codeHints = Array.from(new Set(errors.map((e) => e.code)))
+    .map((code) => TSC_CODE_HINTS[code])
+    .filter((h): h is string => Boolean(h))
+    .slice(0, 3);
+  return {
+    rootCauseSummary: redactConnectionSecrets(
+      `TypeScript reported ${errors.length} error(s) in ${fileCount} file(s). First: ${first}`,
+    ),
+    targetFiles: files,
+    minimalFixHint: [
+      "Read each target file around the listed lines and fix every listed type error in one pass; do not rewrite unrelated code.",
+      ...codeHints,
+    ].join(" "),
+  };
+}
+
+function compactFromGuard(
+  result: VerificationResult,
+  safeLogs: string,
+): Pick<CompactedAttempt, "rootCauseSummary" | "targetFiles" | "minimalFixHint"> {
+  const violations = result.violations ?? [];
+  const rules = Array.from(new Set(violations.map((v) => v.rule)));
+  const first = violations
+    .slice(0, 4)
+    .map((v) => `[${v.rule}] ${v.file}: ${v.message}`)
+    .join("; ");
+  return {
+    rootCauseSummary: redactConnectionSecrets(
+      violations.length > 0
+        ? `Gate 0.5 found ${violations.length} guard violation(s) (${rules.join(", ")}). ${first}`
+        : safeLogs.split("\n").slice(0, 6).join("\n"),
+    ),
+    targetFiles:
+      violations.length > 0 ? uniqueFiles(violations.map((v) => v.file)) : extractTargetFiles(safeLogs),
+    minimalFixHint:
+      "Fix every listed violation in the named files (move, rename or edit the offending code); each line names the rule and the file.",
+  };
+}
+
+/**
+ * Turns a failed verification into a compact record for the fixer.
+ * Gate 0.5 failures, parsed `tsc` errors and infrastructure failures are
+ * compacted locally (no model call, no `usage`); anything else is triaged by
+ * the `triage` model from the head and tail of the log.
  */
 export async function compactVerificationError(
   router: MultiModelRouter,
@@ -73,6 +238,30 @@ export async function compactVerificationError(
   const errorCount = countErrors(safeLogs);
   const errorHash = hashLogs(safeLogs);
   const fallbackFiles = extractTargetFiles(safeLogs);
+  const errorLines = buildErrorLines(result.logs);
+  const base = { attempt, failedGate, errorCount, errorHash, errorLines };
+
+  if (result.infraError) {
+    return {
+      compacted: {
+        ...base,
+        rootCauseSummary: `Infrastructure failure during ${failedGate}${result.timedOut ? " (timed out)" : ""}; not a code error.`,
+        targetFiles: [],
+        minimalFixHint: "Retry the gate; do not edit code for this failure.",
+      },
+    };
+  }
+
+  if (failedGate === "GATE_0_GUARD") {
+    return { compacted: { ...base, ...compactFromGuard(result, safeLogs) } };
+  }
+
+  const tscErrors = parseTscErrors(safeLogs);
+  if (tscErrors.length > 0) {
+    return {
+      compacted: { ...base, errorCount: Math.max(errorCount, tscErrors.length), ...compactFromTsc(tscErrors) },
+    };
+  }
 
   const triageMessages: ChatMessage[] = [
     {
@@ -82,7 +271,7 @@ export async function compactVerificationError(
     },
     {
       role: "user",
-      content: `Failed Gate: ${failedGate}\n\nLogs:\n${safeLogs.slice(0, 6000)}`,
+      content: `Failed Gate: ${failedGate}\n\nLogs:\n${headTail(safeLogs, TRIAGE_LOG_MAX_CHARS)}`,
     },
   ];
 
@@ -96,10 +285,7 @@ export async function compactVerificationError(
 
     return {
       compacted: {
-        attempt,
-        failedGate,
-        errorCount,
-        errorHash,
+        ...base,
         rootCauseSummary: redactConnectionSecrets(triaged.data.rootCauseSummary),
         targetFiles:
           triaged.data.targetFiles.length > 0 ? triaged.data.targetFiles : fallbackFiles,
@@ -122,12 +308,9 @@ export async function compactVerificationError(
   } catch {
     return {
       compacted: {
-        attempt,
-        failedGate,
-        errorCount,
-        errorHash,
+        ...base,
         rootCauseSummary: safeLogs.split("\n").slice(0, 12).join("\n"),
-        targetFiles: fallbackFiles,
+        targetFiles: uniqueFiles([...fallbackFiles, ...(result.failures ?? []).map((f) => f.file)]),
         minimalFixHint: "Inspect the target files above and fix the reported type/build/runtime error.",
       },
     };

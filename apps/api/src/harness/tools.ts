@@ -1,8 +1,12 @@
+import { posix } from "node:path";
 import { z } from "zod";
 import type { SandboxInstance } from "../infra/sandbox";
 import {
   assertSafePackage,
-  validateToolWritePolicy,
+  autoFixUiPolicy,
+  scanAntiLegacyAndSecrets,
+  validateSourceWriteLayout,
+  type GuardViolation,
   type UiGuardPolicy,
 } from "./guardrails";
 import type { ToolDefinition } from "./router";
@@ -66,6 +70,286 @@ export async function installValidatedPackage(
 }
 
 const MAX_READ_CHARS = 24_000;
+
+function normalizeToolPath(relPath: string): string {
+  const slashed = relPath.replace(/\\/g, "/");
+  // Leave absolute paths alone so the sandbox path guard rejects them.
+  return slashed.startsWith("/") ? slashed : posix.normalize(slashed);
+}
+
+function formatViolations(violations: GuardViolation[]): string {
+  return violations.map((v) => `- [${v.rule}] ${v.message}`).join("\n");
+}
+
+const LAYOUT_RULES = new Set(["no-legacy-middleware", "no-pages-router", "no-root-app-dir", "no-root-source-dir"]);
+
+type PreparedWrite =
+  | { ok: true; content: string; trailer: string[] }
+  | { ok: false; error: string };
+
+/**
+ * Shared policy pipeline for writeFile/applyPatch: a wrong directory rejects the write; UI policy
+ * hits are fixed in place; unknown lucide icons reject the write; other Gate 0.5 content problems
+ * are written anyway and reported so the model can patch a line instead of rewriting the file.
+ */
+async function prepareGuardedWrite(
+  sandbox: SandboxInstance,
+  relPath: string,
+  content: string,
+  uiPolicy: UiGuardPolicy | undefined,
+  verb: "writing" | "patching",
+): Promise<PreparedWrite> {
+  const layout = validateSourceWriteLayout(relPath);
+  if (layout.length > 0) {
+    return { ok: false, error: `Error: Guardrail blocked ${verb} ${relPath}:\n${formatViolations(layout)}` };
+  }
+
+  const fixed = autoFixUiPolicy(relPath, content, uiPolicy);
+
+  const lucideError = await checkLucideImports(sandbox, relPath, fixed.content);
+  if (lucideError) {
+    return { ok: false, error: `Error: ${lucideError}\nNothing was written to ${relPath}.` };
+  }
+
+  const remaining = scanAntiLegacyAndSecrets([{ path: relPath, content: fixed.content }], uiPolicy ?? {}).filter(
+    (v) => !LAYOUT_RULES.has(v.rule),
+  );
+  const trailer: string[] = [];
+  if (fixed.fixes.length > 0) {
+    trailer.push(`Note: auto-fixed UI policy in ${relPath}: ${fixed.fixes.join("; ")}.`);
+  }
+  if (remaining.length > 0) {
+    trailer.push(`Warning: Gate 0.5 will fail until fixed:\n${formatViolations(remaining)}`);
+  }
+  return { ok: true, content: fixed.content, trailer };
+}
+
+type EditResult =
+  | { ok: true; content: string; fuzzyEdits: number[] }
+  | { ok: false; error: string };
+
+function leadingWhitespace(line: string): string {
+  return /^[ \t]*/.exec(line)?.[0] ?? "";
+}
+
+/**
+ * Whole-line match that ignores trailing whitespace and leading indentation. Returns the
+ * replaced content only when exactly one location matches.
+ */
+function applyWhitespaceTolerantEdit(
+  content: string,
+  search: string,
+  replace: string,
+): { content: string } | { matches: number } {
+  const searchLines = search.replace(/\r\n/g, "\n").split("\n");
+  const searchEndsWithNewline = searchLines.length > 1 && searchLines[searchLines.length - 1] === "";
+  if (searchEndsWithNewline) searchLines.pop();
+  while (searchLines.length > 0 && searchLines[0]!.trim() === "") searchLines.shift();
+  while (searchLines.length > 0 && searchLines[searchLines.length - 1]!.trim() === "") searchLines.pop();
+  if (searchLines.length === 0) return { matches: 0 };
+
+  const lines = content.split("\n");
+  const wanted = searchLines.map((l) => l.trim());
+  const hits: number[] = [];
+  for (let i = 0; i + wanted.length <= lines.length; i++) {
+    let ok = true;
+    for (let j = 0; j < wanted.length; j++) {
+      if (lines[i + j]!.trim() !== wanted[j]) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) hits.push(i);
+  }
+  if (hits.length !== 1) return { matches: hits.length };
+
+  const start = hits[0]!;
+  const end = start + wanted.length;
+  // Shift the replacement by the indentation difference between the file and the search block.
+  const firstSearch = searchLines.find((l) => l.trim() !== "") ?? "";
+  const firstFile = lines.slice(start, end).find((l) => l.trim() !== "") ?? "";
+  const searchIndent = leadingWhitespace(firstSearch);
+  const fileIndent = leadingWhitespace(firstFile);
+  let replaceLines = replace.replace(/\r\n/g, "\n").split("\n");
+  if (searchEndsWithNewline && replaceLines.length > 1 && replaceLines[replaceLines.length - 1] === "") {
+    replaceLines.pop();
+  }
+  if (fileIndent !== searchIndent) {
+    if (fileIndent.startsWith(searchIndent)) {
+      const extra = fileIndent.slice(searchIndent.length);
+      replaceLines = replaceLines.map((l) => (l.trim() === "" ? l : `${extra}${l}`));
+    } else if (searchIndent.startsWith(fileIndent)) {
+      const drop = searchIndent.length - fileIndent.length;
+      replaceLines = replaceLines.map((l) =>
+        leadingWhitespace(l).length >= drop ? l.slice(drop) : l.trimStart(),
+      );
+    }
+  }
+  const next = [...lines.slice(0, start), ...(replace === "" ? [] : replaceLines), ...lines.slice(end)];
+  return { content: next.join("\n") };
+}
+
+function applyEdits(original: string, edits: Array<{ search: string; replace: string }>): EditResult {
+  let content = original;
+  const fuzzyEdits: number[] = [];
+  for (let i = 0; i < edits.length; i++) {
+    const { search, replace } = edits[i]!;
+    const label = edits.length > 1 ? `edit ${i + 1}: ` : "";
+    const firstIdx = content.indexOf(search);
+    if (firstIdx !== -1) {
+      if (content.indexOf(search, firstIdx + 1) !== -1) {
+        return {
+          ok: false,
+          error: `${label}search block matched multiple locations in {path}. Include more surrounding context so the match is unique.`,
+        };
+      }
+      content = content.slice(0, firstIdx) + replace + content.slice(firstIdx + search.length);
+      continue;
+    }
+    const tolerant = applyWhitespaceTolerantEdit(content, search, replace);
+    if ("content" in tolerant) {
+      content = tolerant.content;
+      fuzzyEdits.push(i + 1);
+      continue;
+    }
+    return {
+      ok: false,
+      error:
+        tolerant.matches > 1
+          ? `${label}search block matched ${tolerant.matches} locations in {path} (ignoring whitespace). Include more surrounding context so the match is unique.`
+          : `${label}search block not found in {path}. Read the file first and copy the exact lines.`,
+    };
+  }
+  return { ok: true, content, fuzzyEdits };
+}
+
+const LUCIDE_EXPORTS_FILE = "node_modules/lucide-react/dist/esm/lucide-react.js";
+// Type-only exports that exist in the .d.ts but not in the ESM bundle.
+const LUCIDE_TYPE_EXPORTS = ["LucideIcon", "LucideProps", "IconNode", "SVGAttributes"];
+const LUCIDE_CACHE_LIMIT = 64;
+const lucideExportsCache = new Map<string, Promise<Set<string> | null>>();
+
+export function parseLucideExports(esmSource: string): Set<string> {
+  const names = new Set<string>();
+  for (const block of esmSource.matchAll(/export\s*\{([^}]*)\}/g)) {
+    for (const spec of (block[1] ?? "").split(",")) {
+      const parts = spec.trim().split(/\s+as\s+/);
+      const exported = (parts[1] ?? parts[0] ?? "").trim();
+      if (/^[A-Za-z_$][\w$]*$/.test(exported) && exported !== "default") names.add(exported);
+    }
+  }
+  if (names.size > 0) {
+    for (const t of LUCIDE_TYPE_EXPORTS) names.add(t);
+  }
+  return names;
+}
+
+async function loadLucideExports(sandbox: SandboxInstance): Promise<Set<string> | null> {
+  const key = sandbox.id;
+  let pending = lucideExportsCache.get(key);
+  if (!pending) {
+    pending = sandbox
+      .readFile(LUCIDE_EXPORTS_FILE)
+      .then((src) => {
+        const names = parseLucideExports(src);
+        return names.size > 0 ? names : null;
+      })
+      .catch(() => null);
+    if (lucideExportsCache.size >= LUCIDE_CACHE_LIMIT) {
+      const oldest = lucideExportsCache.keys().next().value;
+      if (oldest !== undefined) lucideExportsCache.delete(oldest);
+    }
+    lucideExportsCache.set(key, pending);
+  }
+  const names = await pending;
+  // Do not remember a failed load; the next write retries.
+  if (!names && lucideExportsCache.get(key) === pending) lucideExportsCache.delete(key);
+  return names;
+}
+
+export function clearLucideExportsCache(): void {
+  lucideExportsCache.clear();
+}
+
+export function extractLucideImportNames(source: string): string[] {
+  const names = new Set<string>();
+  const re = /\b(?:import|export)\s+(?:type\s+)?(?:[\w$]+\s*,\s*)?\{([^}]*)\}\s*from\s*["']lucide-react["']/g;
+  for (const m of source.matchAll(re)) {
+    const body = (m[1] ?? "").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
+    for (const spec of body.split(",")) {
+      const name = spec.trim().replace(/^type\s+/, "").split(/\s+as\s+/)[0]?.trim() ?? "";
+      if (/^[A-Za-z_$][\w$]*$/.test(name)) names.add(name);
+    }
+  }
+  return Array.from(names);
+}
+
+function editDistance(a: string, b: string): number {
+  const prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    let diag = prev[0]!;
+    prev[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const tmp = prev[j]!;
+      prev[j] = Math.min(prev[j]! + 1, prev[j - 1]! + 1, diag + (a[i - 1] === b[j - 1] ? 0 : 1));
+      diag = tmp;
+    }
+  }
+  return prev[b.length]!;
+}
+
+/** Edit distance from `a` to the closest substring of `b` (free leading/trailing text in `b`). */
+function substringDistance(a: string, b: string): number {
+  const prev = new Array<number>(b.length + 1).fill(0);
+  for (let i = 1; i <= a.length; i++) {
+    let diag = prev[0]!;
+    prev[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const tmp = prev[j]!;
+      prev[j] = Math.min(prev[j]! + 1, prev[j - 1]! + 1, diag + (a[i - 1] === b[j - 1] ? 0 : 1));
+      diag = tmp;
+    }
+  }
+  return Math.min(...prev);
+}
+
+export function nearestLucideNames(unknown: string, valid: Iterable<string>, limit = 3): string[] {
+  const target = unknown.toLowerCase();
+  const wantsAlias = /^Lucide|.Icon$/.test(unknown);
+  const scored: Array<{ name: string; score: number }> = [];
+  for (const name of valid) {
+    if (!wantsAlias && (/^Lucide[A-Z]/.test(name) || /.Icon$/.test(name))) continue;
+    const lower = name.toLowerCase();
+    const full = editDistance(target, lower);
+    const partial =
+      lower.length > target.length
+        ? substringDistance(target, lower) + 1 + 0.05 * (lower.length - target.length)
+        : full;
+    const score = Math.min(full, partial);
+    scored.push({ name, score });
+  }
+  scored.sort((x, y) => x.score - y.score || x.name.length - y.name.length || x.name.localeCompare(y.name));
+  return scored.slice(0, limit).map((s) => s.name);
+}
+
+/** Returns an error message when a TS/TSX file imports icon names lucide-react does not export. */
+async function checkLucideImports(
+  sandbox: SandboxInstance,
+  relPath: string,
+  content: string,
+): Promise<string | null> {
+  if (!/\.(ts|tsx)$/.test(relPath) || !content.includes("lucide-react")) return null;
+  const imported = extractLucideImportNames(content);
+  if (imported.length === 0) return null;
+  const valid = await loadLucideExports(sandbox);
+  if (!valid) return null;
+  const unknown = imported.filter((n) => !valid.has(n));
+  if (unknown.length === 0) return null;
+  const details = unknown
+    .map((n) => `- ${n}: did you mean ${nearestLucideNames(n, valid).join(", ")}?`)
+    .join("\n");
+  return `lucide-react has no export named ${unknown.map((n) => `"${n}"`).join(", ")}:\n${details}`;
+}
 
 /**
  * Phase-scoped Agent-Computer Interface (ACI) tools.
@@ -135,7 +419,8 @@ export const CODING_TOOLS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "writeFile",
-      description: "Create or overwrite a file in the sandbox.",
+      description:
+        "Create or overwrite a file in the sandbox. Emoji, unrequested purple classes and unrequested gradients are auto-fixed (a `Note:` line lists the fixes); a `Warning:` line lists other Gate 0.5 problems to patch. Unknown lucide-react icon names are rejected.",
       parameters: {
         type: "object",
         required: ["path", "content"],
@@ -150,14 +435,27 @@ export const CODING_TOOLS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "applyPatch",
-      description: "Replace an exact unique target string in an existing file. Prefer this for repairs.",
+      description:
+        "Edit an existing file by replacing unique target strings. Pass either one edit (`search` + `replace`) or several (`edits: [{search, replace}, ...]`), applied in order and all-or-nothing. Exact matching first; if that fails, a unique match ignoring trailing whitespace and leading indentation (whole lines) is used. Prefer this for repairs.",
       parameters: {
         type: "object",
-        required: ["path", "search", "replace"],
+        required: ["path"],
         properties: {
           path: { type: "string" },
-          search: { type: "string", description: "Exact existing text to replace" },
-          replace: { type: "string", description: "Replacement text" },
+          search: { type: "string", description: "Existing text to replace (single-edit form)" },
+          replace: { type: "string", description: "Replacement text (single-edit form)" },
+          edits: {
+            type: "array",
+            description: "Several edits applied in order (use instead of search/replace)",
+            items: {
+              type: "object",
+              required: ["search", "replace"],
+              properties: {
+                search: { type: "string", description: "Existing text to replace" },
+                replace: { type: "string", description: "Replacement text" },
+              },
+            },
+          },
         },
       },
     },
@@ -180,7 +478,7 @@ export const CODING_TOOLS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "runTypecheck",
-      description: "Run `npx tsc --noEmit` inside the sandbox to verify TypeScript types before finishing.",
+      description: "Run `tsc --noEmit` inside the sandbox to verify TypeScript types before finishing.",
       parameters: {
         type: "object",
         properties: {},
@@ -227,11 +525,30 @@ const WriteFileArgsSchema = z.object({
   content: z.string(),
 });
 
-const ApplyPatchArgsSchema = z.object({
-  path: z.string().min(1),
+const PatchEditSchema = z.object({
   search: z.string().min(1),
   replace: z.string(),
 });
+
+const ApplyPatchArgsSchema = z
+  .object({
+    path: z.string().min(1),
+    search: z.string().min(1).optional(),
+    replace: z.string().optional(),
+    edits: z.array(PatchEditSchema).min(1).max(50).optional(),
+  })
+  .superRefine((val, ctx) => {
+    const single = val.search !== undefined || val.replace !== undefined;
+    if (val.edits && single) {
+      ctx.addIssue({ code: "custom", message: "pass either edits or search/replace, not both" });
+    } else if (!val.edits && (val.search === undefined || val.replace === undefined)) {
+      ctx.addIssue({
+        code: "custom",
+        path: val.search === undefined ? ["search"] : ["replace"],
+        message: "search and replace are both required (or pass edits)",
+      });
+    }
+  });
 
 const DeleteFileArgsSchema = z.object({
   path: z.string().min(1),
@@ -300,32 +617,31 @@ export async function executeCodingTool(
 
       case "writeFile": {
         const parsed = WriteFileArgsSchema.parse(rawParsed);
-        const policyViolations = validateToolWritePolicy(parsed.path, parsed.content, uiPolicy);
-        if (policyViolations.length > 0) {
-          return `Error: Guardrail blocked writing ${parsed.path}:\n${policyViolations.map((v) => `- [${v.rule}] ${v.message}`).join("\n")}`;
-        }
-        await sandbox.writeFile(parsed.path, parsed.content);
-        return `Wrote ${parsed.path} (${parsed.content.length} chars)`;
+        const relPath = normalizeToolPath(parsed.path);
+        const prepared = await prepareGuardedWrite(sandbox, relPath, parsed.content, uiPolicy, "writing");
+        if (!prepared.ok) return prepared.error;
+        await sandbox.writeFile(relPath, prepared.content);
+        return [`Wrote ${relPath} (${prepared.content.length} chars)`, ...prepared.trailer].join("\n");
       }
 
       case "applyPatch": {
         const parsed = ApplyPatchArgsSchema.parse(rawParsed);
-        const current = await sandbox.readFile(parsed.path);
-        const firstIdx = current.indexOf(parsed.search);
-        if (firstIdx === -1) {
-          return `Error: search block not found in ${parsed.path}. Read the file first and match exact whitespace.`;
+        const relPath = normalizeToolPath(parsed.path);
+        const edits = parsed.edits ?? [{ search: parsed.search!, replace: parsed.replace! }];
+        const current = await sandbox.readFile(relPath);
+        const patched = applyEdits(current, edits);
+        if (!patched.ok) {
+          return `Error: ${patched.error.replace("{path}", relPath)}${edits.length > 1 ? " No edits were applied." : ""}`;
         }
-        const secondIdx = current.indexOf(parsed.search, firstIdx + parsed.search.length);
-        if (secondIdx !== -1) {
-          return `Error: search block matched multiple locations in ${parsed.path}. Include more surrounding context so the match is unique.`;
-        }
-        const updated = current.replace(parsed.search, () => parsed.replace);
-        const policyViolations = validateToolWritePolicy(parsed.path, updated, uiPolicy);
-        if (policyViolations.length > 0) {
-          return `Error: Guardrail blocked patching ${parsed.path}:\n${policyViolations.map((v) => `- [${v.rule}] ${v.message}`).join("\n")}`;
-        }
-        await sandbox.writeFile(parsed.path, updated);
-        return `Patched ${parsed.path}`;
+        const prepared = await prepareGuardedWrite(sandbox, relPath, patched.content, uiPolicy, "patching");
+        if (!prepared.ok) return prepared.error;
+        await sandbox.writeFile(relPath, prepared.content);
+        const fuzzyNote =
+          patched.fuzzyEdits.length > 0
+            ? [`Note: edit ${patched.fuzzyEdits.join(", ")} matched with whitespace-tolerant matching; re-read the file if indentation matters.`]
+            : [];
+        const summary = edits.length > 1 ? `Patched ${relPath} (${edits.length} edits)` : `Patched ${relPath}`;
+        return [summary, ...fuzzyNote, ...prepared.trailer].join("\n");
       }
 
       case "deleteFile": {
@@ -335,7 +651,7 @@ export async function executeCodingTool(
       }
 
       case "runTypecheck": {
-        const res = await sandbox.execArgv(["npx", "tsc", "--noEmit"], {
+        const res = await sandbox.execArgv(["./node_modules/.bin/tsc", "--noEmit", "--pretty", "false"], {
           timeoutMs: 45_000,
           signal,
         });

@@ -35,8 +35,9 @@ describe("Guardrails security suite", () => {
   });
 
   test("assertSafePath blocks .npmrc, .env*, .. traversal, and symlink escapes", () => {
-    const base = join(tmpdir(), `amber-guard-${Date.now()}`);
-    const outside = join(tmpdir(), `amber-outside-${Date.now()}.txt`);
+    const tmpRoot = process.env.TEST_TMPDIR ?? tmpdir();
+    const base = join(tmpRoot, `amber-guard-${Date.now()}`);
+    const outside = join(tmpRoot, `amber-outside-${Date.now()}.txt`);
     mkdirSync(join(base, "src"), { recursive: true });
     writeFileSync(outside, "SECRET=123", "utf8");
     symlinkSync(outside, join(base, "src/escape.txt"));
@@ -47,9 +48,12 @@ describe("Guardrails security suite", () => {
       expect(() => assertSafePath(base, ".env.local")).toThrow("Guardrail:");
       expect(() => assertSafePath(base, "src/../.env.local")).toThrow("Guardrail:");
       expect(() => assertSafePath(base, "../../etc/passwd")).toThrow("Guardrail:");
+      // TL1: protected names and .git are checked after resolving the path
+      expect(() => assertSafePath(base, "src/../package.json")).toThrow("protected");
+      expect(() => assertSafePath(base, "src/../.git/config", { allowProtected: true })).toThrow(".git");
 
       // Symlink pointing outside sandbox root
-      const linkOutsideDir = join(tmpdir(), `amber-outside-dir-${Date.now()}`);
+      const linkOutsideDir = join(tmpRoot, `amber-outside-dir-${Date.now()}`);
       mkdirSync(linkOutsideDir, { recursive: true });
       symlinkSync(linkOutsideDir, join(base, "src/linked-dir"));
       expect(() => assertSafePath(base, "src/linked-dir/pwn.ts")).toThrow("symlink traversal");

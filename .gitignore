@@ -7,3 +7,8 @@ dist/
 .data/
 apps/api/src/generated/
 *.log
+*.tsbuildinfo
+
+# Eval output
+apps/api/src/evals/results*.json
+apps/api/src/evals/results/

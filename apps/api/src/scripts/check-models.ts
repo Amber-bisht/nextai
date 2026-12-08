@@ -155,6 +155,34 @@ async function probeModel(provider: ProviderId, model: string): Promise<ProbeRes
   }
 }
 
+const DEFAULT_PROBE_CONCURRENCY = 4;
+
+/** `--concurrency N` or env CHECK_MODELS_CONCURRENCY; defaults to 4 so probes do not trip rate limits. */
+function probeConcurrency(): number {
+  const idx = process.argv.indexOf("--concurrency");
+  const raw = idx !== -1 ? process.argv[idx + 1] : process.env.CHECK_MODELS_CONCURRENCY;
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 0 ? Math.min(n, 32) : DEFAULT_PROBE_CONCURRENCY;
+}
+
+/** Runs `fn` over `items` with at most `limit` in flight; results keep the input order. */
+export async function mapWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await fn(items[index]!, index);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(Math.max(1, limit), items.length) }, worker));
+  return results;
+}
+
 async function main() {
   console.log("=== ENV KEY STATUS ===");
   for (const p of ["nvidia", "groq", "openrouter"] as const) {
@@ -259,7 +287,9 @@ async function main() {
   }
 
   console.log("\n=== LIVE COMPLETION PROBES & RATE-LIMIT HEADERS ===");
-  const results = await Promise.all(targets.map((t) => probeModel(t.provider, t.model)));
+  const concurrency = probeConcurrency();
+  console.log(`Probing ${targets.length} model(s), ${concurrency} at a time...`);
+  const results = await mapWithConcurrency(targets, concurrency, (t) => probeModel(t.provider, t.model));
   for (let i = 0; i < results.length; i++) {
     const r = results[i]!;
     const roles = targets[i]!.roles.join(",");
@@ -279,7 +309,9 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (import.meta.main) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

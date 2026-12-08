@@ -5,6 +5,7 @@ import { formatConversationMemoryBlock, HarnessRunner, type ConversationTurn, ty
 import {
   clearMemoryTracesForRun,
   EventFanoutBus,
+  flushTelemetry,
   listTraceSpans,
   newTraceId,
   recordTraceSpan,
@@ -122,6 +123,8 @@ describe("Phase 4: Token Streaming, Conversation Memory, Diff/Rollback & Observa
         durationMs: 120,
       });
 
+      // Inserts are queued; drain them before reading back.
+      await flushTelemetry();
       const spans = await listTraceSpans(runId);
       expect(spans.length).toBe(4);
       expect(spans[2]?.error).not.toContain("secretpw123");
@@ -335,6 +338,7 @@ describe("Phase 4: Token Streaming, Conversation Memory, Diff/Rollback & Observa
       // Verify iterate planner received structured conversation memory from turn 1
       expect(router.capturedPlannerPrompts[1]).toContain("<conversation_memory>");
 
+      await flushTelemetry();
       const spans = await listTraceSpans(runId);
       const summary = summarizeRunTraces(spans);
       expect(summary.llmCalls).toBeGreaterThanOrEqual(4);

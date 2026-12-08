@@ -3,19 +3,17 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { ArrowRight, GitBranch, ShieldCheck, Terminal, Zap } from "lucide-react";
-
-const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4000";
+import { apiUrl, fetchAuthStatus } from "@/lib/api";
 
 export default function LandingPage() {
   const [authenticated, setAuthenticated] = useState(false);
 
   useEffect(() => {
-    fetch(`${API_URL}/api/auth/status`, { credentials: "include" })
-      .then((r) => r.json())
-      .then((d: { authenticated?: boolean }) => {
-        if (d.authenticated) setAuthenticated(true);
-      })
-      .catch(() => {});
+    const controller = new AbortController();
+    void fetchAuthStatus(controller.signal).then((status) => {
+      if (!controller.signal.aborted && status?.authenticated) setAuthenticated(true);
+    });
+    return () => controller.abort();
   }, []);
 
   return (
@@ -38,7 +36,7 @@ export default function LandingPage() {
           </Link>
         ) : (
           <a
-            href={`${API_URL}/api/auth/google`}
+            href={apiUrl("/api/auth/google")}
             className="text-xs font-medium px-4 py-2 rounded-lg border border-[#1B1E24] text-[#F5F3EF] hover:border-[#FFC900]/60 transition"
           >
             Sign in
@@ -75,7 +73,7 @@ export default function LandingPage() {
               </Link>
             ) : (
               <a
-                href={`${API_URL}/api/auth/google`}
+                href={apiUrl("/api/auth/google")}
                 className="inline-flex items-center gap-2.5 bg-[#FFC900] text-[#08090B] font-semibold text-sm px-6 py-3 rounded-lg hover:brightness-105 transition"
               >
                 Continue with Google <ArrowRight className="w-4 h-4" />

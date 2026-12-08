@@ -1,10 +1,24 @@
-import { Pool } from "pg";
-import { assertSafeExternalPostgresUrl, redactConnectionSecrets } from "../harness/guardrails";
+import { isIP } from "node:net";
+import { Pool, type PoolConfig } from "pg";
+import {
+  analyzeSqlSafety,
+  isValidSupabaseProjectRef,
+  redactConnectionSecrets,
+  requiresSqlConfirmation,
+  resolveSafePostgresTarget,
+} from "../harness/guardrails";
 
 const SUPABASE_API = "https://api.supabase.com/v1";
 
-const DESTRUCTIVE_SQL_CHECK_RE =
-  /\b(DROP\s+(?:DATABASE|SCHEMA|TABLE)\b|TRUNCATE\s+(?:TABLE\s+)?[A-Za-z0-9_."]+|DELETE\s+FROM\s+[A-Za-z0-9_."]+\s*(?:;|$))/i;
+function assertProjectRef(projectRef: string): string {
+  if (!isValidSupabaseProjectRef(projectRef)) {
+    throw new Error("Invalid Supabase project ref (expected 20 lowercase letters/digits).");
+  }
+  return projectRef;
+}
+
+const HOSTNAME_RE = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
+const REGION_RE = /^[a-z0-9-]{2,32}$/;
 
 export interface SupabaseProject {
   id: string;
@@ -49,8 +63,8 @@ export function listSupabaseProjects(token: string): Promise<SupabaseProject[]> 
   return supaFetch<SupabaseProject[]>(token, "/projects");
 }
 
-export function getSupabaseProject(token: string, projectRef: string): Promise<SupabaseProject> {
-  return supaFetch<SupabaseProject>(token, `/projects/${projectRef}`);
+export async function getSupabaseProject(token: string, projectRef: string): Promise<SupabaseProject> {
+  return supaFetch<SupabaseProject>(token, `/projects/${assertProjectRef(projectRef)}`);
 }
 
 export async function waitForSupabaseProjectReady(
@@ -100,6 +114,7 @@ export async function getSupabaseProjectEnv(
   NEXT_PUBLIC_SUPABASE_ANON_KEY: string;
   SUPABASE_SERVICE_ROLE_KEY: string;
 }> {
+  assertProjectRef(projectRef);
   let keys: Array<{ name: string; api_key: string }> = [];
   for (let i = 0; i < 3; i++) {
     keys = await supaFetch<Array<{ name: string; api_key: string }>>(
@@ -130,12 +145,16 @@ export async function runSupabaseSql(
   sql: string,
   opts: { allowDestructive?: boolean } = {},
 ): Promise<unknown> {
+  assertProjectRef(projectRef);
   const trimmed = sql.trim();
   if (!trimmed) return { skipped: true };
 
-  if (!opts.allowDestructive && DESTRUCTIVE_SQL_CHECK_RE.test(trimmed)) {
+  if (!opts.allowDestructive && requiresSqlConfirmation(trimmed)) {
+    const reasons = analyzeSqlSafety(trimmed).reasons;
     throw new Error(
-      "Guardrail: Destructive SQL (DROP/TRUNCATE/unguarded DELETE) requires explicit user confirmation before executing against Supabase.",
+      `Guardrail: this SQL needs explicit user confirmation before it runs against Supabase (${
+        reasons.length > 0 ? reasons.join("; ") : "destructive or non-allowlisted statements"
+      }).`,
     );
   }
 
@@ -151,16 +170,21 @@ export async function getSupabasePoolerConfig(
 ): Promise<SupabasePoolerConfig[]> {
   return supaFetch<SupabasePoolerConfig[]>(
     token,
-    `/projects/${projectRef}/config/database/pooler`,
+    `/projects/${assertProjectRef(projectRef)}/config/database/pooler`,
   );
 }
 
+/**
+ * Pooler URLs for a Supabase project. Both require TLS (`sslmode=require`); DATABASE_URL goes through
+ * the transaction pooler (`pgbouncer=true`), DIRECT_URL through the session pooler.
+ */
 export async function buildSupabasePostgresUrls(params: {
   token: string;
   projectRef: string;
   dbPassword: string;
   region?: string;
 }): Promise<{ DATABASE_URL: string; DIRECT_URL: string }> {
+  assertProjectRef(params.projectRef);
   let poolerHost = "";
   let dbName = "postgres";
 
@@ -169,7 +193,7 @@ export async function buildSupabasePostgresUrls(params: {
     const primary = configs.find((c) => c.db_host) ?? configs[0];
     if (primary?.db_host) {
       poolerHost = primary.db_host;
-      if (primary.db_name) dbName = primary.db_name;
+      if (primary.db_name && /^[A-Za-z0-9_-]{1,63}$/.test(primary.db_name)) dbName = primary.db_name;
     } else if (primary?.connectionString) {
       const m = primary.connectionString.match(/@([^:/]+):/);
       if (m?.[1]) poolerHost = m[1];
@@ -177,36 +201,115 @@ export async function buildSupabasePostgresUrls(params: {
   } catch {
     // Fallback below using project region
   }
+  if (poolerHost && !HOSTNAME_RE.test(poolerHost)) poolerHost = "";
 
   if (!poolerHost) {
     const proj = await getSupabaseProject(params.token, params.projectRef).catch(() => null);
-    const region = params.region ?? proj?.region ?? "us-east-1";
+    const rawRegion = params.region ?? proj?.region ?? "us-east-1";
+    const region = REGION_RE.test(rawRegion) ? rawRegion : "us-east-1";
     poolerHost = `aws-0-${region}.pooler.supabase.com`;
   }
 
   const encodedPass = encodeURIComponent(params.dbPassword);
+  const user = `postgres.${params.projectRef}`;
   return {
-    DATABASE_URL: `postgresql://postgres.${params.projectRef}:${encodedPass}@${poolerHost}:6543/${dbName}?pgbouncer=true`,
-    DIRECT_URL: `postgresql://postgres.${params.projectRef}:${encodedPass}@${poolerHost}:5432/${dbName}`,
+    DATABASE_URL: `postgresql://${user}:${encodedPass}@${poolerHost}:6543/${dbName}?pgbouncer=true&sslmode=require`,
+    DIRECT_URL: `postgresql://${user}:${encodedPass}@${poolerHost}:5432/${dbName}?sslmode=require`,
   };
 }
 
-export async function verifyPostgresConnection(connectionString: string): Promise<void> {
-  await assertSafeExternalPostgresUrl(connectionString);
-  const pool = new Pool({
-    connectionString,
+/**
+ * Everything a sandbox needs to talk to the user's Supabase project: API URL and keys, plus the
+ * pooler URLs when the database password is known. Used on first build and on rehydrate.
+ */
+export async function fetchSupabaseRuntimeEnv(params: {
+  token: string;
+  projectRef: string;
+  dbPassword?: string;
+  region?: string;
+}): Promise<Record<string, string>> {
+  assertProjectRef(params.projectRef);
+  const env: Record<string, string> = {
+    ...(await getSupabaseProjectEnv(params.token, params.projectRef)),
+  };
+  if (params.dbPassword) {
+    Object.assign(
+      env,
+      await buildSupabasePostgresUrls({
+        token: params.token,
+        projectRef: params.projectRef,
+        dbPassword: params.dbPassword,
+        region: params.region,
+      }),
+    );
+  }
+  return env;
+}
+
+/**
+ * Pool configs to try, in order, for a vetted target. Connects to the resolved address (no second
+ * DNS lookup). TLS follows libpq `sslmode=require`: encrypted, SNI = hostname, certificate not
+ * verified. Plain TCP only when the URL says `sslmode=disable`. No connection string is passed,
+ * because a `sslmode` inside it would override the explicit `ssl` options.
+ */
+export function buildPostgresPoolConfigs(target: {
+  url: string;
+  hostname: string;
+  address: string;
+  port: number;
+}): { tls: PoolConfig; plain: PoolConfig; sslDisabled: boolean } {
+  const parsed = new URL(target.url);
+  const base: PoolConfig = {
+    host: target.address,
+    port: target.port,
+    user: decodeURIComponent(parsed.username),
+    password: decodeURIComponent(parsed.password),
+    database: decodeURIComponent(parsed.pathname.replace(/^\//, "")) || "postgres",
     max: 1,
     connectionTimeoutMillis: 8_000,
-  });
+  };
+  const tlsOptions: { rejectUnauthorized: false; servername?: string } = { rejectUnauthorized: false };
+  if (!isIP(target.hostname)) tlsOptions.servername = target.hostname;
+  return {
+    tls: { ...base, ssl: tlsOptions },
+    plain: { ...base, ssl: false },
+    sslDisabled: parsed.searchParams.get("sslmode")?.toLowerCase() === "disable",
+  };
+}
+
+export function isSslUnsupportedError(message: string): boolean {
+  return /does not support ssl|ssl.*not (?:supported|enabled)|server does not support/i.test(message);
+}
+
+async function trySelectOne(config: PoolConfig): Promise<void> {
+  const pool = new Pool(config);
   try {
     await pool.query("SELECT 1");
+  } finally {
+    await pool.end().catch(() => {});
+  }
+}
+
+export async function verifyPostgresConnection(connectionString: string): Promise<void> {
+  const target = await resolveSafePostgresTarget(connectionString);
+  const configs = buildPostgresPoolConfigs(target);
+  try {
+    if (configs.sslDisabled) {
+      await trySelectOne(configs.plain);
+      return;
+    }
+    try {
+      await trySelectOne(configs.tls);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!isSslUnsupportedError(msg)) throw err;
+      await trySelectOne(configs.plain);
+    }
   } catch (err) {
     const raw = err instanceof Error ? err.message : String(err);
     throw new Error(
       `PostgreSQL connection check failed (${redactConnectionSecrets(raw)}). Verify your Supabase database password.`,
     );
-  } finally {
-    await pool.end().catch(() => {});
   }
 }
 

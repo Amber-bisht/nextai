@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { z } from "zod";
 import { getSession, getValidSupabaseToken } from "../infra/session";
+import { zodErrorResponse } from "./http";
 import {
   createSupabaseProject,
   listSupabaseOrgs,
@@ -51,8 +52,8 @@ supabaseRoute.get("/orgs", async (c) => {
 
 const CreateProjectSchema = z.object({
   name: z.string().min(3).max(40),
-  organization_id: z.string().min(1),
-  region: z.string().optional(),
+  organization_id: z.string().min(1).max(100),
+  region: z.string().max(50).optional(),
   db_pass: z.string().min(8).max(72).optional(),
 });
 
@@ -68,7 +69,7 @@ supabaseRoute.post("/projects", async (c) => {
   const body = await c.req.json().catch(() => null);
   const parsed = CreateProjectSchema.safeParse(body);
   if (!parsed.success) {
-    return c.json({ error: parsed.error.flatten() }, 400);
+    return zodErrorResponse(c, parsed.error);
   }
 
   try {

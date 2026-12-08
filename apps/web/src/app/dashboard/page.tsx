@@ -22,16 +22,9 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-
-const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4000";
-
-interface AuthStatus {
-  authenticated: boolean;
-  user: { name: string; email: string } | null;
-  githubConnected: boolean;
-  githubUser: string | null;
-  supabaseConnected: boolean;
-}
+import { apiFetch, apiUrl, fetchAuthStatus, type AuthStatus } from "@/lib/api";
+import { readFileAsBase64, useModalDialog } from "@/lib/hooks";
+import { MIN_PROJECT_PROMPT_CHARS, type ProjectRecord } from "@/lib/types";
 
 interface DesignPreferences {
   themeMode?: "light" | "dark" | "system";
@@ -40,25 +33,6 @@ interface DesignPreferences {
   primaryColor?: string;
   accentColor?: string;
   backgroundColor?: string;
-}
-
-interface ProjectRecord {
-  id: string;
-  name: string;
-  prompt: string;
-  runId: string;
-  design?: DesignPreferences;
-  envKeys?: string[];
-  assets?: string[];
-  supabaseProjectName?: string;
-  githubRepoName?: string;
-  githubVisibility?: "public" | "private";
-  repoUrl?: string;
-  vercelDeployUrl?: string;
-  status: string;
-  creditsUsed?: number;
-  createdAt: string;
-  updatedAt?: string;
 }
 
 interface AccountUsageInfo {
@@ -106,6 +80,7 @@ const PALETTE_COLOR_MAP: Record<string, { bg: string; surface: string; accent: s
 };
 
 function formatRelativeTime(iso: string): string {
+  if (!iso || Number.isNaN(new Date(iso).getTime())) return "Edited recently";
   const diffMs = Date.now() - new Date(iso).getTime();
   const mins = Math.floor(diffMs / 60_000);
   if (mins < 1) return "Edited just now";
@@ -199,11 +174,14 @@ export default function DashboardPage() {
   const [prompt, setPrompt] = useState("");
   const [requirePlanApproval, setRequirePlanApproval] = useState(true);
   const [requireDbSetup, setRequireDbSetup] = useState(true);
-  const [githubVisibility, setGithubVisibility] = useState<"public" | "private">("public");
+  const [githubVisibility, setGithubVisibility] = useState<"public" | "private">("private");
   const [optionalName, setOptionalName] = useState("");
   const [assets, setAssets] = useState<AssetUpload[]>([]);
   const [creating, setCreating] = useState(false);
   const [composerError, setComposerError] = useState<string | null>(null);
+  const [listError, setListError] = useState<string | null>(null);
+  // Synchronous guard: Enter and the submit button can both fire before `creating` re-renders (W11).
+  const creatingRef = useRef(false);
 
   // Popovers & native dialogs
   const [showPlusMenu, setShowPlusMenu] = useState(false);
@@ -221,24 +199,24 @@ export default function DashboardPage() {
   const plusMenuRef = useRef<HTMLDivElement>(null);
   const modeMenuRef = useRef<HTMLDivElement>(null);
 
-  async function loadProjects() {
+  async function loadProjects(signal?: AbortSignal) {
     setRefreshing(true);
-    try {
-      const r = await fetch(`${API_URL}/api/projects`, { credentials: "include" });
-      if (r.ok) {
-        const res = (await r.json()) as {
-          projects?: ProjectRecord[];
-          quota?: { used: number; max: number };
-          usage?: AccountUsageInfo;
-        };
-        const list = res.projects ?? [];
-        setProjects(list);
-        setQuota(res.quota ?? { used: list.length, max: 5 });
-        if (res.usage) setUsage(res.usage);
-      }
-    } finally {
-      setRefreshing(false);
+    const res = await apiFetch<{
+      projects?: ProjectRecord[];
+      quota?: { used: number; max: number };
+      usage?: AccountUsageInfo;
+    }>("/api/projects", { signal, fallbackError: "Could not load your projects." });
+    if (res.aborted) return;
+    setRefreshing(false);
+    if (!res.ok || !res.data) {
+      setListError(res.error);
+      return;
     }
+    setListError(null);
+    const list = res.data.projects ?? [];
+    setProjects(list);
+    setQuota(res.data.quota ?? { used: list.length, max: 5 });
+    if (res.data.usage) setUsage(res.data.usage);
   }
 
   async function handleDeleteProject(projectId: string, projectName: string) {
@@ -247,12 +225,14 @@ export default function DashboardPage() {
     }
     setDeletingProjectId(projectId);
     try {
-      const res = await fetch(`${API_URL}/api/projects/${projectId}?confirmed=true`, {
+      const res = await apiFetch(`/api/projects/${projectId}?confirmed=true`, {
         method: "DELETE",
-        credentials: "include",
+        fallbackError: "Could not delete the project.",
       });
       if (res.ok) {
         await loadProjects();
+      } else {
+        setListError(res.error);
       }
     } finally {
       setDeletingProjectId(null);
@@ -260,32 +240,21 @@ export default function DashboardPage() {
   }
 
   useEffect(() => {
-    fetch(`${API_URL}/api/auth/status`, { credentials: "include" })
-      .then((r) => r.json())
-      .then((data: AuthStatus) => {
-        if (!data.authenticated) {
-          router.replace("/");
-          return;
-        }
-        setAuth(data);
-        void loadProjects();
-      })
-      .catch(() => router.replace("/"));
+    const controller = new AbortController();
+    void fetchAuthStatus(controller.signal).then((data) => {
+      if (controller.signal.aborted) return;
+      if (!data?.authenticated) {
+        router.replace("/");
+        return;
+      }
+      setAuth(data);
+      void loadProjects(controller.signal);
+    });
+    return () => controller.abort();
   }, [router]);
 
-  useEffect(() => {
-    const dialog = connectDialogRef.current;
-    if (!dialog) return;
-    if (showConnectModal && !dialog.open) dialog.showModal();
-    if (!showConnectModal && dialog.open) dialog.close();
-  }, [showConnectModal]);
-
-  useEffect(() => {
-    const dialog = preConfigDialogRef.current;
-    if (!dialog) return;
-    if (showPreConfigModal && !dialog.open) dialog.showModal();
-    if (!showPreConfigModal && dialog.open) dialog.close();
-  }, [showPreConfigModal]);
+  useModalDialog(connectDialogRef, showConnectModal);
+  useModalDialog(preConfigDialogRef, showPreConfigModal);
 
   useEffect(() => {
     function handleOutside(e: MouseEvent) {
@@ -312,7 +281,7 @@ export default function DashboardPage() {
   }, [showPlusMenu, showModeMenu]);
 
   async function handleLogout() {
-    await fetch(`${API_URL}/api/auth/logout`, { method: "POST", credentials: "include" });
+    await apiFetch("/api/auth/logout", { method: "POST" });
     router.replace("/");
   }
 
@@ -325,26 +294,22 @@ export default function DashboardPage() {
           setComposerError(`Asset "${file.name}" exceeds the 1.5MB upload limit.`);
           return;
         }
-        const reader = new FileReader();
-        reader.onload = () => {
-          const result = String(reader.result ?? "");
-          const base64 = result.includes(",") ? (result.split(",")[1] ?? "") : result;
-          if (base64) {
-            setAssets((prev) => [
-              ...prev.slice(0, 4),
-              {
-                filename: file.name,
-                base64,
-                mimeType: file.type || "application/octet-stream",
-              },
-            ]);
-          }
-        };
-        reader.readAsDataURL(file);
+        void readFileAsBase64(file).then((base64) => {
+          if (!base64) return;
+          setAssets((prev) => [
+            ...prev.slice(0, 4),
+            {
+              filename: file.name,
+              base64,
+              mimeType: file.type || "application/octet-stream",
+            },
+          ]);
+        });
       });
   }
 
   async function submitHeroPrompt() {
+    if (creatingRef.current) return;
     setComposerError(null);
     if (quota.used >= quota.max) {
       setComposerError(
@@ -353,39 +318,33 @@ export default function DashboardPage() {
       return;
     }
     const trimmedPrompt = prompt.trim();
-    if (trimmedPrompt.length < 3) {
+    if (trimmedPrompt.length < MIN_PROJECT_PROMPT_CHARS) {
       setComposerError("Tell us what you want to build (at least a few words).");
       return;
     }
 
+    creatingRef.current = true;
     setCreating(true);
     try {
-      const res = await fetch(`${API_URL}/api/projects`, {
-        method: "POST",
-        credentials: "include",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+      const res = await apiFetch<{ project?: ProjectRecord }>("/api/projects", {
+        json: {
           name: optionalName.trim().length >= 2 ? optionalName.trim() : undefined,
           prompt: trimmedPrompt,
           assets: assets.length > 0 ? assets : undefined,
           requirePlanApproval,
           requireDbSetup,
           githubVisibility,
-        }),
+        },
+        fallbackError: "Could not create project. Check inputs.",
       });
-
-      const data = (await res.json()) as { project?: ProjectRecord; error?: unknown };
-      if (!res.ok || !data.project) {
-        setComposerError(
-          typeof data.error === "string" ? data.error : "Could not create project. Check inputs.",
-        );
+      if (!res.ok || !res.data?.project) {
+        setComposerError(res.error ?? "Could not create project. Check inputs.");
         return;
       }
 
-      router.push(`/workspace/${data.project.id}`);
-    } catch {
-      setComposerError("Network error talking to the Studio API.");
+      router.push(`/workspace/${res.data.project.id}`);
     } finally {
+      creatingRef.current = false;
       setCreating(false);
     }
   }
@@ -444,14 +403,16 @@ export default function DashboardPage() {
             </Link>
 
             <div className="flex items-center gap-2.5">
-              <Link
-                href="/session"
-                title="View all sessions, prompts, models, latency & code diffs"
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-white/10 bg-[#0F1115]/80 text-xs text-neutral-200 hover:border-[#FFC900]/50 hover:text-[#FFC900] transition"
-              >
-                <Terminal className="w-3.5 h-3.5 text-[#FFC900]" />
-                <span>Sessions</span>
-              </Link>
+              {auth.isAdmin && (
+                <Link
+                  href="/session"
+                  title="View all sessions, prompts, models, latency & code diffs"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-white/10 bg-[#0F1115]/80 text-xs text-neutral-200 hover:border-[#FFC900]/50 hover:text-[#FFC900] transition"
+                >
+                  <Terminal className="w-3.5 h-3.5 text-[#FFC900]" />
+                  <span>Sessions</span>
+                </Link>
+              )}
               <div
                 title="Usage credits consumed across all runs (informational only)"
                 className="hidden md:flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-white/10 bg-[#0F1115]/80 text-xs text-neutral-300"
@@ -534,7 +495,7 @@ export default function DashboardPage() {
                   onKeyDown={(e) => {
                     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                       e.preventDefault();
-                      void submitHeroPrompt();
+                      if (!creating) void submitHeroPrompt();
                     }
                   }}
                   placeholder="Describe your Next.js 16 + Prisma + Supabase app — e.g. SaaS invoicing portal with RBAC roles, S3 receipts, and Stripe billing..."
@@ -860,6 +821,15 @@ export default function DashboardPage() {
             </div>
           </div>
 
+          {listError && (
+            <p
+              role="alert"
+              className="text-xs text-rose-300 bg-rose-950/70 border border-rose-500/30 rounded-lg px-3 py-2"
+            >
+              {listError}
+            </p>
+          )}
+
           {filteredProjects.length === 0 ? (
             <div className="rounded-2xl border border-dashed border-[#1B1E24] bg-[#0F1115]/70 p-12 text-center space-y-3">
               <FolderGit2 className="w-8 h-8 text-neutral-600 mx-auto" />
@@ -1008,7 +978,7 @@ export default function DashboardPage() {
                               {proj.name}
                             </h3>
                             <p className="text-xs text-neutral-500">
-                              {formatRelativeTime(proj.updatedAt ?? proj.createdAt)} ·{" "}
+                              {formatRelativeTime(proj.updatedAt ?? proj.createdAt ?? "")} ·{" "}
                               {(proj.creditsUsed ?? 0).toFixed(2)} cr
                             </p>
                           </div>
@@ -1078,7 +1048,7 @@ export default function DashboardPage() {
 
           <div className="space-y-3">
             <a
-              href={`${API_URL}/api/auth/github?returnTo=/dashboard`}
+              href={apiUrl("/api/auth/github?returnTo=/dashboard")}
               className="w-full flex items-center justify-between px-4 py-3 rounded-xl border border-[#1B1E24] bg-[#08090B] hover:border-neutral-600 transition"
             >
               <span className="flex items-center gap-2.5 text-sm font-medium text-[#F5F3EF]">
@@ -1093,7 +1063,7 @@ export default function DashboardPage() {
             </a>
 
             <a
-              href={`${API_URL}/api/auth/supabase?returnTo=/dashboard`}
+              href={apiUrl("/api/auth/supabase?returnTo=/dashboard")}
               className="w-full flex items-center justify-between px-4 py-3 rounded-xl border border-[#1B1E24] bg-[#08090B] hover:border-neutral-600 transition"
             >
               <span className="flex items-center gap-2.5 text-sm font-medium text-[#F5F3EF]">

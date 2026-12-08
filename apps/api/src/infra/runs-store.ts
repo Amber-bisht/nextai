@@ -46,7 +46,29 @@ export interface EncryptedRunSecrets {
   dbPassword?: string;
 }
 
-const writeQueues = new Map<string, Promise<void>>();
+interface Deferred {
+  resolve: () => void;
+  reject: (err: unknown) => void;
+}
+
+/**
+ * Per-run write slot. All writes of one run go through `chain` in order. A state save only records
+ * the newest RunState reference; it is serialized when the write actually starts, so a snapshot that
+ * is replaced before then costs nothing.
+ */
+interface RunWriteSlot {
+  chain: Promise<void>;
+  pendingState?: RunState;
+  stateWaiters: Deferred[];
+  stateTaskQueued: boolean;
+  timer?: ReturnType<typeof setTimeout>;
+}
+
+const DEBOUNCE_WINDOW_MS = 1_000;
+const MAX_WRITE_META = 2_000;
+const writeSlots = new Map<string, RunWriteSlot>();
+// Survives slot cleanup so debounced writes stay rate-limited across idle gaps.
+const writeMeta = new Map<string, { lastWriteAt: number; lastPhase?: string }>();
 const DELETED_MARKER_TTL_MS = 10 * 60_000;
 const MAX_DELETED_MARKERS = 500;
 const deletedRuns = new Map<string, number>();
@@ -147,25 +169,119 @@ async function performSaveRunState(state: RunState): Promise<void> {
   });
 }
 
-function enqueueWrite(runId: string, fn: () => Promise<void>): Promise<void> {
-  const prev = writeQueues.get(runId) ?? Promise.resolve();
-  const next = prev.catch(() => {}).then(fn);
+function getSlot(runId: string): RunWriteSlot {
+  let slot = writeSlots.get(runId);
+  if (!slot) {
+    slot = { chain: Promise.resolve(), stateWaiters: [], stateTaskQueued: false };
+    writeSlots.set(runId, slot);
+  }
+  return slot;
+}
+
+function rememberWrite(runId: string, phase?: string): void {
+  if (!writeMeta.has(runId) && writeMeta.size >= MAX_WRITE_META) {
+    const oldest = writeMeta.keys().next().value;
+    if (oldest) writeMeta.delete(oldest);
+  }
+  writeMeta.set(runId, { lastWriteAt: Date.now(), lastPhase: phase });
+}
+
+function appendToChain(runId: string, slot: RunWriteSlot, fn: () => Promise<void>): Promise<void> {
+  const next = slot.chain.catch(() => {}).then(fn);
   const tracked = next.finally(() => {
-    if (writeQueues.get(runId) === tracked) {
-      writeQueues.delete(runId);
+    if (
+      slot.chain === tracked &&
+      !slot.pendingState &&
+      !slot.timer &&
+      !slot.stateTaskQueued &&
+      writeSlots.get(runId) === slot
+    ) {
+      writeSlots.delete(runId);
     }
   });
-  writeQueues.set(runId, tracked);
-  return tracked;
+  slot.chain = tracked;
+  // Keep unhandled-rejection noise away; callers that care hold `next`.
+  tracked.catch(() => {});
+  return next;
+}
+
+function queueStateTask(runId: string, slot: RunWriteSlot): void {
+  if (slot.timer) {
+    clearTimeout(slot.timer);
+    slot.timer = undefined;
+  }
+  if (slot.stateTaskQueued) return;
+  slot.stateTaskQueued = true;
+  void appendToChain(runId, slot, async () => {
+    slot.stateTaskQueued = false;
+    const state = slot.pendingState;
+    const waiters = slot.stateWaiters.splice(0);
+    slot.pendingState = undefined;
+    if (!state) {
+      for (const w of waiters) w.resolve();
+      return;
+    }
+    try {
+      await performSaveRunState(state);
+      rememberWrite(runId, state.phase);
+      for (const w of waiters) w.resolve();
+    } catch (err) {
+      rememberWrite(runId, undefined);
+      for (const w of waiters) w.reject(err);
+    }
+  }).catch(() => {});
+}
+
+function flushRunWrites(runId: string): Promise<void> {
+  const slot = writeSlots.get(runId);
+  if (!slot) return Promise.resolve();
+  if (slot.timer || (slot.pendingState && !slot.stateTaskQueued)) {
+    queueStateTask(runId, slot);
+  }
+  return slot.chain.catch(() => {});
 }
 
 /**
- * Serializes writes per runId and cleans completed queue promises to avoid memory leaks.
+ * Persists a run snapshot.
+ *  - default: durable; resolves once this snapshot (or a newer one of the same run) is written.
+ *    A queued older snapshot of the same run is replaced by the newer one.
+ *  - `debounce: true`: resolves at once; the write may be delayed up to ~1 s (immediately when the
+ *    phase changed), coalescing bursts of events into one upsert.
  */
-export function savePersistedRunState(state: RunState): Promise<void> {
-  if (isRunDeleted(state.id)) return Promise.resolve();
-  const snapshot = JSON.parse(JSON.stringify(state)) as RunState;
-  return enqueueWrite(state.id, () => performSaveRunState(snapshot));
+export function savePersistedRunState(
+  state: RunState,
+  opts: { debounce?: boolean } = {},
+): Promise<void> {
+  if (!isDatabaseConfigured() || isRunDeleted(state.id)) return Promise.resolve();
+  const slot = getSlot(state.id);
+  slot.pendingState = state;
+
+  if (opts.debounce) {
+    if (slot.stateTaskQueued || slot.timer) return Promise.resolve();
+    const meta = writeMeta.get(state.id);
+    const phaseChanged = !meta || meta.lastPhase !== state.phase;
+    const wait = phaseChanged ? 0 : DEBOUNCE_WINDOW_MS - (Date.now() - meta.lastWriteAt);
+    if (wait <= 0) {
+      queueStateTask(state.id, slot);
+    } else {
+      slot.timer = setTimeout(() => {
+        slot.timer = undefined;
+        queueStateTask(state.id, slot);
+      }, wait);
+      (slot.timer as { unref?: () => void }).unref?.();
+    }
+    return Promise.resolve();
+  }
+
+  return new Promise<void>((resolve, reject) => {
+    slot.stateWaiters.push({ resolve, reject });
+    queueStateTask(state.id, slot);
+  });
+}
+
+/** Writes every pending (debounced) run snapshot now. For shutdown. */
+export async function flushPendingRunStates(): Promise<void> {
+  await Promise.all(Array.from(writeSlots.keys()).map((id) => flushRunWrites(id)));
 }
 
 export function saveEncryptedRunSecrets(
@@ -173,9 +289,12 @@ export function saveEncryptedRunSecrets(
   secrets: EncryptedRunSecrets,
 ): Promise<void> {
   if (!isDatabaseConfigured() || isRunDeleted(runId)) return Promise.resolve();
-  return enqueueWrite(runId, async () => {
+  const slot = getSlot(runId);
+  // The row must exist before updateMany can attach secrets to it: write any pending state first.
+  if (slot.pendingState) queueStateTask(runId, slot);
+  return appendToChain(runId, slot, async () => {
     if (isRunDeleted(runId)) return;
-    const cipher = await encryptJson(secrets);
+    const cipher = await encryptJson(secrets, "run-secrets");
     await getPrisma().harnessRun.updateMany({
       where: { id: runId },
       data: { encryptedSecrets: cipher },
@@ -187,24 +306,18 @@ export async function loadEncryptedRunSecrets(
   runId: string,
 ): Promise<EncryptedRunSecrets | undefined> {
   if (!isDatabaseConfigured()) return undefined;
-  const pending = writeQueues.get(runId);
-  if (pending) {
-    await pending.catch(() => {});
-  }
+  await flushRunWrites(runId);
   const row = await getPrisma().harnessRun.findUnique({
     where: { id: runId },
     select: { encryptedSecrets: true },
   });
   if (!row?.encryptedSecrets) return undefined;
-  return (await decryptJson<EncryptedRunSecrets>(row.encryptedSecrets)) ?? undefined;
+  return (await decryptJson<EncryptedRunSecrets>(row.encryptedSecrets, "run-secrets")) ?? undefined;
 }
 
 export async function loadPersistedRunState(runId: string): Promise<RunState | undefined> {
   if (!isDatabaseConfigured()) return undefined;
-  const pending = writeQueues.get(runId);
-  if (pending) {
-    await pending.catch(() => {});
-  }
+  await flushRunWrites(runId);
   const row = await getPrisma().harnessRun.findUnique({ where: { id: runId } });
   if (!row) return undefined;
 
@@ -272,11 +385,16 @@ export async function touchRunActivity(runId: string, sandboxState?: string): Pr
 
 export async function deletePersistedRunState(runId: string): Promise<void> {
   markRunDeleted(runId);
-  const pending = writeQueues.get(runId);
-  if (pending) {
-    await pending.catch(() => {});
-    writeQueues.delete(runId);
+  const slot = writeSlots.get(runId);
+  if (slot) {
+    if (slot.timer) clearTimeout(slot.timer);
+    slot.timer = undefined;
+    slot.pendingState = undefined;
+    for (const w of slot.stateWaiters.splice(0)) w.resolve();
+    await slot.chain.catch(() => {});
+    writeSlots.delete(runId);
   }
+  writeMeta.delete(runId);
   if (isDatabaseConfigured()) {
     await getPrisma().harnessRun.deleteMany({ where: { id: runId } });
   }
@@ -286,35 +404,48 @@ export function clearDeletedRunMarker(runId: string): void {
   deletedRuns.delete(runId);
 }
 
+export const DEFAULT_STALE_RUN_MS = 180_000;
+
 /**
- * Reconciles active runs interrupted by an API crash/restart so clients don't hang forever.
+ * Fails runs left in an active phase whose heartbeat (`lastActivityAt`) is older than `staleMs`,
+ * i.e. runs whose worker died. Runs still heartbeating (this or another replica) are left alone.
  */
-export async function reconcileStaleActiveRuns(): Promise<number> {
+export async function reconcileStaleActiveRuns(opts: { staleMs?: number } = {}): Promise<number> {
   if (!isDatabaseConfigured()) return 0;
+  const staleMs =
+    opts.staleMs !== undefined && Number.isFinite(opts.staleMs) && opts.staleMs >= 0
+      ? opts.staleMs
+      : DEFAULT_STALE_RUN_MS;
+  const cutoff = new Date(Date.now() - staleMs);
   const prisma = getPrisma();
+  const staleWhere: Prisma.HarnessRunWhereInput = {
+    phase: { in: ACTIVE_CRASH_PHASES },
+    lastActivityAt: { lt: cutoff },
+  };
   const stuck = await prisma.harnessRun.findMany({
-    where: { phase: { in: ACTIVE_CRASH_PHASES } },
+    where: staleWhere,
     select: { id: true },
   });
   if (stuck.length === 0) return 0;
 
   const ids = stuck.map((r) => r.id);
   const now = Date.now();
-  await prisma.$transaction([
+  const [updated] = await prisma.$transaction([
+    // Re-check staleness in the update so a run that heartbeated in between is not failed.
     prisma.harnessRun.updateMany({
-      where: { id: { in: ids } },
+      where: { id: { in: ids }, ...staleWhere },
       data: {
         phase: "FAILED",
-        error: "Build interrupted because the API worker restarted. Submit a retry or iterate.",
+        error: "Build interrupted because the API worker stopped. Submit a retry or iterate.",
         finishedAt: now,
       },
     }),
     prisma.project.updateMany({
-      where: { runId: { in: ids } },
+      where: { runId: { in: ids }, run: { is: { phase: "FAILED" } } },
       data: { status: "FAILED" },
     }),
   ]);
-  return stuck.length;
+  return updated.count;
 }
 
 export async function listPersistedRuns(params: {
@@ -322,6 +453,7 @@ export async function listPersistedRuns(params: {
   phase?: string;
   model?: string;
   limit?: number;
+  ownerEmail?: string;
 }): Promise<PersistedRunListItem[]> {
   if (!isDatabaseConfigured()) return [];
   const prisma = getPrisma();
@@ -347,6 +479,9 @@ export async function listPersistedRuns(params: {
   ]);
 
   const where: Prisma.HarnessRunWhereInput = {};
+  if (params.ownerEmail !== undefined) {
+    where.ownerEmail = params.ownerEmail;
+  }
   if (phaseFilter && phaseFilter !== "ALL") {
     if (phaseFilter === "ACTIVE") where.phase = { in: Array.from(ACTIVE_PHASES) };
     else if (phaseFilter === "HITL") where.phase = { in: Array.from(HITL_PHASES) };
@@ -395,23 +530,38 @@ export async function listPersistedRuns(params: {
   >();
 
   if (runIds.length > 0) {
-    const spans = await prisma.runTraceEvent.findMany({
-      where: { runId: { in: runIds } },
-      select: { runId: true, kind: true, status: true, provider: true, model: true },
-    });
-    for (const sp of spans) {
-      let stats = traceAggByRun.get(sp.runId);
+    const [groups, errorGroups] = await Promise.all([
+      prisma.runTraceEvent.groupBy({
+        by: ["runId", "kind", "provider", "model"],
+        where: { runId: { in: runIds }, kind: { in: ["LLM_CALL", "TOOL_CALL"] } },
+        _count: { _all: true },
+      }),
+      prisma.runTraceEvent.groupBy({
+        by: ["runId"],
+        where: { runId: { in: runIds }, status: "ERROR" },
+        _count: { _all: true },
+      }),
+    ]);
+    const statsFor = (runId: string) => {
+      let stats = traceAggByRun.get(runId);
       if (!stats) {
         stats = { models: new Set(), llmCalls: 0, toolCalls: 0, errorSpans: 0 };
-        traceAggByRun.set(sp.runId, stats);
+        traceAggByRun.set(runId, stats);
       }
-      if (sp.kind === "LLM_CALL") {
-        stats.llmCalls += 1;
-        if (sp.provider && sp.model) stats.models.add(`${sp.provider}/${sp.model}`);
-      } else if (sp.kind === "TOOL_CALL") {
-        stats.toolCalls += 1;
+      return stats;
+    };
+    for (const g of groups) {
+      const stats = statsFor(g.runId);
+      const count = g._count._all;
+      if (g.kind === "LLM_CALL") {
+        stats.llmCalls += count;
+        if (g.provider && g.model) stats.models.add(`${g.provider}/${g.model}`);
+      } else if (g.kind === "TOOL_CALL") {
+        stats.toolCalls += count;
       }
-      if (sp.status === "ERROR") stats.errorSpans += 1;
+    }
+    for (const g of errorGroups) {
+      statsFor(g.runId).errorSpans += g._count._all;
     }
   }
 

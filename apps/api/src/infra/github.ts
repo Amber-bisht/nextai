@@ -25,6 +25,30 @@ export interface RepoFilePayload {
   encoding?: "utf-8" | "base64";
 }
 
+// Directories the generator owns. A remote file there that is not in the pushed set was deleted in the
+// workspace and is removed from the repo; other remote files (README, LICENSE, .github/) are left alone.
+export const GENERATOR_MANAGED_DIRS = ["src/", "prisma/", "supabase/", "public/"];
+
+export interface RemoteTreeEntry {
+  path: string;
+  mode: string;
+  type: string;
+  sha?: string;
+}
+
+export function computeRemoteDeletions(
+  remoteEntries: RemoteTreeEntry[],
+  pushedPaths: Iterable<string>,
+): RemoteTreeEntry[] {
+  const pushed = new Set(pushedPaths);
+  return remoteEntries.filter(
+    (e) =>
+      e.type === "blob" &&
+      !pushed.has(e.path) &&
+      GENERATOR_MANAGED_DIRS.some((dir) => e.path.startsWith(dir)),
+  );
+}
+
 async function getBranchHeadWithRetry(
   token: string,
   fullName: string,
@@ -61,9 +85,18 @@ async function commitFilesToBranch(params: {
 
   // Upload binary blobs in bounded batches of 5 to avoid GitHub secondary rate limits
   const treeEntries: Array<
-    | { path: string; mode: string; type: string; sha: string }
+    | { path: string; mode: string; type: string; sha: string | null }
     | { path: string; mode: string; type: string; content: string }
   > = [];
+
+  const remoteTree = await ghFetch<{ tree: RemoteTreeEntry[]; truncated?: boolean }>(
+    params.token,
+    `/repos/${params.fullName}/git/trees/${parentCommit.tree.sha}?recursive=1`,
+  );
+  // `sha: null` deletes the path from the new tree.
+  for (const del of computeRemoteDeletions(remoteTree.tree ?? [], params.files.map((f) => f.path))) {
+    treeEntries.push({ path: del.path, mode: del.mode, type: "blob", sha: null });
+  }
 
   for (let i = 0; i < params.files.length; i += 5) {
     const batch = params.files.slice(i, i + 5);
@@ -118,8 +151,8 @@ async function commitFilesToBranch(params: {
 }
 
 /**
- * Creates a new GitHub repository in the authenticated user's account
- * and commits all generated files (including binary base64 assets) atomically.
+ * Creates a new GitHub repository (private unless `isPrivate: false`) in the authenticated user's
+ * account and commits all generated files (including binary base64 assets) atomically.
  */
 export async function createRepoAndPush(params: {
   token: string;
@@ -138,7 +171,7 @@ export async function createRepoAndPush(params: {
     body: JSON.stringify({
       name: params.repoName,
       description: params.description ?? "Generated with next-amber",
-      private: params.isPrivate ?? false,
+      private: params.isPrivate ?? true,
       auto_init: true,
     }),
   });

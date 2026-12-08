@@ -388,8 +388,8 @@ async function main() {
     assert(sandbox, "Expected sandbox instance");
 
     // Host secret isolation check
-    const envExec = await sandbox!.exec("printenv OPENROUTER_API_KEY || echo MISSING");
-    assert(envExec.stdout.trim() === "MISSING", "Host OPENROUTER_API_KEY leaked into sandbox!");
+    const envExec = await sandbox!.execArgv(["printenv", "OPENROUTER_API_KEY"]);
+    assert(envExec.exitCode !== 0 && envExec.stdout.trim() === "", "Host OPENROUTER_API_KEY leaked into sandbox!");
 
     // Sandbox .env.local blocked from readFile / tools
     const readEnvRes = await executeCodingTool(

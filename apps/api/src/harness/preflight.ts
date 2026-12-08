@@ -246,6 +246,8 @@ const LLMQuestionsSchema = z.object({
     .max(2),
 });
 
+const CLARIFIER_DEADLINE_MS = 8_000;
+
 export async function analyzePreflight(params: {
   prompt: string;
   envKeys: string[];
@@ -265,11 +267,29 @@ export async function analyzePreflight(params: {
     routes: string[];
     dbTables: string[];
   };
+  /**
+   * MD4: the follow-up triage model's judgement of destructive intent (interactive mode).
+   * When given it replaces the keyword check.
+   */
+  destructiveJudgement?: { isDestructive: boolean; reason?: string };
   router?: MultiModelRouter;
   signal?: AbortSignal;
 }): Promise<PreflightOutcome> {
   // 1. Always enforce destructive confirmation gate regardless of interactiveMode
-  const destructive = detectDestructiveIntent(params.prompt);
+  const keyword = detectDestructiveIntent(params.prompt);
+  const destructive = params.destructiveJudgement
+    ? {
+        isDestructive: params.destructiveJudgement.isDestructive,
+        matches: params.destructiveJudgement.isDestructive
+          ? keyword.matches.length > 0
+            ? keyword.matches
+            : ["destructive intent (model judgement)"]
+          : [],
+        reason: params.destructiveJudgement.isDestructive
+          ? `Destructive operation requested${params.destructiveJudgement.reason ? `: ${params.destructiveJudgement.reason}` : ""}. Explicit user confirmation is required before proceeding.`
+          : undefined,
+      }
+    : keyword;
   if (destructive.isDestructive && !params.confirmDestructive) {
     return {
       status: "NEEDS_CONFIRMATION",
@@ -455,7 +475,9 @@ If the request is already completely clear, return \`{ "questions": [] }\`.`,
       const llmRes = await params.router.generateJSON({
         role: "triage",
         schema: LLMQuestionsSchema,
-        timeoutMs: 8_000,
+        timeoutMs: CLARIFIER_DEADLINE_MS,
+        // M8: one overall deadline for every target/key/retry the router tries.
+        deadlineMs: Date.now() + CLARIFIER_DEADLINE_MS,
         signal: params.signal,
         messages: preflightMessages,
       });

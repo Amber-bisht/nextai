@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -17,10 +17,10 @@ import {
   Layers,
   MessageSquareCode,
   Search,
-  Sparkles,
   Wrench,
   XCircle,
 } from "lucide-react";
+import { DiffPatchView, INSPECTOR_DIFF_TONES } from "@/components/DiffPatchView";
 
 export interface SessionModelMetric {
   role: string;
@@ -93,7 +93,6 @@ export interface SessionDiffBundleItem {
   fromHash: string;
   toHash: string;
   files: SessionDiffFile[];
-  rawPatch: string;
 }
 
 export interface SessionDetailData {
@@ -819,6 +818,7 @@ export function SessionCodeAndDiffPanel({
   const [fromHash, setFromHash] = useState(data.diffs[0]?.fromHash ?? "");
   const [toHash, setToHash] = useState(data.diffs[0]?.toHash ?? "");
   const [loadingDiff, setLoadingDiff] = useState(false);
+  const diffRequestSeq = useRef(0);
 
   const toolSpans = useMemo(() => data.spans.filter((s) => s.kind === "TOOL_CALL"), [data.spans]);
 
@@ -830,14 +830,19 @@ export function SessionCodeAndDiffPanel({
     setFromHash(nextFrom);
     setToHash(nextTo);
     setLoadingDiff(true);
+    // Only the newest selection may update the view (an older, slower response is dropped).
+    const seq = ++diffRequestSeq.current;
     try {
       const res = await onSelectDiffPair(nextFrom, nextTo);
+      if (seq !== diffRequestSeq.current) return;
       if (res) {
         setActiveDiff(res);
         setSelectedFile(res.files[0]?.path ?? null);
       }
+    } catch {
+      // Keep the current diff on a failed request.
     } finally {
-      setLoadingDiff(false);
+      if (seq === diffRequestSeq.current) setLoadingDiff(false);
     }
   }
 
@@ -918,21 +923,7 @@ export function SessionCodeAndDiffPanel({
             </div>
             <div className="lg:col-span-8 max-h-[480px] overflow-auto bg-[#08090B] p-3 font-mono text-[11px]">
               {activeDiffFile ? (
-                activeDiffFile.patch.split("\n").map((line, i) => {
-                  const cls =
-                    line.startsWith("+") && !line.startsWith("+++")
-                      ? "bg-emerald-950/50 text-emerald-300"
-                      : line.startsWith("-") && !line.startsWith("---")
-                        ? "bg-rose-950/50 text-rose-300"
-                        : line.startsWith("@@")
-                          ? "text-[#FFC900] bg-[#FFC900]/5"
-                          : "text-neutral-300";
-                  return (
-                    <div key={i} className={`px-2 py-0.5 whitespace-pre ${cls}`}>
-                      {line || " "}
-                    </div>
-                  );
-                })
+                <DiffPatchView patch={activeDiffFile.patch} tones={INSPECTOR_DIFF_TONES} />
               ) : null}
             </div>
           </div>
@@ -1049,6 +1040,7 @@ export function SessionFilesPanel({
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [fileContent, setFileContent] = useState("");
   const [loading, setLoading] = useState(false);
+  const fileRequestSeq = useRef(0);
 
   const visibleFiles = useMemo(() => {
     const q = filter.trim().toLowerCase();
@@ -1058,11 +1050,15 @@ export function SessionFilesPanel({
   async function selectFile(path: string) {
     setSelectedPath(path);
     setLoading(true);
+    const seq = ++fileRequestSeq.current;
     try {
       const res = await onLoadFile(path);
+      if (seq !== fileRequestSeq.current) return;
       setFileContent(res.content ?? res.error ?? "");
+    } catch {
+      if (seq === fileRequestSeq.current) setFileContent("Read failed");
     } finally {
-      setLoading(false);
+      if (seq === fileRequestSeq.current) setLoading(false);
     }
   }
 

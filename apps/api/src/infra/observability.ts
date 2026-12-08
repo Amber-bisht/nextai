@@ -1,6 +1,7 @@
 import { connect, type Socket } from "node:net";
 import { redactConnectionSecrets, redactTelemetryText } from "../harness/guardrails";
 import { Prisma } from "../generated/prisma/client";
+import { flushUsageEvents } from "./credits";
 import { getPrisma, isDatabaseConfigured } from "./db";
 
 export type TraceSpanKind = "PHASE" | "LLM_CALL" | "TOOL_CALL" | "GATE" | "SANDBOX" | "ROLLBACK";
@@ -48,13 +49,17 @@ const MAX_RUNS_IN_MEMORY = 150;
 const MAX_SPANS_PER_RUN = 400;
 const memoryTraceStore = new Map<string, TraceSpanRecord[]>();
 
+// Produces a JSON-safe copy (no undefined in arrays, no NaN), so it can go to the DB without another clone.
 function sanitizeAttributeValue(val: unknown, depth = 0): unknown {
   if (val === null || val === undefined) return val;
   if (typeof val === "string") return redactTelemetryText(val);
-  if (typeof val === "number" || typeof val === "boolean") return val;
+  if (typeof val === "number") return Number.isFinite(val) ? val : null;
+  if (typeof val === "boolean") return val;
+  if (typeof val === "bigint") return val.toString();
+  if (val instanceof Date) return Number.isNaN(val.getTime()) ? null : val.toISOString();
   if (depth >= 5) return "[max-depth]";
   if (Array.isArray(val)) {
-    return val.slice(0, 120).map((item) => sanitizeAttributeValue(item, depth + 1));
+    return val.slice(0, 120).map((item) => sanitizeAttributeValue(item, depth + 1) ?? null);
   }
   if (typeof val === "object") {
     const out: Record<string, unknown> = {};
@@ -81,20 +86,23 @@ const HEAVY_ATTRIBUTE_KEYS = new Set([
  * Removes heavy LLM prompt/response & tool payload blobs for lightweight trace waterfalls
  * while keeping latency, TTFT, fallback metadata, and gate diagnostics intact.
  */
+function slimSpan(sp: TraceSpanRecord): TraceSpanRecord {
+  if (!sp.attributes) return sp;
+  let heavy = false;
+  const slim: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(sp.attributes)) {
+    if (HEAVY_ATTRIBUTE_KEYS.has(k)) heavy = true;
+    else slim[k] = v;
+  }
+  if (!heavy) return sp;
+  return {
+    ...sp,
+    attributes: Object.keys(slim).length > 0 ? slim : undefined,
+  };
+}
+
 export function stripHeavyTracePayloads(spans: TraceSpanRecord[]): TraceSpanRecord[] {
-  return spans.map((sp) => {
-    if (!sp.attributes) return sp;
-    const slim: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(sp.attributes)) {
-      if (!HEAVY_ATTRIBUTE_KEYS.has(k)) {
-        slim[k] = v;
-      }
-    }
-    return {
-      ...sp,
-      attributes: Object.keys(slim).length > 0 ? slim : undefined,
-    };
-  });
+  return spans.map(slimSpan);
 }
 
 export function newTraceId(): string {
@@ -132,7 +140,9 @@ export function logStructured(
   else console.log(line);
 }
 
-function storeTraceInMemory(span: TraceSpanRecord): void {
+function storeTraceInMemory(fullSpan: TraceSpanRecord): void {
+  // With a database the full payload lives there; keep only what the waterfall needs in RAM.
+  const span = isDatabaseConfigured() ? slimSpan(fullSpan) : fullSpan;
   let list = memoryTraceStore.get(span.runId);
   if (!list) {
     if (memoryTraceStore.size >= MAX_RUNS_IN_MEMORY) {
@@ -148,6 +158,124 @@ function storeTraceInMemory(span: TraceSpanRecord): void {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Span insert queue: recordTraceSpan never waits on the database.
+// ---------------------------------------------------------------------------
+
+interface QueuedSpan {
+  span: TraceSpanRecord;
+  attempts: number;
+}
+
+const SPAN_BATCH_SIZE = 100;
+const SPAN_FLUSH_DELAY_MS = 250;
+const MAX_SPAN_QUEUE = 10_000;
+const MAX_SPAN_FLUSH_ATTEMPTS = 3;
+
+let spanQueueItems: QueuedSpan[] = [];
+let spanFlushTimer: ReturnType<typeof setTimeout> | undefined;
+let spanFlushing: Promise<void> | undefined;
+
+function spanToRow(span: TraceSpanRecord): Prisma.RunTraceEventCreateManyInput {
+  return {
+    id: span.id,
+    runId: span.runId,
+    ownerEmail: span.ownerEmail ?? null,
+    traceId: span.traceId,
+    spanId: span.spanId,
+    parentSpanId: span.parentSpanId ?? null,
+    kind: span.kind,
+    name: span.name,
+    phase: span.phase ?? null,
+    status: span.status,
+    provider: span.provider ?? null,
+    model: span.model ?? null,
+    promptTokens: span.promptTokens,
+    completionTokens: span.completionTokens,
+    totalTokens: span.totalTokens,
+    credits: span.credits,
+    durationMs: span.durationMs,
+    // Already a JSON-safe copy from sanitizeAttributeValue.
+    attributes: span.attributes ? (span.attributes as Prisma.InputJsonValue) : undefined,
+    error: span.error ?? null,
+    startedAt: new Date(span.startedAt),
+    finishedAt: span.finishedAt ? new Date(span.finishedAt) : null,
+  };
+}
+
+function scheduleSpanFlush(): void {
+  if (spanQueueItems.length >= SPAN_BATCH_SIZE) {
+    if (spanFlushTimer) {
+      clearTimeout(spanFlushTimer);
+      spanFlushTimer = undefined;
+    }
+    void flushSpanQueue();
+    return;
+  }
+  if (spanFlushTimer) return;
+  spanFlushTimer = setTimeout(() => {
+    spanFlushTimer = undefined;
+    void flushSpanQueue();
+  }, SPAN_FLUSH_DELAY_MS);
+  (spanFlushTimer as { unref?: () => void }).unref?.();
+}
+
+function enqueueSpanWrite(span: TraceSpanRecord): void {
+  if (spanQueueItems.length >= MAX_SPAN_QUEUE) spanQueueItems.shift();
+  spanQueueItems.push({ span, attempts: 0 });
+  scheduleSpanFlush();
+}
+
+async function flushSpanQueue(): Promise<void> {
+  if (spanFlushing) await spanFlushing;
+  if (spanQueueItems.length === 0) return;
+  if (spanFlushTimer) {
+    clearTimeout(spanFlushTimer);
+    spanFlushTimer = undefined;
+  }
+
+  spanFlushing = (async () => {
+    while (spanQueueItems.length > 0) {
+      const batch = spanQueueItems.slice(0, SPAN_BATCH_SIZE);
+      spanQueueItems = spanQueueItems.slice(batch.length);
+      if (!isDatabaseConfigured()) continue;
+      try {
+        await getPrisma().runTraceEvent.createMany({
+          data: batch.map((q) => spanToRow(q.span)),
+          skipDuplicates: true,
+        });
+      } catch {
+        // Usually a span whose run row is not written yet: retry a few times, then drop.
+        const retry = batch.filter((q) => ++q.attempts < MAX_SPAN_FLUSH_ATTEMPTS);
+        if (retry.length > 0) {
+          spanQueueItems = [...retry, ...spanQueueItems];
+          break;
+        }
+      }
+    }
+  })();
+
+  try {
+    await spanFlushing;
+  } finally {
+    spanFlushing = undefined;
+    if (spanQueueItems.length > 0) scheduleSpanFlush();
+  }
+}
+
+/** Drains the usage-event and span queues (shutdown, tests). Never throws. */
+export async function flushTelemetry(): Promise<void> {
+  await Promise.all([flushUsageEvents(), flushSpanQueue()]);
+}
+
+export function pendingTraceSpanCount(): number {
+  return spanQueueItems.length;
+}
+
+/**
+ * Records a span. Resolves at once; the insert is queued and batched. Attributes and errors are
+ * redacted here, once (callers pass raw values).
+ */
 export async function recordTraceSpan(params: {
   runId: string;
   ownerEmail?: string;
@@ -224,88 +352,164 @@ export async function recordTraceSpan(params: {
   });
 
   if (isDatabaseConfigured()) {
-    try {
-      await getPrisma().runTraceEvent.create({
-        data: {
-          id: span.id,
-          runId: span.runId,
-          ownerEmail: span.ownerEmail ?? null,
-          traceId: span.traceId,
-          spanId: span.spanId,
-          parentSpanId: span.parentSpanId ?? null,
-          kind: span.kind,
-          name: span.name,
-          phase: span.phase ?? null,
-          status: span.status,
-          provider: span.provider ?? null,
-          model: span.model ?? null,
-          promptTokens: span.promptTokens,
-          completionTokens: span.completionTokens,
-          totalTokens: span.totalTokens,
-          credits: span.credits,
-          durationMs: span.durationMs,
-          attributes: span.attributes
-            ? (JSON.parse(JSON.stringify(span.attributes)) as Prisma.InputJsonValue)
-            : undefined,
-          error: span.error ?? null,
-          startedAt: new Date(startedMs),
-          finishedAt: new Date(finishedMs),
-        },
-      });
-    } catch {
-      // Observability persistence must never break agent execution
-    }
+    enqueueSpanWrite(span);
   }
 
   return span;
 }
 
-export async function listTraceSpans(runId: string): Promise<TraceSpanRecord[]> {
+interface TraceRow {
+  id: string;
+  runId: string;
+  ownerEmail: string | null;
+  traceId: string;
+  spanId: string;
+  parentSpanId: string | null;
+  kind: string;
+  name: string;
+  phase: string | null;
+  status: string;
+  provider: string | null;
+  model: string | null;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  credits: number;
+  durationMs: number;
+  attributes?: unknown;
+  error: string | null;
+  startedAt: Date;
+  finishedAt: Date | null;
+}
+
+function rowToSpan(r: TraceRow): TraceSpanRecord {
+  const attrs =
+    r.attributes && typeof r.attributes === "object" && !Array.isArray(r.attributes)
+      ? (r.attributes as Record<string, unknown>)
+      : undefined;
+  return {
+    id: r.id,
+    runId: r.runId,
+    ownerEmail: r.ownerEmail ?? undefined,
+    traceId: r.traceId,
+    spanId: r.spanId,
+    parentSpanId: r.parentSpanId ?? undefined,
+    kind: r.kind as TraceSpanKind,
+    name: r.name,
+    phase: r.phase ?? undefined,
+    status: r.status as TraceSpanStatus,
+    provider: r.provider ?? undefined,
+    model: r.model ?? undefined,
+    promptTokens: Number(r.promptTokens),
+    completionTokens: Number(r.completionTokens),
+    totalTokens: Number(r.totalTokens),
+    credits: Math.round(Number(r.credits) * 1000) / 1000,
+    durationMs: Number(r.durationMs),
+    attributes: attrs && Object.keys(attrs).length > 0 ? attrs : undefined,
+    error: r.error ?? undefined,
+    startedAt: new Date(r.startedAt).toISOString(),
+    finishedAt: r.finishedAt ? new Date(r.finishedAt).toISOString() : undefined,
+  };
+}
+
+const SLIM_ATTRIBUTES_SQL = Prisma.raw(
+  `("attributes"${Array.from(HEAVY_ATTRIBUTE_KEYS)
+    .map((k) => ` - '${k}'`)
+    .join("")}) AS "attributes"`,
+);
+
+async function queryTraceRows(
+  runId: string,
+  limit: number,
+  includeHeavy: boolean,
+): Promise<TraceRow[]> {
+  const prisma = getPrisma();
+  if (includeHeavy) {
+    return prisma.runTraceEvent.findMany({
+      where: { runId },
+      orderBy: { startedAt: "desc" },
+      take: limit,
+    });
+  }
+  try {
+    // Prisma cannot project inside a JSON column, so the heavy keys are removed in Postgres (jsonb - key).
+    return await prisma.$queryRaw<TraceRow[]>`
+      SELECT "id", "runId", "ownerEmail", "traceId", "spanId", "parentSpanId", "kind", "name", "phase",
+             "status", "provider", "model", "promptTokens", "completionTokens", "totalTokens", "credits",
+             "durationMs", ${SLIM_ATTRIBUTES_SQL}, "error", "startedAt", "finishedAt"
+      FROM "RunTraceEvent"
+      WHERE "runId" = ${runId}
+      ORDER BY "startedAt" DESC
+      LIMIT ${limit}`;
+  } catch {
+    // Fallback without any attributes rather than loading the heavy JSON.
+    return prisma.runTraceEvent.findMany({
+      where: { runId },
+      orderBy: { startedAt: "desc" },
+      take: limit,
+      select: {
+        id: true,
+        runId: true,
+        ownerEmail: true,
+        traceId: true,
+        spanId: true,
+        parentSpanId: true,
+        kind: true,
+        name: true,
+        phase: true,
+        status: true,
+        provider: true,
+        model: true,
+        promptTokens: true,
+        completionTokens: true,
+        totalTokens: true,
+        credits: true,
+        durationMs: true,
+        error: true,
+        startedAt: true,
+        finishedAt: true,
+      },
+    });
+  }
+}
+
+/**
+ * Returns the newest `limit` spans of a run (oldest first). Heavy payloads (prompts, messages,
+ * responses, tool args/output) are included only with `includeHeavy`, and are not read from the
+ * database otherwise.
+ */
+export async function listTraceSpans(
+  runId: string,
+  opts: { includeHeavy?: boolean; limit?: number } = {},
+): Promise<TraceSpanRecord[]> {
+  const includeHeavy = opts.includeHeavy === true;
+  const limit = Math.min(Math.max(Math.floor(opts.limit ?? MAX_SPANS_PER_RUN), 1), 2_000);
+  // Memory lists are in recording order; merged DB results are ordered by start time.
+  const shape = (list: TraceSpanRecord[], sort: boolean) => {
+    const ordered = sort ? [...list].sort((a, b) => a.startedAt.localeCompare(b.startedAt)) : list;
+    const newest = ordered.slice(Math.max(0, ordered.length - limit));
+    return includeHeavy ? newest : newest.map(slimSpan);
+  };
+
   const mem = memoryTraceStore.get(runId) ?? [];
   if (!isDatabaseConfigured()) {
-    return [...mem];
+    return shape(mem, false);
   }
 
   try {
-    const rows = await getPrisma().runTraceEvent.findMany({
-      where: { runId },
-      orderBy: { startedAt: "asc" },
-      take: MAX_SPANS_PER_RUN,
-    });
-    if (rows.length === 0 && mem.length > 0) {
-      return [...mem];
+    if (spanQueueItems.some((q) => q.span.runId === runId)) {
+      await flushSpanQueue();
     }
-    const fromDb: TraceSpanRecord[] = rows.map((r) => ({
-      id: r.id,
-      runId: r.runId,
-      ownerEmail: r.ownerEmail ?? undefined,
-      traceId: r.traceId,
-      spanId: r.spanId,
-      parentSpanId: r.parentSpanId ?? undefined,
-      kind: r.kind as TraceSpanKind,
-      name: r.name,
-      phase: r.phase ?? undefined,
-      status: r.status as TraceSpanStatus,
-      provider: r.provider ?? undefined,
-      model: r.model ?? undefined,
-      promptTokens: r.promptTokens,
-      completionTokens: r.completionTokens,
-      totalTokens: r.totalTokens,
-      credits: Math.round(r.credits * 1000) / 1000,
-      durationMs: r.durationMs,
-      attributes: (r.attributes ?? undefined) as Record<string, unknown> | undefined,
-      error: r.error ?? undefined,
-      startedAt: r.startedAt.toISOString(),
-      finishedAt: r.finishedAt?.toISOString(),
-    }));
-    // Include any in-flight in-memory spans not yet flushed
-    const seenIds = new Set(fromDb.map((s) => s.id));
-    for (const s of mem) {
-      if (!seenIds.has(s.id)) fromDb.push(s);
+    const rows = await queryTraceRows(runId, limit, includeHeavy);
+    const fromDb = rows.map(rowToSpan);
+    // Spans whose insert failed or is still pending exist only in memory (slim).
+    const seenIds = new Set(fromDb.map((sp) => sp.id));
+    for (const sp of mem) {
+      if (!seenIds.has(sp.id)) fromDb.push(sp);
     }
-    return fromDb.sort((a, b) => a.startedAt.localeCompare(b.startedAt));
+    return shape(fromDb, true);
   } catch {
-    return [...mem];
+    return shape(mem, false);
   }
 }
 

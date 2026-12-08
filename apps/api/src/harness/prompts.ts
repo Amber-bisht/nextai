@@ -1,18 +1,27 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import type { GateFailure } from "./verifier";
+import type { CompactedAttempt } from "./compaction";
 import { PROTECTED_PACKAGES, type EnvVarSpec, type UiGuardPolicy } from "./guardrails";
 import { resolvePaletteTokens, type DesignPreferences } from "./preflight";
-import type { AppSpec, ConversationTurn } from "./state-machine";
+import type { AppSpec, ConversationTurn } from "./run-types";
 
 export interface TemplateContext {
   agentsMd: string;
+  /** Runtime dependencies of the template (name -> version range). */
   dependencies: Record<string, string>;
+  /** dependencies + devDependencies, for version strings in prompts. */
+  versions: Record<string, string>;
 }
 
+let cachedTemplateContext: TemplateContext | undefined;
+
 export function loadTemplateContext(): TemplateContext {
+  if (cachedTemplateContext) return cachedTemplateContext;
   const templateDir = resolve(import.meta.dir, "../../../../templates/nextjs-supabase-base");
   let agentsMd = "";
   let dependencies: Record<string, string> = {};
+  let versions: Record<string, string> = {};
   try {
     const agentsPath = join(templateDir, "AGENTS.md");
     if (existsSync(agentsPath)) {
@@ -22,13 +31,21 @@ export function loadTemplateContext(): TemplateContext {
     if (existsSync(pkgPath)) {
       const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as {
         dependencies?: Record<string, string>;
+        devDependencies?: Record<string, string>;
       };
       dependencies = pkg.dependencies ?? {};
+      versions = { ...(pkg.devDependencies ?? {}), ...dependencies };
     }
   } catch {
-    // Fallback to sandbox reads later
+    // Fall back to sandbox reads later
   }
-  return { agentsMd, dependencies };
+  cachedTemplateContext = { agentsMd, dependencies, versions };
+  return cachedTemplateContext;
+}
+
+function versionLabel(name: string, versions: Record<string, string>): string {
+  const v = versions[name];
+  return v ? `\`${name}\` (${v})` : `\`${name}\``;
 }
 
 export function buildDesignCssBlock(design?: DesignPreferences): string {
@@ -122,6 +139,22 @@ export function buildEnvManifestPrompt(envKeys: string[], envSpecs?: EnvVarSpec[
   return sections.join("\n\n");
 }
 
+const PROTECTED_FILES_RULE =
+  "Protected files (writes are rejected, never try): package.json, package-lock.json, .npmrc, AGENTS.md, next.config.*, postcss.config.mjs, tsconfig.json, prisma.config.ts, src/lib/prisma.ts, src/lib/supabase/client.ts, src/lib/supabase/server.ts, src/lib/supabase/proxy.ts, src/app/api/health/route.ts, and every .env* file. Add dependencies only with `installPackage`.";
+
+/** Fixed tool rules shared by the coder, iterate, edit and fixer prompts (stable for prompt caching). */
+function buildToolRules(versions: Record<string, string>): string {
+  return `Tool rules:
+- Inspect before editing: \`readFile\` (pass startLine/endLine for long files), \`grep\`, \`listFiles\`, \`listDocs\`. Several read-only calls in one step run in parallel, so batch them.
+- Change existing files with \`applyPatch\` using \`edits: [{ "search": "...", "replace": "..." }, ...]\` (all edits apply or none; exact match first, whitespace-tolerant fallback). Use \`writeFile\` for new files or full rewrites. Keep each write small enough to finish in one reply: split large files into smaller files or add the rest with applyPatch.
+- Read tool results to the end. A \`Note:\` line means a UI policy hit (emoji, purple class or gradient) was auto-fixed in the written file — keep the fixed version. A \`Warning:\` line means the file was written but Gate 0.5 will fail until you fix the listed issue.
+- \`lucide-react\` imports are checked when you write: an unknown icon name is rejected with the nearest valid names; use one of those.
+- \`installPackage\` only for packages that are really needed (exact npm names; never native binaries or the shadcn CLI). ${versionLabel("zod", versions)} and ${versionLabel("lucide-react", versions)} are pre-installed.
+- Validate request bodies in Route Handlers with \`parseBody(schema, request)\` from \`@/lib/validation\`; read env with \`getServerEnv()\` / \`getPublicEnv()\` from \`@/lib/env\`.
+- Run \`runTypecheck\` before finishing when you have steps left.
+- ${PROTECTED_FILES_RULE}`;
+}
+
 export function buildPlannerArchitectureContract(
   hasDatabase: boolean,
   agentsMd: string,
@@ -129,15 +162,14 @@ export function buildPlannerArchitectureContract(
 ): string {
   const protectedList = Array.from(PROTECTED_PACKAGES).join(", ");
   const dbRules = hasDatabase
-    ? `- Frontend ('use client'): ONLY Supabase Auth, Storage uploads, and fetch('/api/*'). NEVER call supabase.from() or Prisma on the client.
+    ? `Database mode: a Supabase project / DATABASE_URL is attached.
+- Frontend ('use client'): ONLY Supabase Auth, Storage uploads, and fetch('/api/*'). NEVER call supabase.from() or Prisma on the client.
 - Backend (/api/* Route Handlers, Server Components, Server Actions): Verify auth with supabase.auth.getUser() (if auth enabled), then query Postgres via Prisma 7 (getPrisma()).
 - prismaSchema: complete valid Prisma 7 schema starting with generator client { provider = "prisma-client" output = "../src/generated/prisma" } and datasource db { provider = "postgresql" } WITHOUT url = env(...) when dbTables > 0, else "".`
-    : `- Skip-DB mode: NO DATABASE_URL or Supabase project is attached. Set dbTables: [], prismaSchema: "", storageBuckets: [], sqlMigration: "" and avoid requiring Prisma or Supabase Auth credentials at runtime.`;
+    : `Database mode: Skip-DB. NO DATABASE_URL or Supabase project is attached. Set dbTables: [], prismaSchema: "", storageBuckets: [], sqlMigration: "" and avoid requiring Prisma or Supabase Auth credentials at runtime.`;
 
   return `You are a Next.js 16 App Router + TypeScript + Tailwind v4 architect.
-Architecture contract:
-${dbRules}
-- Output strict JSON with keys:
+Output strict JSON with keys:
   - appName (kebab-case)
   - summary (1-2 sentences)
   - implementationPlan (3-6 concise build steps describing pages, APIs, auth/storage, and schema)
@@ -146,15 +178,27 @@ ${dbRules}
   - dbTables (array of model/table names)
   - prismaSchema (Prisma 7 schema string or "")
   - storageBuckets (array of Supabase Storage bucket names if app needs uploads, else [])
-  - sqlMigration (optional extra Postgres DDL/extensions if needed, else "")
+  - sqlMigration (optional extra Postgres DDL/extensions if needed, else ""). Only additive DDL (CREATE / ALTER ... ADD / indexes / policies); anything that drops or deletes data pauses the build for typed user confirmation.
   - envSpecs (array of typed non-DB environment variables required or optionally used by the app so the UI can dynamically ask the user for Name : Value inputs after planning, else []). Each item: { "name": "UPPER_SNAKE_CASE", "valueType": "secret" | "public" | "url" | "string" | "number" | "boolean", "required": boolean, "description": "concise reason", "example": "short format hint (optional)" }. NEVER include platform-provisioned DB/Supabase keys (DATABASE_URL, DIRECT_URL, NEXT_PUBLIC_SUPABASE_URL, NEXT_PUBLIC_SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY) or keys already listed as configured. Use "secret" for API keys/tokens/webhook secrets, "public" for NEXT_PUBLIC_* values, "url" for HTTP/webhook/service URLs, "number" for numeric limits, "boolean" for true/false flags, and "string" for general config strings. Prefer required: false when graceful demo/test-mode fallback works; set required: true ONLY when the core feature cannot run without user-provided config.
   - packages (extra npm packages ONLY if needed; \`zod\` and \`lucide-react\` are ALREADY pre-installed — NEVER include pinned template packages: ${protectedList}. If UI primitives are needed, use exact npm names like \`@radix-ui/react-dialog\`, \`clsx\`, \`tailwind-merge\` — never \`shadcn\` CLI or native binary packages like \`sharp\`).
 
 Pre-installed template rules:
 ${agentsMd}
 
-Pre-installed dependencies: ${Object.keys(deps).join(", ")}`;
+Pre-installed dependencies: ${Object.keys(deps).join(", ")}
+
+${dbRules}`;
 }
+
+/** Appended to the planner contract for follow-up plans (iterate / replan on an existing codebase). */
+export const PLANNER_FOLLOW_UP_RULES = `You are planning an incremental change to an existing app:
+- Inspect <codebase_context> (the full Prisma schema, the module index, and whole files most relevant to the request) BEFORE planning any file edits.
+- Prefer modifying existing API routes, helpers and UI components shown in <codebase_context> over creating duplicate parallel files/endpoints. Cite exact existing file paths in implementationPlan.
+- Your plan is MERGED into the current AppSpec: existing routes, apiRoutes, dbTables, packages, envSpecs and storageBuckets are kept automatically. List what this change adds; put routes or API routes the user asked to remove in "removedRoutes".
+- prismaSchema: "" when the database schema does not change; otherwise the COMPLETE updated schema keeping every existing model unless the user explicitly asked to remove it.
+- sqlMigration: only the NEW SQL this change needs (it runs once as a new numbered migration); never repeat SQL that was already applied; "" when none.
+- packages: only packages this change newly needs.
+- Put all new app routes/components strictly under src/ (never root app/ or components/).`;
 
 export function buildAssetsPromptBlock(assets: string[]): string {
   if (assets.length > 0) {
@@ -165,32 +209,44 @@ export function buildAssetsPromptBlock(assets: string[]): string {
   return "\nLogo / Brand Asset: No custom logo uploaded — generate a clean custom SVG brand mark at public/assets/logo.svg matching the selected colour palette and reference it as /assets/logo.svg.";
 }
 
+const CODER_ROLE =
+  "You are an expert Next.js 16 + TypeScript + React 19 + Tailwind v4 + Prisma 7 developer working inside a sandboxed project through tools. Never put Unicode emojis in UI or code.";
+
+/**
+ * Coder system prompt: the stable block (role, AGENTS.md, tool rules, protected files)
+ * comes first so provider prompt caches match across runs; per-run values come last.
+ */
 export function buildCoderSystemPrompt(params: {
   agentsMd: string;
   designSummary: string;
   envManifest: string;
+  /** Model steps available in this phase. */
   maxToolCallsPerPhase: number;
   appSpec: AppSpec;
-  mode: "initial" | "iterate";
+  mode: "initial" | "iterate" | "edit";
 }): string {
-  if (params.mode === "iterate") {
-    return `You are an expert Next.js 16 + TypeScript + Prisma 7 developer updating an existing verified project. \`zod\` (^4.6.7) and \`lucide-react\` are already pre-installed. Never emit Unicode emojis in code/UI.\n\n${params.agentsMd}\n\n${params.designSummary}\n\n${params.envManifest}\n\nPrefer applyPatch on existing files (never create duplicate parallel routes or root app/components folders outside src/). Use readFile/grep to inspect full target files before patching, and runTypecheck before finishing.`;
-  }
-
-  return `You are an expert Next.js 16 + TypeScript + React 19 + Tailwind v4 developer.
+  const { versions } = loadTemplateContext();
+  const stable = `${CODER_ROLE}
 
 ${params.agentsMd}
 
+${buildToolRules(versions)}`;
+
+  const modeRules =
+    params.mode === "initial"
+      ? `Task: build the planned app. Write all required pages (${params.appSpec.routes.join(", ")}) and API routes (${params.appSpec.apiRoutes.join(", ")}).`
+      : params.mode === "iterate"
+        ? `Task: apply the approved follow-up change to this existing, verified project. Prefer applyPatch on existing files; never create duplicate parallel routes or root app/ or components/ folders outside src/. Keep every existing route working: ${params.appSpec.routes.join(", ")}.`
+        : `Task: make the small, focused edit the user asked for in this existing, verified project. Change only what the request needs, prefer applyPatch, and do not touch prisma/schema.prisma or supabase/ (schema changes need a planned feature turn). Keep every existing route working: ${params.appSpec.routes.join(", ")}.`;
+
+  return `${stable}
+
+${modeRules}
+You have at most ${params.maxToolCallsPerPhase} model steps in this phase; plan efficiently. When you finish, reply with two or three sentences describing what you changed.
+
 ${params.designSummary}
 
-${params.envManifest}
-
-Tools & Budget Rules:
-- You have at most ${params.maxToolCallsPerPhase} tool steps. Plan efficiently and write all required pages (${params.appSpec.routes.join(", ")}) and API routes (${params.appSpec.apiRoutes.join(", ")}).
-- \`zod\` (^4.6.7) and \`lucide-react\` are ALREADY pre-installed in the workspace — use them directly; never put Unicode emojis in UI/code.
-- Use \`listDocs\`, \`grep\`, or \`readFile\` on \`docs/SUPABASE_NEXT16_GUIDE.md\` and \`node_modules/next/dist/docs/*\` if you need exact API signatures.
-- Run \`runTypecheck\` before finishing if you have steps remaining.
-- Do not touch protected config files (package.json, .npmrc, next.config.*, prisma.config.ts, src/lib/prisma.ts, src/lib/supabase/*, src/app/api/health/route.ts).`;
+${params.envManifest}`;
 }
 
 export function buildFixerSystemPrompt(params: {
@@ -198,8 +254,127 @@ export function buildFixerSystemPrompt(params: {
   designSummary: string;
   envManifest: string;
 }): string {
-  return `You are a Next.js 16 repair specialist. Read target files first, then fix ONLY the reported failure using applyPatch, writeFile, or deleteFile. Never use pages/, next/router, Unicode emojis, or unrequested purple gradients.\n\n${params.agentsMd}\n\n${params.designSummary}\n\n${params.envManifest}`;
+  const { versions } = loadTemplateContext();
+  return `You are a Next.js 16 repair specialist working inside a sandboxed project through tools. Read the target files first, then fix ONLY the reported failures using applyPatch, writeFile or deleteFile. Never use pages/, next/router, Unicode emojis, or unrequested purple gradients. When done, reply with one sentence on what you changed.
+
+${params.agentsMd}
+
+${buildToolRules(versions)}
+
+${params.designSummary}
+
+${params.envManifest}`;
 }
+
+export interface RepairAttemptRecord {
+  attempt: number;
+  failedGate: string;
+  errorCount: number;
+  filesChanged: string[];
+  outcome: string;
+}
+
+/** Joins whole entries until `maxChars`; never cuts an entry in the middle. */
+export function takeWholeEntries(entries: string[], maxChars: number, separator = "\n"): string[] {
+  const kept: string[] = [];
+  let used = 0;
+  for (const entry of entries) {
+    const cost = entry.length + (kept.length > 0 ? separator.length : 0);
+    if (used + cost > maxChars) break;
+    kept.push(entry);
+    used += cost;
+  }
+  return kept;
+}
+
+const FIXER_FILE_MAX_CHARS = 12_000;
+const FIXER_FILES_TOTAL_CHARS = 36_000;
+const FIXER_FAILURES_MAX = 40;
+
+/** C2: raw error lines, every gate failure, the file list, the target files and what earlier attempts tried. */
+export function buildFixerUserPrompt(params: {
+  compacted: CompactedAttempt;
+  failures?: GateFailure[];
+  fileList: string[];
+  targetFiles: Array<{ path: string; content: string | null }>;
+  appSpec: AppSpec;
+  history: RepairAttemptRecord[];
+  repeatedErrorHint?: boolean;
+  restoredNote?: string;
+}): string {
+  const c = params.compacted;
+  const sections: string[] = [];
+  if (params.restoredNote) sections.push(params.restoredNote);
+  sections.push(
+    `<failure gate="${c.failedGate}" errors="${c.errorCount}">\nSummary: ${c.rootCauseSummary}\nHint: ${c.minimalFixHint}\n</failure>`,
+  );
+
+  const errorLines = c.errorLines ?? [];
+  if (errorLines.length > 0) {
+    sections.push(`<error_lines>\n${errorLines.join("\n")}\n</error_lines>`);
+  }
+
+  const failures = (params.failures ?? []).slice(0, FIXER_FAILURES_MAX).map((f) => {
+    const where = [f.file ? `${f.file}${f.line ? `:${f.line}` : ""}` : "", f.route ?? ""]
+      .filter(Boolean)
+      .join(" ");
+    return `- [${f.kind}]${where ? ` ${where}` : ""}: ${f.message.split("\n")[0]!.slice(0, 300)}`;
+  });
+  if (failures.length > 0) {
+    const more = (params.failures?.length ?? 0) - failures.length;
+    sections.push(
+      `<failures>\n${failures.join("\n")}${more > 0 ? `\n- ... (${more} more)` : ""}\n</failures>`,
+    );
+  }
+
+  const fileBlocks: string[] = [];
+  for (const f of params.targetFiles) {
+    if (typeof f.content !== "string") {
+      fileBlocks.push(`<file path="${f.path}" missing="true" />`);
+      continue;
+    }
+    const body =
+      f.content.length > FIXER_FILE_MAX_CHARS
+        ? `${f.content.slice(0, FIXER_FILE_MAX_CHARS)}\n... [file continues; readFile with startLine to see the rest]`
+        : f.content;
+    fileBlocks.push(`<file path="${f.path}">\n${body}\n</file>`);
+  }
+  const keptFiles = takeWholeEntries(fileBlocks, FIXER_FILES_TOTAL_CHARS, "\n");
+  if (keptFiles.length > 0) {
+    sections.push(`<target_files>\n${keptFiles.join("\n")}\n</target_files>`);
+  }
+
+  if (params.history.length > 0) {
+    const lines = params.history.map(
+      (h) =>
+        `- attempt ${h.attempt}: ${h.failedGate} (${h.errorCount} errors); changed ${h.filesChanged.length > 0 ? h.filesChanged.slice(0, 8).join(", ") : "nothing"}; ${h.outcome}`,
+    );
+    sections.push(`<earlier_attempts>\n${lines.join("\n")}\n</earlier_attempts>`);
+  }
+
+  sections.push(
+    `AppSpec: routes ${params.appSpec.routes.join(", ")} | apiRoutes ${params.appSpec.apiRoutes.join(", ")}${params.appSpec.dbTables.length > 0 ? ` | dbTables ${params.appSpec.dbTables.join(", ")}` : ""}`,
+  );
+  const listed = takeWholeEntries(params.fileList, 6_000, "\n");
+  sections.push(
+    `<files>\n${listed.join("\n")}${listed.length < params.fileList.length ? `\n... (${params.fileList.length - listed.length} more)` : ""}\n</files>`,
+  );
+  if (params.repeatedErrorHint) {
+    sections.push(
+      "IMPORTANT: The previous repair attempt produced the EXACT SAME error. Read the target file(s) and use listDocs before patching, and try a different fix strategy.",
+    );
+  }
+  return sections.join("\n\n");
+}
+
+export function buildAskSystemPrompt(agentsMd: string): string {
+  return `You answer questions about an existing Next.js 16 + Prisma 7 + Supabase app that lives in a sandboxed workspace. You can only read: use listFiles, grep, readFile and listDocs to look things up. You cannot change files, install packages or run builds, and you must not claim you changed anything. Answer concisely and concretely (name files, routes and functions). If the question actually asks for a change, explain what would change and tell the user to send it as a change request.
+
+Project rules for context:
+${agentsMd}`;
+}
+
+const MEMORY_MAX_CHARS = 3_200;
 
 export function formatConversationMemoryBlock(turns?: ConversationTurn[]): string {
   if (!turns || turns.length === 0) return "";
@@ -211,10 +386,14 @@ export function formatConversationMemoryBlock(turns?: ConversationTurn[]): strin
             t.filesChanged.length > 12 ? ` (+${t.filesChanged.length - 12} more)` : ""
           }`
         : "";
-    return `${idx + 1}. [${t.mode}/${t.status}] "${t.prompt.slice(0, 180)}" -> ${t.summary.slice(0, 200)} | routes: ${t.routes.join(", ") || "/"}${filesLabel}`;
+    const result = t.mode === "ask" && t.answer ? `answer: ${t.answer.slice(0, 200)}` : t.summary.slice(0, 240);
+    return `${idx + 1}. [${t.mode}/${t.status}] "${t.prompt.slice(0, 180)}" -> ${result} | routes: ${t.routes.join(", ") || "/"}${filesLabel}`;
   });
-  return `\n<conversation_memory>\nPrevious completed turns in this project (preserve existing features unless explicitly changed):\n${lines.join("\n")}\n</conversation_memory>`.slice(
-    0,
-    3200,
-  );
+  const open =
+    "\n<conversation_memory>\nPrevious completed turns in this project (preserve existing features unless explicitly changed):\n";
+  const close = "\n</conversation_memory>";
+  // Keep the newest entries whole; drop the oldest first when over the cap.
+  const budget = MEMORY_MAX_CHARS - open.length - close.length;
+  const kept = takeWholeEntries([...lines].reverse(), budget, "\n").reverse();
+  return `${open}${kept.join("\n")}${close}`;
 }

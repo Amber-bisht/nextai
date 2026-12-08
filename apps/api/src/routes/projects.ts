@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import { z } from "zod";
+import { isValidSupabaseProjectRef } from "../harness/guardrails";
 import { DesignPreferencesSchema, suggestSiteName } from "../harness/preflight";
 import { getAccountUsageSummary, MAX_PROJECTS_PER_ACCOUNT } from "../infra/credits";
 import {
@@ -10,30 +11,43 @@ import {
   ProjectQuotaExceededError,
 } from "../infra/projects";
 import { getSession, getValidSupabaseToken } from "../infra/session";
-import { cancelAndDestroyRun, startHarnessRun } from "./runs";
+import { creditCapResponse, zodErrorResponse } from "./http";
+import {
+  cancelAndDestroyRun,
+  GithubRepoNameSchema,
+  sanitizeUploadedAssets,
+  startHarnessRun,
+  UploadedAssetSchema,
+} from "./runs";
 
 export const projectsRoute = new Hono();
 
-const UploadedAssetSchema = z.object({
-  filename: z.string().min(1).max(120),
-  base64: z.string().min(1).max(3_000_000),
-  mimeType: z.string().optional(),
-});
-
-const CreateProjectSchema = z.object({
-  name: z.string().min(2).max(60).optional(),
+export const CreateProjectSchema = z.object({
+  name: z.string().trim().min(2).max(60).optional(),
   prompt: z.string().min(3).max(4000),
   design: DesignPreferencesSchema.optional(),
   assets: z.array(UploadedAssetSchema).max(5).optional(),
-  confirmDestructive: z.boolean().optional(),
+  // `confirmDestructive` is deliberately not accepted from the client (S5).
   requirePlanApproval: z.boolean().default(true),
   requireDbSetup: z.boolean().default(true),
-  supabaseProjectId: z.string().optional(),
-  supabaseProjectName: z.string().optional(),
+  supabaseProjectId: z
+    .string()
+    .trim()
+    .refine(
+      (v) => isValidSupabaseProjectRef(v),
+      "Supabase project id must be the 20-character project ref (lowercase letters and digits).",
+    )
+    .optional(),
+  supabaseProjectName: z.string().max(100).optional(),
   supabaseDbPassword: z.string().max(128).optional(),
-  githubRepoName: z.string().optional(),
-  githubVisibility: z.enum(["public", "private"]).default("public"),
+  githubRepoName: GithubRepoNameSchema.optional(),
+  githubVisibility: z.enum(["public", "private"]).default("private"),
 });
+
+/** `proj-<uuid v4>` (S12). */
+export function newProjectId(): string {
+  return `proj-${crypto.randomUUID()}`;
+}
 
 projectsRoute.get("/", async (c) => {
   const session = await getSession(c);
@@ -72,8 +86,16 @@ projectsRoute.post("/", async (c) => {
   const body = await c.req.json().catch(() => null);
   const parsed = CreateProjectSchema.safeParse(body);
   if (!parsed.success) {
-    return c.json({ error: parsed.error.flatten() }, 400);
+    return zodErrorResponse(c, parsed.error);
   }
+  const assetCheck = sanitizeUploadedAssets(parsed.data.assets);
+  if (!assetCheck.ok) {
+    return c.json({ error: assetCheck.error }, 400);
+  }
+  const assets = assetCheck.assets;
+
+  const capped = await creditCapResponse(c, session.googleUser.email);
+  if (capped) return capped;
 
   const dbPass = parsed.data.supabaseDbPassword?.trim();
 
@@ -90,8 +112,7 @@ projectsRoute.post("/", async (c) => {
     prompt: parsed.data.prompt,
     design: parsed.data.design,
     envVars: {},
-    assets: parsed.data.assets,
-    confirmDestructive: parsed.data.confirmDestructive,
+    assets,
     requirePlanApproval: parsed.data.requirePlanApproval,
     requireDbSetup: parsed.data.requireDbSetup,
     dbSetupCompleted,
@@ -104,7 +125,7 @@ projectsRoute.post("/", async (c) => {
     deferExecution: true,
   });
 
-  const projectId = `proj-${crypto.randomUUID().slice(0, 8)}`;
+  const projectId = newProjectId();
   const record = {
     id: projectId,
     ownerEmail: session.googleUser.email,
@@ -113,7 +134,7 @@ projectsRoute.post("/", async (c) => {
     runId,
     design: parsed.data.design,
     envKeys: [],
-    assets: (parsed.data.assets ?? []).map((a) => a.filename),
+    assets: (assets ?? []).map((a) => a.filename),
     supabaseProjectId: parsed.data.supabaseProjectId,
     supabaseProjectName: parsed.data.supabaseProjectName,
     githubRepoName: parsed.data.githubRepoName,
@@ -140,8 +161,7 @@ projectsRoute.post("/", async (c) => {
     prompt: parsed.data.prompt,
     design: parsed.data.design,
     envVars: {},
-    assets: parsed.data.assets,
-    confirmDestructive: parsed.data.confirmDestructive,
+    assets,
     requirePlanApproval: parsed.data.requirePlanApproval,
     requireDbSetup: parsed.data.requireDbSetup,
     dbSetupCompleted,

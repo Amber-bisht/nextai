@@ -29,6 +29,14 @@ export function getPrisma(): PrismaClient {
   return globalForPrisma.prisma;
 }
 
+/**
+ * Tests only: installs a stand-in client (pair with a dummy DATABASE_URL) or removes it with undefined.
+ */
+export function setPrismaClientForTests(client: unknown): void {
+  globalForPrisma.prisma = client as PrismaClient | undefined;
+  globalForPrisma.pgPool = undefined;
+}
+
 export async function closePrisma(): Promise<void> {
   await globalForPrisma.prisma?.$disconnect().catch(() => {});
   await globalForPrisma.pgPool?.end().catch(() => {});

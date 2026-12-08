@@ -8,13 +8,14 @@ import {
 } from "../infra/observability";
 import { getProjectByRunId } from "../infra/projects";
 import { listPersistedRuns, type PersistedRunListItem } from "../infra/runs-store";
-import { getSession } from "../infra/session";
+import { getSession, isAdminEmail } from "../infra/session";
 import {
+  isSnapshotPathAllowed,
   loadSnapshotDiffs,
   loadSnapshotFiles,
   loadSnapshotMetadata,
 } from "../infra/snapshots";
-import { listCachedRuns, loadRunEntryAnyOwner } from "./runs";
+import { listCachedRuns, loadRunEntryAnyOwner, type StoredRun } from "./runs";
 
 export const sessionsRoute = new Hono();
 
@@ -38,6 +39,18 @@ const HITL_PHASES = new Set([
   "AWAITING_CLARIFICATION",
   "AWAITING_PLAN_APPROVAL",
 ]);
+
+/**
+ * Admins (`ADMIN_EMAILS`) may inspect every run; everyone else only runs they own. Runs without an
+ * owner are admin-only. Returns undefined (→ 404) otherwise, so other users' run ids are not confirmed.
+ */
+async function loadSessionForViewer(runId: string, viewerEmail: string): Promise<StoredRun | undefined> {
+  const entry = await loadRunEntryAnyOwner(runId);
+  if (!entry) return undefined;
+  if (isAdminEmail(viewerEmail)) return entry;
+  const owner = entry.state.ownerEmail;
+  return owner && owner === viewerEmail ? entry : undefined;
+}
 
 export interface ModelMetricRow {
   role: string;
@@ -223,11 +236,20 @@ sessionsRoute.get("/", async (c) => {
   const rawLimit = Number(c.req.query("limit") ?? 50);
   const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(rawLimit, 1), 100) : 50;
 
-  const persisted = await listPersistedRuns({ q, phase, model, limit }).catch(() => []);
+  const viewerEmail = session.googleUser.email;
+  const isAdmin = isAdminEmail(viewerEmail);
+  const persisted = await listPersistedRuns({
+    q,
+    phase,
+    model,
+    limit,
+    ownerEmail: isAdmin ? undefined : viewerEmail,
+  }).catch(() => []);
   const byId = new Map<string, PersistedRunListItem>(persisted.map((item) => [item.id, item]));
 
   for (const cached of listCachedRuns()) {
     const st = cached.state;
+    if (!isAdmin && (!st.ownerEmail || st.ownerEmail !== viewerEmail)) continue;
     const memSpans = await listTraceSpans(st.id).catch(() => []);
     const models = new Set<string>(byId.get(st.id)?.models ?? []);
     let llmCalls = 0;
@@ -295,7 +317,7 @@ sessionsRoute.get("/", async (c) => {
     distinctModels,
   };
 
-  return c.json({ sessions, stats });
+  return c.json({ sessions, stats, isAdmin });
 });
 
 sessionsRoute.get("/:id", async (c) => {
@@ -305,14 +327,15 @@ sessionsRoute.get("/:id", async (c) => {
   }
 
   const id = c.req.param("id");
-  const entry = await loadRunEntryAnyOwner(id);
+  const entry = await loadSessionForViewer(id, session.googleUser.email);
   if (!entry) {
     return c.json({ error: "Session not found" }, 404);
   }
 
   const st = entry.state;
   const [spans, project, usageRows, snapMeta, snapDiffs] = await Promise.all([
-    listTraceSpans(id),
+    // The inspector shows prompts, messages and tool payloads, so it asks for the heavy attributes.
+    listTraceSpans(id, { includeHeavy: true }),
     isDatabaseConfigured() ? getProjectByRunId(id).catch(() => undefined) : Promise.resolve(undefined),
     isDatabaseConfigured()
       ? getPrisma()
@@ -334,9 +357,7 @@ sessionsRoute.get("/:id", async (c) => {
   let fileSource: "sandbox" | "snapshot" | "none" = "none";
   if (entry.sandbox) {
     const rawPaths = await entry.sandbox.listFiles().catch(() => []);
-    files = rawPaths.filter(
-      (p) => p === ".env.example" || (!p.startsWith(".env") && !p.startsWith(".git")),
-    );
+    files = rawPaths.filter(isSnapshotPathAllowed);
     fileSource = "sandbox";
   } else if (snapMeta) {
     files = snapMeta.manifest;
@@ -475,7 +496,7 @@ sessionsRoute.get("/:id/diff", async (c) => {
     return c.json({ error: "Unauthorized" }, 401);
   }
   const id = c.req.param("id");
-  const entry = await loadRunEntryAnyOwner(id);
+  const entry = await loadSessionForViewer(id, session.googleUser.email);
   if (!entry) {
     return c.json({ error: "Session not found" }, 404);
   }
@@ -527,7 +548,7 @@ sessionsRoute.get("/:id/file", async (c) => {
     return c.json({ error: "Unauthorized" }, 401);
   }
   const id = c.req.param("id");
-  const entry = await loadRunEntryAnyOwner(id);
+  const entry = await loadSessionForViewer(id, session.googleUser.email);
   const path = c.req.query("path");
   if (!entry || !path) {
     return c.json({ error: "Session or file path not found" }, 404);
@@ -540,6 +561,9 @@ sessionsRoute.get("/:id/file", async (c) => {
     });
   } catch (err) {
     return c.json({ error: err instanceof Error ? err.message : "Forbidden file path" }, 403);
+  }
+  if (!isSnapshotPathAllowed(path)) {
+    return c.json({ error: "This file cannot be viewed." }, 403);
   }
 
   if (entry.sandbox) {

@@ -40,6 +40,58 @@ interface MemorySnapshotEntry {
   diffBundle?: PersistedDiffBundle;
 }
 
+/**
+ * Paths a snapshot (or a publish) may carry: everything except the `.git` directory and env files.
+ * `.gitignore`, `.github/**` and `.env.example` are kept.
+ */
+export function isSnapshotPathAllowed(path: string): boolean {
+  const segments = path.split("/");
+  if (segments.some((seg) => seg === ".git")) return false;
+  const base = segments[segments.length - 1] ?? "";
+  if (base.startsWith(".env") && base !== ".env.example") return false;
+  return true;
+}
+
+const READ_BATCH_SIZE = 400;
+const RESTORE_CONCURRENCY = 8;
+// Generator-managed directories: files here that are absent from the snapshot are stale template files.
+const MANAGED_DIR_PREFIXES = ["src/", "prisma/", "supabase/", "public/"];
+
+async function readTextFilesBatched(
+  sandbox: SandboxInstance,
+  paths: string[],
+): Promise<Map<string, string | null>> {
+  const out = new Map<string, string | null>();
+  const batchRead = (sandbox as Partial<Pick<SandboxInstance, "readFiles">>).readFiles;
+  if (typeof batchRead === "function") {
+    for (let i = 0; i < paths.length; i += READ_BATCH_SIZE) {
+      const chunk = paths.slice(i, i + READ_BATCH_SIZE);
+      const results = await batchRead.call(sandbox, chunk);
+      for (const r of results) out.set(r.path, r.content);
+    }
+    return out;
+  }
+  for (const path of paths) {
+    out.set(path, await sandbox.readFile(path).catch(() => null));
+  }
+  return out;
+}
+
+async function runWithConcurrency<T>(
+  items: T[],
+  limit: number,
+  fn: (item: T) => Promise<void>,
+): Promise<void> {
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const item = items[next++]!;
+      await fn(item);
+    }
+  });
+  await Promise.all(workers);
+}
+
 const memorySnapshotStore = new Map<string, MemorySnapshotEntry>();
 
 function setMemorySnapshot(runId: string, entry: MemorySnapshotEntry): void {
@@ -116,28 +168,30 @@ export async function captureSandboxSnapshot(
   commitHash?: string,
 ): Promise<WorkspaceSnapshotRecord> {
   const allPaths = await sandbox.listFiles();
-  const safePaths = allPaths.filter(
-    (p) => p === ".env.example" || (!p.startsWith(".env") && !p.startsWith(".git")),
-  );
+  const safePaths = allPaths.filter(isSnapshotPathAllowed);
+  const binaryPaths = safePaths.filter((p) => BINARY_EXT_RE.test(p));
+  const textPaths = safePaths.filter((p) => !BINARY_EXT_RE.test(p));
 
-  const files: SnapshotFileEntry[] = [];
-  for (const path of safePaths) {
-    if (BINARY_EXT_RE.test(path)) {
-      const buf = await sandbox.readFileBuffer(path);
-      files.push({
-        path,
-        encoding: "base64",
-        content: buf.toString("base64"),
-      });
+  const textContents = await readTextFilesBatched(sandbox, textPaths);
+  const byPath = new Map<string, SnapshotFileEntry>();
+  const bufferPaths = [...binaryPaths];
+  for (const path of textPaths) {
+    const content = textContents.get(path);
+    if (typeof content === "string") {
+      byPath.set(path, { path, encoding: "utf-8", content });
     } else {
-      const content = await sandbox.readFile(path);
-      files.push({
-        path,
-        encoding: "utf-8",
-        content,
-      });
+      // null = missing, blocked or binary: try a raw read, skip when that fails too.
+      bufferPaths.push(path);
     }
   }
+  for (const path of bufferPaths) {
+    const buf = await sandbox.readFileBuffer(path).catch(() => undefined);
+    if (buf) byPath.set(path, { path, encoding: "base64", content: buf.toString("base64") });
+  }
+  const files = safePaths.flatMap((p) => {
+    const entry = byPath.get(p);
+    return entry ? [entry] : [];
+  });
 
   const diffBundle = await collectSandboxDiffBundle(sandbox);
   const diffBundlesBase64 = encodeDiffBundle(diffBundle);
@@ -145,7 +199,7 @@ export async function captureSandboxSnapshot(
   const rawJson = JSON.stringify({ files } satisfies SerializedBundle);
   const compressed = gzipSync(Buffer.from(rawJson, "utf8"));
   const bundleBase64 = compressed.toString("base64");
-  const manifest = safePaths;
+  const manifest = files.map((f) => f.path);
 
   if (isDatabaseConfigured()) {
     const row = await getPrisma().workspaceSnapshot.upsert({
@@ -180,7 +234,8 @@ export async function captureSandboxSnapshot(
       pushError: row.pushError ?? undefined,
       updatedAt: row.updatedAt.toISOString(),
     };
-    setMemorySnapshot(runId, { metadata: record, files, diffBundle });
+    // The database holds the files and diffs; drop any older in-memory copy.
+    memorySnapshotStore.delete(runId);
     return record;
   }
 
@@ -275,19 +330,39 @@ export async function loadSnapshotDiffs(runId: string): Promise<PersistedDiffBun
   return decodeDiffBundle(row.diffBundlesBase64);
 }
 
+/**
+ * Writes a snapshot into a freshly booted sandbox. Harness-internal: protected template files
+ * (AGENTS.md, package.json, ...) are part of the snapshot, so writes pass `allowProtected`.
+ * Stale template files under generator-managed directories that the snapshot does not contain are
+ * removed. Throws on a failed write; the caller owns (and must destroy) the sandbox on failure.
+ */
 export async function restoreSnapshotToSandbox(
   runId: string,
   sandbox: SandboxInstance,
 ): Promise<boolean> {
   const files = await loadSnapshotFiles(runId);
   if (!files || files.length === 0) return false;
-  for (const f of files) {
+  const restorable = files.filter((f) => isSnapshotPathAllowed(f.path));
+
+  await runWithConcurrency(restorable, RESTORE_CONCURRENCY, async (f) => {
     if (f.encoding === "base64") {
-      await sandbox.writeFileBuffer(f.path, Buffer.from(f.content, "base64"));
+      await sandbox.writeFileBuffer(f.path, Buffer.from(f.content, "base64"), {
+        allowProtected: true,
+      });
     } else {
-      await sandbox.writeFile(f.path, f.content);
+      await sandbox.writeFile(f.path, f.content, { allowProtected: true });
     }
+  });
+
+  const snapshotPaths = new Set(restorable.map((f) => f.path));
+  const present = await sandbox.listFiles().catch(() => [] as string[]);
+  const stale = present.filter(
+    (p) => MANAGED_DIR_PREFIXES.some((dir) => p.startsWith(dir)) && !snapshotPaths.has(p),
+  );
+  for (const path of stale) {
+    await sandbox.deleteFile(path).catch(() => {});
   }
+
   await sandbox.gitCheckpoint("chk-rehydrate: restored workspace snapshot");
   return true;
 }

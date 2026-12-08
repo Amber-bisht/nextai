@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import {
   Activity,
   ChevronDown,
@@ -14,11 +14,12 @@ import {
   Sparkles,
   XCircle,
 } from "lucide-react";
+import { DiffPatchView, WORKSPACE_DIFF_TONES } from "@/components/DiffPatchView";
 
 export interface ConversationTurnRecord {
   id: string;
   timestamp: string;
-  mode: "initial" | "iterate" | "replan";
+  mode: "initial" | "iterate" | "replan" | "ask" | "edit";
   prompt: string;
   summary: string;
   routes: string[];
@@ -26,6 +27,8 @@ export interface ConversationTurnRecord {
   checkpoint?: string;
   status: "READY" | "FAILED";
   creditsUsed: number;
+  /** Reply of an "ask" turn (no code was changed). */
+  answer?: string;
 }
 
 export interface GitCheckpointItem {
@@ -47,7 +50,6 @@ export interface RunDiffResponse {
   fromHash: string;
   toHash: string;
   files: DiffFileItem[];
-  rawPatch: string;
   source: "sandbox" | "snapshot";
   note?: string;
 }
@@ -122,12 +124,15 @@ export class TokenStreamBus {
     for (const fn of this.listeners) fn({ kind: "chunk", role, delta });
   }
 
+  /** Drops the buffered text (new phase, or the server signalled a stream reset). */
   clear(): void {
     for (const fn of this.listeners) fn({ kind: "clear" });
   }
 }
 
-export function LiveTokenStreamContainer({
+const MAX_STREAM_CHARS = 8000;
+
+export const LiveTokenStreamContainer = memo(function LiveTokenStreamContainer({
   bus,
   activePhase,
   isBuilding,
@@ -139,19 +144,49 @@ export function LiveTokenStreamContainer({
   const [streamText, setStreamText] = useState("");
   const [streamRole, setStreamRole] = useState("");
 
+  // Token chunks arrive many times per second; buffer them and commit once per animation frame.
   useEffect(() => {
-    return bus.subscribe((evt) => {
+    let pending = "";
+    let pendingRole: string | undefined;
+    let frame: number | null = null;
+
+    const flush = () => {
+      frame = null;
+      const text = pending;
+      const role = pendingRole;
+      pending = "";
+      pendingRole = undefined;
+      if (role) setStreamRole(role);
+      if (text) {
+        setStreamText((prev) => {
+          const combined = prev + text;
+          return combined.length > MAX_STREAM_CHARS ? combined.slice(-MAX_STREAM_CHARS) : combined;
+        });
+      }
+    };
+
+    const unsubscribe = bus.subscribe((evt) => {
       if (evt.kind === "clear") {
+        pending = "";
+        pendingRole = undefined;
+        if (frame !== null) {
+          cancelAnimationFrame(frame);
+          frame = null;
+        }
         setStreamText("");
         setStreamRole("");
         return;
       }
-      if (evt.role) setStreamRole(evt.role);
-      setStreamText((prev) => {
-        const combined = prev + evt.delta;
-        return combined.length > 8000 ? combined.slice(-8000) : combined;
-      });
+      if (evt.role) pendingRole = evt.role;
+      pending += evt.delta;
+      if (pending.length > MAX_STREAM_CHARS) pending = pending.slice(-MAX_STREAM_CHARS);
+      if (frame === null) frame = requestAnimationFrame(flush);
     });
+
+    return () => {
+      unsubscribe();
+      if (frame !== null) cancelAnimationFrame(frame);
+    };
   }, [bus]);
 
   return (
@@ -163,7 +198,7 @@ export function LiveTokenStreamContainer({
       onClear={() => setStreamText("")}
     />
   );
-}
+});
 
 export function LiveTokenStreamCard({
   streamText,
@@ -226,7 +261,15 @@ export function LiveTokenStreamCard({
   );
 }
 
-export function ConversationMemoryCard({
+const TURN_MODE_LABELS: Record<string, string> = {
+  initial: "initial",
+  iterate: "feature",
+  replan: "replan",
+  ask: "question",
+  edit: "small edit",
+};
+
+export const ConversationMemoryCard = memo(function ConversationMemoryCard({
   turns,
 }: {
   turns: ConversationTurnRecord[];
@@ -266,7 +309,7 @@ export function ConversationMemoryCard({
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="uppercase tracking-wide font-semibold text-[#FFC900] text-[10px]">
-                    {t.mode}
+                    {TURN_MODE_LABELS[t.mode] ?? t.mode}
                   </span>
                   <div className="flex items-center gap-1.5 text-[10px] text-neutral-400">
                     <span>{t.creditsUsed.toFixed(2)} cr</span>
@@ -282,9 +325,13 @@ export function ConversationMemoryCard({
                   </div>
                 </div>
                 <p className="text-[#F5F3EF] line-clamp-2 font-medium">{t.prompt}</p>
-                <p className="text-neutral-400 line-clamp-2">{t.summary}</p>
+                <p className="text-neutral-400 line-clamp-2">
+                  {t.mode === "ask" && t.answer ? t.answer : t.summary}
+                </p>
                 <div className="flex flex-wrap items-center gap-2 text-[10px] text-neutral-500 pt-0.5">
-                  <span>{t.filesChanged.length} file change(s)</span>
+                  <span>
+                    {t.mode === "ask" ? "No code changed" : `${t.filesChanged.length} file change(s)`}
+                  </span>
                   {t.checkpoint && (
                     <span className="font-mono text-neutral-400">@{t.checkpoint.slice(0, 7)}</span>
                   )}
@@ -295,9 +342,9 @@ export function ConversationMemoryCard({
       )}
     </div>
   );
-}
+});
 
-export function DiffAndCheckpointsPanel({
+export const DiffAndCheckpointsPanel = memo(function DiffAndCheckpointsPanel({
   checkpoints,
   currentHash,
   diff,
@@ -327,6 +374,14 @@ export function DiffAndCheckpointsPanel({
   onRequestRollback: (cp: GitCheckpointItem) => void;
 }) {
   const [selectedDiffFile, setSelectedDiffFile] = useState<string | null>(null);
+  const [prevDiff, setPrevDiff] = useState(diff);
+  if (prevDiff !== diff) {
+    // A new diff was loaded: fall back to its first file unless the selected one is still there.
+    setPrevDiff(diff);
+    if (selectedDiffFile && !diff?.files.some((f) => f.path === selectedDiffFile)) {
+      setSelectedDiffFile(null);
+    }
+  }
 
   const activeFile =
     diff?.files.find((f) => f.path === selectedDiffFile) ?? diff?.files[0] ?? null;
@@ -502,32 +557,20 @@ export function DiffAndCheckpointsPanel({
 
           <div className="col-span-8 overflow-auto bg-[#0F1115]/40 p-3 font-mono text-xs">
             {activeFile ? (
-              <div className="space-y-0.5">
-                {activeFile.patch.split("\n").map((line, i) => {
-                  const cls =
-                    line.startsWith("+") && !line.startsWith("+++")
-                      ? "bg-emerald-500/10 text-emerald-300"
-                      : line.startsWith("-") && !line.startsWith("---")
-                        ? "bg-rose-500/10 text-rose-300"
-                        : line.startsWith("@@")
-                          ? "bg-[#FFC900]/10 text-[#FFC900]"
-                          : "text-neutral-300";
-                  return (
-                    <div key={i} className={`px-2 py-0.5 whitespace-pre ${cls}`}>
-                      {line || " "}
-                    </div>
-                  );
-                })}
-              </div>
+              <DiffPatchView
+                patch={activeFile.patch}
+                tones={WORKSPACE_DIFF_TONES}
+                className="space-y-0.5"
+              />
             ) : null}
           </div>
         </div>
       )}
     </div>
   );
-}
+});
 
-export function TracesAndTelemetryPanel({
+export const TracesAndTelemetryPanel = memo(function TracesAndTelemetryPanel({
   data,
   loading,
   onRefresh,
@@ -737,4 +780,4 @@ export function TracesAndTelemetryPanel({
       )}
     </div>
   );
-}
+});

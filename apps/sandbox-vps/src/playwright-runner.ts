@@ -1,4 +1,11 @@
-import { chromium, type Browser, type BrowserContext } from "playwright";
+import { chromium, type Browser, type BrowserContext, type Page } from "playwright";
+import {
+  classifyApiStatus,
+  classifyConsoleMessage,
+  classifyDocumentStatus,
+  classifyPageError,
+  classifyResponse,
+} from "./console-classifier";
 
 export interface RuntimeVerifyInput {
   baseUrl: string;
@@ -7,36 +14,113 @@ export interface RuntimeVerifyInput {
   timeoutMs?: number;
 }
 
+export interface RuntimeVerifyFailure {
+  route: string;
+  kind: string;
+  detail: string;
+}
+
 export interface RuntimeVerifyResult {
   passed: boolean;
   logs: string;
   durationMs: number;
   checkedRoutes: string[];
+  failures: RuntimeVerifyFailure[];
+}
+
+const NAV_TIMEOUT_MS = 15_000;
+const SETTLE_MS = Number(process.env.PLAYWRIGHT_SETTLE_MS ?? 800);
+const API_PROBE_TIMEOUT_MS = 5_000;
+
+function maxConcurrency(): number {
+  const raw = Number(process.env.PLAYWRIGHT_MAX_CONCURRENCY ?? 3);
+  return Math.max(1, Math.min(4, Number.isFinite(raw) ? Math.floor(raw) : 3));
+}
+
+/** Small FIFO semaphore: up to `limit` verifications share one browser, each in its own context. */
+class Semaphore {
+  private active = 0;
+  private readonly waiters: Array<() => void> = [];
+  constructor(private readonly limit: number) {}
+
+  async acquire(): Promise<() => void> {
+    if (this.active >= this.limit) {
+      await new Promise<void>((resolve) => this.waiters.push(resolve));
+    }
+    this.active += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.active -= 1;
+      this.waiters.shift()?.();
+    };
+  }
+}
+
+/** Log line for one failure; keeps the phrases the API side greps for. */
+export function formatFailure(f: RuntimeVerifyFailure): string {
+  switch (f.kind) {
+    case "scripts-dead":
+      return `scripts-dead detected on ${f.route}: ${f.detail}`;
+    case "hydration":
+      return `Console/Hydration error on ${f.route}: ${f.detail}`;
+    case "pageerror":
+      return `Runtime pageerror on ${f.route}: ${f.detail}`;
+    case "blank":
+      return `Blank screen detected on ${f.route}: ${f.detail}`;
+    case "route":
+      return `Playwright Gate 2 failed on ${f.route}: route returned ${f.detail}`;
+    case "api":
+      return `API route ${f.route} returned ${f.detail}`;
+    default:
+      return `Playwright Gate 2 failed on ${f.route}: ${f.detail}`;
+  }
 }
 
 /**
- * Maintains ONE pooled headless Chromium instance on the remote VPS.
- * All Gate 2 verification jobs share this single browser sequentially via
- * isolated ephemeral BrowserContexts so 2 GB Firecracker VMs never run Chromium.
+ * One pooled headless Chromium on the VPS. Up to PLAYWRIGHT_MAX_CONCURRENCY (default 3, max 4)
+ * verifications run at once, each in an isolated BrowserContext, so 2 GB VMs never run Chromium.
  */
 export class SingleVpsPlaywrightRunner {
   private browser: Browser | null = null;
-  private queue: Promise<unknown> = Promise.resolve();
+  private launching: Promise<Browser> | null = null;
+  private readonly slots = new Semaphore(maxConcurrency());
 
   private async getBrowser(): Promise<Browser> {
-    if (this.browser && this.browser.isConnected()) {
-      return this.browser;
+    if (this.browser && this.browser.isConnected()) return this.browser;
+    if (this.launching) return this.launching;
+
+    const disableSandbox = process.env.PLAYWRIGHT_DISABLE_CHROMIUM_SANDBOX === "1";
+    if (disableSandbox) {
+      console.warn(
+        "[playwright] WARNING: PLAYWRIGHT_DISABLE_CHROMIUM_SANDBOX=1 - Chromium runs WITHOUT its sandbox " +
+          "while loading pages from generated apps. Use only when the sandbox cannot run on this host.",
+      );
     }
-    this.browser = await chromium.launch({
-      headless: true,
-      args: [
-        "--no-sandbox",
-        "--disable-dev-shm-usage",
-        "--disable-gpu",
-        "--single-process",
-      ],
-    });
-    return this.browser;
+    this.launching = chromium
+      .launch({
+        headless: true,
+        // Playwright disables the Chromium sandbox unless this is set explicitly.
+        chromiumSandbox: !disableSandbox,
+        args: ["--disable-dev-shm-usage", "--disable-gpu"],
+      })
+      .then((b) => {
+        this.browser = b;
+        return b;
+      })
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new Error(
+          `Chromium failed to launch with its sandbox enabled: ${msg}. ` +
+            "Run the agent's browser as a non-root user with user namespaces enabled, or set " +
+            "PLAYWRIGHT_DISABLE_CHROMIUM_SANDBOX=1 to opt out explicitly.",
+        );
+      })
+      .finally(() => {
+        this.launching = null;
+      });
+    return this.launching;
   }
 
   async isHealthy(): Promise<boolean> {
@@ -48,10 +132,71 @@ export class SingleVpsPlaywrightRunner {
     }
   }
 
-  verify(input: RuntimeVerifyInput): Promise<RuntimeVerifyResult> {
-    const run = this.queue.catch(() => {}).then(() => this.runSingleVerification(input));
-    this.queue = run;
-    return run;
+  async verify(input: RuntimeVerifyInput): Promise<RuntimeVerifyResult> {
+    const release = await this.slots.acquire();
+    try {
+      return await this.runSingleVerification(input);
+    } finally {
+      release();
+    }
+  }
+
+  private async checkRoute(
+    page: Page,
+    baseUrl: string,
+    route: string,
+    timeoutMs: number,
+  ): Promise<{ failures: RuntimeVerifyFailure[]; notes: string[] }> {
+    const failures: RuntimeVerifyFailure[] = [];
+    const notes: string[] = [];
+    const seen = new Set<string>();
+    const add = (kind: string, detail: string) => {
+      const key = `${kind}:${detail}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      failures.push({ route, kind, detail });
+    };
+
+    const onConsole = (msg: { type: () => string; text: () => string }) => {
+      const v = classifyConsoleMessage({ type: msg.type(), text: msg.text() });
+      if (v.fail) add(v.kind, v.detail);
+      else if (v.note && notes.length < 5) notes.push(`console.error on ${route}: ${v.note}`);
+    };
+    const onPageError = (err: Error) => {
+      const v = classifyPageError(err.message);
+      if (v.fail) add(v.kind, v.detail);
+    };
+    const onResponse = (res: { url: () => string; status: () => number; request: () => { resourceType: () => string } }) => {
+      if (res.request().resourceType() === "document") return;
+      const v = classifyResponse({ url: res.url(), status: res.status(), resourceType: res.request().resourceType() });
+      if (v.fail) add(v.kind, v.detail);
+      else if (v.note && notes.length < 5) notes.push(`on ${route}: ${v.note}`);
+    };
+
+    page.on("console", onConsole);
+    page.on("pageerror", onPageError);
+    page.on("response", onResponse);
+    try {
+      const res = await page.goto(`${baseUrl}${route}`, {
+        waitUntil: "load",
+        timeout: Math.min(timeoutMs, NAV_TIMEOUT_MS),
+      });
+      const docVerdict = classifyDocumentStatus(res?.status() ?? 0);
+      if (docVerdict.fail) {
+        add("route", docVerdict.detail);
+        return { failures, notes };
+      }
+      await page.waitForTimeout(SETTLE_MS);
+      const bodyTextLen = await page.evaluate(() => document.body?.innerText?.trim().length ?? 0);
+      if (bodyTextLen === 0) add("blank", "empty document.body.innerText");
+    } catch (err) {
+      add("navigation", err instanceof Error ? err.message.split("\n")[0]!.slice(0, 300) : String(err));
+    } finally {
+      page.off("console", onConsole);
+      page.off("pageerror", onPageError);
+      page.off("response", onResponse);
+    }
+    return { failures, notes };
   }
 
   private async runSingleVerification(input: RuntimeVerifyInput): Promise<RuntimeVerifyResult> {
@@ -59,158 +204,73 @@ export class SingleVpsPlaywrightRunner {
     const timeoutMs = input.timeoutMs ?? 30_000;
     const baseUrl = input.baseUrl.replace(/\/$/, "");
     const checkedRoutes: string[] = [];
+    const failures: RuntimeVerifyFailure[] = [];
+    const notes: string[] = [];
 
-    // 1. Check /api/health
+    const finish = (): RuntimeVerifyResult => {
+      const passed = failures.length === 0;
+      const lines = passed
+        ? [
+            `Single-VPS Playwright passed (${checkedRoutes.length} route(s) verified, 0 console/hydration errors).`,
+          ]
+        : [`Playwright Gate 2 found ${failures.length} problem(s):`, ...failures.map(formatFailure)];
+      if (notes.length > 0) lines.push("Notes (not failures):", ...notes.slice(0, 10));
+      return { passed, logs: lines.join("\n"), durationMs: Date.now() - start, checkedRoutes, failures };
+    };
+
     const healthRes = await fetch(`${baseUrl}/api/health`, {
       signal: AbortSignal.timeout(10_000),
     }).catch(() => null);
     if (!healthRes || !healthRes.ok) {
-      return {
-        passed: false,
-        logs: `/api/health failed (status=${healthRes?.status ?? "unreachable"})`,
-        durationMs: Date.now() - start,
-        checkedRoutes,
-      };
+      const detail = healthRes ? `HTTP ${healthRes.status}` : "unreachable";
+      failures.push({ route: "/api/health", kind: "api", detail });
+      return finish();
     }
 
-    const browser = await this.getBrowser();
     let context: BrowserContext | null = null;
-
     try {
-      context = await browser.newContext({
-        viewport: { width: 1280, height: 800 },
-      });
+      const browser = await this.getBrowser();
+      context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
       const page = await context.newPage();
-      page.setDefaultTimeout(Math.min(timeoutMs, 15_000));
+      page.setDefaultTimeout(Math.min(timeoutMs, NAV_TIMEOUT_MS));
 
       for (const rawRoute of input.routes) {
         const route = rawRoute.startsWith("/") ? rawRoute : `/${rawRoute}`;
-        if (route.includes("[")) {
-          // Dynamic segment placeholders (e.g. /projects/[id]) cannot be visited literally without an ID
-          continue;
-        }
-
-        const consoleErrors: string[] = [];
-        const pageErrors: string[] = [];
-        const failedScripts: string[] = [];
-
-        const onConsole = (msg: { type: () => string; text: () => string }) => {
-          const text = msg.text();
-          if (
-            msg.type() === "error" ||
-            /hydration/i.test(text) ||
-            /did not match/i.test(text)
-          ) {
-            consoleErrors.push(text);
-          }
-        };
-        const onPageError = (err: Error) => {
-          pageErrors.push(err.message);
-        };
-        const onResponse = (res: { url: () => string; status: () => number }) => {
-          const u = res.url();
-          if (u.includes("/_next/static/") && res.status() >= 400) {
-            failedScripts.push(`${u} -> HTTP ${res.status()}`);
-          }
-        };
-
-        page.on("console", onConsole);
-        page.on("pageerror", onPageError);
-        page.on("response", onResponse);
-
-        try {
-          const res = await page.goto(`${baseUrl}${route}`, {
-            waitUntil: "networkidle",
-            timeout: Math.min(timeoutMs, 15_000),
-          });
-          const status = res?.status() ?? 0;
-          if (status === 0 || status >= 400) {
-            return {
-              passed: false,
-              logs: `Playwright Gate 2 failed on ${route}: HTTP ${status}`,
-              durationMs: Date.now() - start,
-              checkedRoutes,
-            };
-          }
-
-          if (failedScripts.length > 0) {
-            return {
-              passed: false,
-              logs: `scripts-dead detected on ${route}: ${failedScripts.join(", ")}`,
-              durationMs: Date.now() - start,
-              checkedRoutes,
-            };
-          }
-
-          if (pageErrors.length > 0) {
-            return {
-              passed: false,
-              logs: `Runtime pageerror on ${route}: ${pageErrors.slice(0, 3).join(" | ")}`,
-              durationMs: Date.now() - start,
-              checkedRoutes,
-            };
-          }
-
-          if (consoleErrors.length > 0) {
-            return {
-              passed: false,
-              logs: `Console/Hydration error on ${route}: ${consoleErrors.slice(0, 3).join(" | ")}`,
-              durationMs: Date.now() - start,
-              checkedRoutes,
-            };
-          }
-
-          const bodyTextLen = await page.evaluate(() => document.body?.innerText?.trim().length ?? 0);
-          if (bodyTextLen === 0) {
-            return {
-              passed: false,
-              logs: `Blank screen detected on ${route}: empty document.body.innerText`,
-              durationMs: Date.now() - start,
-              checkedRoutes,
-            };
-          }
-
-          checkedRoutes.push(route);
-        } finally {
-          page.off("console", onConsole);
-          page.off("pageerror", onPageError);
-          page.off("response", onResponse);
-        }
+        // Dynamic segments (e.g. /projects/[id]) cannot be visited without a real id.
+        if (route.includes("[")) continue;
+        const res = await this.checkRoute(page, baseUrl, route, timeoutMs);
+        failures.push(...res.failures);
+        notes.push(...res.notes);
+        if (res.failures.length === 0) checkedRoutes.push(route);
       }
-
-      // 2. Smoke probe non-parameterized GET API routes (must not 404 or 5xx)
-      for (const apiPath of input.apiRoutes ?? []) {
-        if (apiPath.includes("[") || apiPath === "/api/health") continue;
-        const route = apiPath.startsWith("/") ? apiPath : `/${apiPath}`;
-        const apiRes = await fetch(`${baseUrl}${route}`, {
-          signal: AbortSignal.timeout(5_000),
-        }).catch(() => null);
-        if (apiRes && (apiRes.status === 404 || apiRes.status >= 500)) {
-          return {
-            passed: false,
-            logs: `API route ${route} returned HTTP ${apiRes.status}`,
-            durationMs: Date.now() - start,
-            checkedRoutes,
-          };
-        }
-      }
-
-      return {
-        passed: true,
-        logs: `Single-VPS Playwright passed (${checkedRoutes.length} route(s) verified, 0 console/hydration errors).`,
-        durationMs: Date.now() - start,
-        checkedRoutes,
-      };
     } catch (err) {
-      return {
-        passed: false,
-        logs: `Playwright runtime verification error: ${err instanceof Error ? err.message : String(err)}`,
-        durationMs: Date.now() - start,
-        checkedRoutes,
-      };
+      failures.push({
+        route: "*",
+        kind: "infra",
+        detail: `Playwright runtime verification error: ${err instanceof Error ? err.message : String(err)}`,
+      });
     } finally {
       await context?.close().catch(() => {});
     }
+
+    const apiPaths = (input.apiRoutes ?? [])
+      .map((p) => (p.startsWith("/") ? p : `/${p}`))
+      .filter((p) => !p.includes("[") && p !== "/api/health");
+    const probes = await Promise.all(
+      apiPaths.map(async (route) => {
+        const apiRes = await fetch(`${baseUrl}${route}`, {
+          signal: AbortSignal.timeout(API_PROBE_TIMEOUT_MS),
+          redirect: "manual",
+        }).catch(() => null);
+        return { route, verdict: classifyApiStatus(apiRes ? apiRes.status : null) };
+      }),
+    );
+    for (const { route, verdict } of probes) {
+      if (verdict.fail) failures.push({ route, kind: "api", detail: verdict.detail });
+      else if (verdict.note) notes.push(`API ${route}: ${verdict.note}`);
+    }
+
+    return finish();
   }
 
   async close(): Promise<void> {

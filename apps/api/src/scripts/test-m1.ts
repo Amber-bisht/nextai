@@ -21,7 +21,7 @@ async function main() {
     console.log("2. Gate 0.5 (Anti-Legacy Guard) caught 'next/router' as expected.");
 
     // Rollback to chk-0
-    const logRes = await sandbox.exec("git rev-parse HEAD");
+    const logRes = await sandbox.execArgv(["git", "rev-parse", "HEAD"]);
     await sandbox.gitRollback(logRes.stdout.trim());
     console.log("3. Rolled back to clean checkpoint.");
 

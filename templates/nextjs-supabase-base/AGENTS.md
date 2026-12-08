@@ -18,10 +18,11 @@ You operate offline: read `docs/SUPABASE_NEXT16_GUIDE.md` or use `listDocs` + `r
 6. **Supabase Auth & Storage Only**:
    - Use `src/lib/supabase/client.ts` (`createBrowserClient`) for Auth (`signInWithPassword`, `signUp`, `signOut`) and direct/signed-URL Storage uploads (`supabase.storage.from(bucket).upload(...)`).
    - Use `src/lib/supabase/server.ts` (`createServerClient`) and `supabase.auth.getUser()` inside `/api/*` and Server Components to verify the authenticated user before calling `getPrisma()`.
-7. **Client vs Server Secrets**: Never reference `DATABASE_URL`, `DIRECT_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `AWS_*`, `STRIPE_SECRET_KEY`, or any non-`NEXT_PUBLIC_*` env var inside `'use client'` files.
-8. **Pre-Installed `lucide-react` & `zod` v4 + Custom Packages**:
-   - `lucide-react` and `zod` (^4.6.7) are ALREADY installed by default — import directly (`import { ... } from "lucide-react"`, `import { z } from "zod"`, using Zod v4 `err.issues` and `z.record(z.string(), ...)`). Never reinstall or downgrade pre-installed packages.
-   - Do not run CLI scaffolders like `npx shadcn`. If headless UI primitives are needed, install exact npm packages (`@radix-ui/react-dialog`, `@radix-ui/react-tabs`, `clsx`, `tailwind-merge`) via `installPackage` / `appSpec.packages` and write components in `src/components/ui/`.
+7. **Client vs Server Secrets**: Never reference a non-`NEXT_PUBLIC_*` env var (`DATABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `STRIPE_SECRET_KEY`, ...) inside `'use client'` files.
+8. **Pre-Installed `lucide-react` & zod v4 + Custom Packages**:
+   - `lucide-react` and zod v4 are ALREADY installed — import directly (`import { z } from "zod"`; zod v4 uses `err.issues` and `z.record(z.string(), ...)`). Never reinstall or downgrade pre-installed packages.
+   - Do not run CLI scaffolders like `npx shadcn`. For headless UI primitives install exact packages (`@radix-ui/react-dialog`, `clsx`, `tailwind-merge`) via `installPackage` / `appSpec.packages` and write components in `src/components/ui/`.
+   - Validate input with zod: in Route Handlers use `parseBody(schema, request)` from `src/lib/validation.ts` (`if (!parsed.ok) return parsed.response;`); read env via `getServerEnv()` / `getPublicEnv()` from `src/lib/env.ts`.
 9. **No Emojis in Code or UI**: Never write Unicode emojis anywhere in JSX, UI labels, headings, placeholders, seed data, or comments. Always use `lucide-react` icons or clean custom inline SVGs.
 10. **Tailwind v4, Theme Tokens & Anti-Purple-Gradient Rule**: `src/app/globals.css` uses `@import "tailwindcss";` and defines CSS variables (`--app-bg`, `--app-surface`, `--app-fg`, `--app-muted`, `--app-primary`, `--app-accent`, `--app-border`). Build crisp flat/layered solid surfaces with subtle 1px borders. NEVER default to purple/violet/indigo/fuchsia colors or multi-color gradients unless the user explicitly asked for them.
-11. **Assets**: Place static SVGs/assets in `public/assets/`. Never hardcode secrets or raw binary bytes in TS files.
+11. **Assets & Images**: Place static SVGs/assets in `public/assets/`. Never hardcode secrets or raw binary bytes in TS files. `next/image` only allows Supabase Storage hosts; for any other remote image use a plain `<img>` (or `unoptimized`).

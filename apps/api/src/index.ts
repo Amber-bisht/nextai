@@ -1,74 +1,29 @@
-import { Hono } from "hono";
-import { cors } from "hono/cors";
-import { closePrisma, getPrisma, isDatabaseConfigured } from "./infra/db";
-import { logStructured, runEventBus } from "./infra/observability";
-import { reconcileStaleActiveRuns } from "./infra/runs-store";
-import { authRoute } from "./routes/auth";
-import { projectsRoute } from "./routes/projects";
-import { runsRoute, shutdownAllActiveSandboxes } from "./routes/runs";
-import { sessionsRoute } from "./routes/sessions";
-import { supabaseRoute } from "./routes/supabase";
+import { createApp } from "./app";
+import { assertSessionSecretConfigured } from "./infra/crypto";
+import { closePrisma } from "./infra/db";
+import { flushTelemetry, logStructured, runEventBus } from "./infra/observability";
+import { flushPendingRunStates } from "./infra/runs-store";
+import { shutdownAllActiveSandboxes, startRunMaintenance } from "./routes/runs";
 
-const app = new Hono();
+// Fail fast on a missing or placeholder SESSION_SECRET.
+assertSessionSecretConfigured();
 
-const webOrigin = process.env.WEB_ORIGIN ?? "http://localhost:3000";
+const { app } = createApp();
 
-app.use(
-  "*",
-  cors({
-    origin: webOrigin,
-    credentials: true,
-  }),
-);
+// Run heartbeats, stale-run reconcile (now and every minute) and the idle sandbox reaper.
+// Run state lives in this process: deploy the API as a single replica.
+const stopMaintenance = startRunMaintenance();
 
-// CSRF defense on cookie-authenticated mutations when Origin header is present
-app.use("/api/*", async (c, next) => {
-  const method = c.req.method.toUpperCase();
-  if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
-    const origin = c.req.header("origin");
-    if (origin && origin !== webOrigin) {
-      return c.json({ error: "Forbidden origin" }, 403);
-    }
-    const contentType = c.req.header("content-type");
-    if (contentType && contentType.startsWith("text/plain")) {
-      return c.json({ error: "Unsupported Content-Type" }, 415);
-    }
-  }
-  await next();
-});
-
-app.get("/health", async (c) => {
-  let dbOk = false;
-  if (isDatabaseConfigured()) {
-    try {
-      await getPrisma().$queryRaw`SELECT 1`;
-      dbOk = true;
-    } catch {
-      dbOk = false;
-    }
-  }
-  return c.json({
-    ok: true,
-    service: "next-amber-api",
-    database: dbOk ? "postgresql" : "unconfigured_or_error",
-    sandboxProvider: process.env.SANDBOX_PROVIDER ?? "local",
-    timestamp: new Date().toISOString(),
-  });
-});
-
-app.route("/api/auth", authRoute);
-app.route("/api/supabase", supabaseRoute);
-app.route("/api/projects", projectsRoute);
-app.route("/api/runs", runsRoute);
-app.route("/api/sessions", sessionsRoute);
-
-// Reconcile any runs left active by a previous crash/restart
-void reconcileStaleActiveRuns().catch(() => {});
-
+let shuttingDown = false;
 async function gracefulShutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
   logStructured("info", "api.shutdown");
+  stopMaintenance();
   runEventBus.close();
   await shutdownAllActiveSandboxes().catch(() => {});
+  await flushTelemetry().catch(() => {});
+  await flushPendingRunStates().catch(() => {});
   await closePrisma().catch(() => {});
   process.exit(0);
 }
@@ -86,4 +41,6 @@ logStructured("info", "api.listening", {
 export default {
   port,
   fetch: app.fetch,
+  // Bun's own cap; the per-route limit is enforced by the bodyLimit middleware in app.ts.
+  maxRequestBodySize: 128 * 1024 * 1024,
 };

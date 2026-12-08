@@ -1,0 +1,406 @@
+import type { UsageKind } from "../infra/credits";
+import type { SandboxInstance } from "../infra/sandbox";
+import { truncateBoundedText, type UiGuardPolicy } from "./guardrails";
+import type {
+  AgentRole,
+  ChatMessage,
+  MultiModelRouter,
+  RouterAttemptRecord,
+  RouterCompletionResult,
+  ToolCall,
+  ToolDefinition,
+} from "./router";
+import type { RunPhase, RunState } from "./run-types";
+import type { RunTelemetry, StreamCallback } from "./telemetry";
+import { CODING_TOOLS, executeCodingTool } from "./tools";
+
+/** Tools that never change the workspace; consecutive calls of one step run in parallel. */
+export const READ_ONLY_TOOL_NAMES = new Set(["listFiles", "listDocs", "grep", "readFile"]);
+const MUTATING_TOOL_NAMES = new Set(["writeFile", "applyPatch", "deleteFile"]);
+const WRITE_TOOL_NAMES = new Set(["writeFile", "applyPatch"]);
+
+export const READ_ONLY_TOOLS: ToolDefinition[] = CODING_TOOLS.filter((t) =>
+  READ_ONLY_TOOL_NAMES.has(t.function.name),
+);
+
+const LARGE_ARGS_CHARS = 600;
+const PROTECTED_TAIL = 6;
+const MAX_LENGTH_NUDGES = 3;
+
+export const TRUNCATED_OUTPUT_NOTE =
+  "Your previous reply was cut off at the output token limit. Continue in smaller pieces: write large files in parts (a smaller writeFile first, then applyPatch with `edits` to add the rest) or split the code into several smaller files.";
+
+function messageChars(m: ChatMessage): number {
+  return (m.content?.length ?? 0) + (m.tool_calls ? JSON.stringify(m.tool_calls).length : 0);
+}
+
+function totalChars(messages: ChatMessage[]): number {
+  return messages.reduce((sum, m) => sum + messageChars(m), 0);
+}
+
+function compactToolCallArguments(rawArgs: string): string {
+  try {
+    const parsed = JSON.parse(rawArgs) as Record<string, unknown>;
+    const summary: Record<string, unknown> = { _compactedChars: rawArgs.length };
+    if (typeof parsed?.path === "string") summary.path = parsed.path;
+    if (typeof parsed?.packageName === "string") summary.packageName = parsed.packageName;
+    return JSON.stringify(summary);
+  } catch {
+    return JSON.stringify({ _compactedChars: rawArgs.length });
+  }
+}
+
+function compactCalls(
+  m: ChatMessage,
+  shouldCompact: (tc: ToolCall) => boolean,
+): ChatMessage {
+  if (m.role !== "assistant" || !m.tool_calls?.length) return m;
+  let changed = false;
+  const tool_calls = m.tool_calls.map((tc) => {
+    if (tc.function.arguments.length <= LARGE_ARGS_CHARS || !shouldCompact(tc)) return tc;
+    const compacted = compactToolCallArguments(tc.function.arguments);
+    if (compacted.length >= tc.function.arguments.length) return tc;
+    changed = true;
+    return { ...tc, function: { ...tc.function, arguments: compacted } };
+  });
+  return changed ? { ...m, tool_calls } : m;
+}
+
+/**
+ * Keeps a tool-loop history under `maxChars` without ever removing a message
+ * (so every tool call keeps its tool result). In order, until it fits:
+ * 1. arguments of writes that succeeded are compacted everywhere (the file can be re-read);
+ *    other large arguments are compacted outside the system/prompt head and the last 6 messages;
+ * 2. older tool outputs are cut to 300 characters;
+ * 3. tool outputs in the tail (except the newest two messages) and long older
+ *    assistant texts are cut as well.
+ */
+export function compactLoopHistory(messages: ChatMessage[], maxChars: number): ChatMessage[] {
+  if (totalChars(messages) <= maxChars) return messages;
+
+  const results = new Map<string, string>();
+  for (const m of messages) {
+    if (m.role === "tool" && m.tool_call_id) results.set(m.tool_call_id, m.content ?? "");
+  }
+  const writeSucceeded = (tc: ToolCall) =>
+    WRITE_TOOL_NAMES.has(tc.function.name) && /^(?:Wrote|Patched) /.test(results.get(tc.id) ?? "");
+  const tailStart = Math.max(2, messages.length - PROTECTED_TAIL);
+  const inMiddle = (i: number) => i >= 2 && i < tailStart;
+
+  let out = messages.map((m, i) =>
+    compactCalls(m, (tc) => writeSucceeded(tc) || (inMiddle(i) && results.has(tc.id))),
+  );
+  if (totalChars(out) <= maxChars) return out;
+
+  out = out.map((m, i) => {
+    if (inMiddle(i) && m.role === "tool" && (m.content?.length ?? 0) > 350) {
+      return { ...m, content: `${m.content!.slice(0, 300)}\n... [truncated earlier tool output]` };
+    }
+    return m;
+  });
+  if (totalChars(out) <= maxChars) return out;
+
+  const newestStart = messages.length - 2;
+  return out.map((m, i) => {
+    if (i < 2 || i >= newestStart) return m;
+    if (m.role === "tool" && (m.content?.length ?? 0) > 1_200) {
+      return { ...m, content: `${m.content!.slice(0, 1_000)}\n... [truncated tool output]` };
+    }
+    if (m.role === "assistant" && (m.content?.length ?? 0) > 1_500) {
+      return { ...m, content: `${m.content!.slice(0, 1_200)}\n... [truncated]` };
+    }
+    return m;
+  });
+}
+
+function parsesAsJson(raw: string): boolean {
+  try {
+    JSON.parse(raw || "{}");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function pathFromArgs(raw: string): string | undefined {
+  try {
+    const parsed = JSON.parse(raw) as { path?: unknown };
+    return typeof parsed.path === "string" ? parsed.path.replace(/^\.\//, "") : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export interface ToolLoopParams {
+  router: MultiModelRouter;
+  telemetry: RunTelemetry;
+  role: AgentRole;
+  usageKind: UsageKind;
+  spanPrefix: string;
+  phase: RunPhase;
+  parentSpanId?: string;
+  state: RunState;
+  sandbox: SandboxInstance;
+  messages: ChatMessage[];
+  tools?: ToolDefinition[];
+  maxSteps: number;
+  maxLoopContextChars: number;
+  /** Soft phase deadline: the loop ends (hitBudget) when it passes. */
+  deadlineMs: number;
+  /** Overall turn deadline: passing it throws. */
+  hardDeadlineMs: number;
+  /**
+   * "require": nudge once, then throw when the loop ends without a file change (coder, first build).
+   * "nudge": nudge once, then end the loop (fixer; the caller sees `mutatedFiles: false`).
+   * "none": finishing without writes is fine.
+   */
+  mutation: "require" | "nudge" | "none";
+  /** Last step is sent without tools so the model must answer in text (ask turns). */
+  forceAnswerOnLastStep?: boolean;
+  escalate?: boolean;
+  signal?: AbortSignal;
+  uiPolicy?: UiGuardPolicy;
+  onTool?: (name: string) => void;
+  onStreamChunk?: StreamCallback;
+}
+
+export interface ToolLoopResult {
+  hitStepCap: boolean;
+  hitBudget: boolean;
+  mutatedFiles: boolean;
+  /** The model's last non-empty assistant text. */
+  finalMessage: string;
+  /** Paths written/patched/deleted successfully; "package.json" when a package was installed. */
+  changedPaths: string[];
+  steps: number;
+}
+
+/**
+ * Runs one bounded model + tool loop. Within a step, consecutive read-only tool
+ * calls run in parallel; results are appended in call order. Tool calls whose
+ * JSON arguments were cut by `finishReason: "length"` are never executed.
+ */
+export async function runToolLoop(p: ToolLoopParams): Promise<ToolLoopResult> {
+  const tools = p.tools ?? CODING_TOOLS;
+  let history = [...p.messages];
+  let loggedCount = 0;
+  let mutatedFiles = false;
+  let nudged = false;
+  let lengthNudges = 0;
+  let finalMessage = "";
+  let hitBudget = false;
+  let hitStepCap = false;
+  let steps = 0;
+  const changedPaths = new Set<string>();
+
+  const nudgeText =
+    p.mutation === "require"
+      ? "You have not written or modified any files yet. Use `writeFile` to implement the planned pages and API routes before concluding."
+      : "You have not changed any file, so the failure above is still there. Fix it now with `applyPatch`, `writeFile` or `deleteFile` (read the target files first if needed).";
+
+  for (let step = 0; step < p.maxSteps; step++) {
+    if (p.signal?.aborted) throw new Error("Run cancelled by user.");
+    if (Date.now() > p.hardDeadlineMs) {
+      throw new Error("Wall-time budget exceeded for this turn.");
+    }
+    if (Date.now() > p.deadlineMs) {
+      hitBudget = true;
+      break;
+    }
+    steps = step + 1;
+
+    history = compactLoopHistory(history, p.maxLoopContextChars);
+    const lastStep = step === p.maxSteps - 1;
+    const offerTools = !(p.forceAnswerOnLastStep && lastStep);
+    const newMessages = history.slice(loggedCount);
+    const messageOffset = loggedCount;
+    loggedCount = history.length;
+
+    const llmStartMs = Date.now();
+    let res: RouterCompletionResult;
+    try {
+      await p.telemetry.assertCreditCap(p.state);
+      res = await p.router.chatCompletion({
+        role: p.role,
+        messages: history,
+        ...(offerTools ? { tools } : {}),
+        signal: p.signal,
+        deadlineMs: p.deadlineMs,
+        ...(p.escalate ? { escalate: true } : {}),
+        ...p.telemetry.streamHandlers(p.state, p.phase, p.role, p.onStreamChunk),
+      });
+    } catch (err) {
+      const failedAttempts = (err as { routerAttempts?: RouterAttemptRecord[] }).routerAttempts;
+      p.telemetry.recordSpan(p.state, {
+        parentSpanId: p.parentSpanId,
+        kind: "LLM_CALL",
+        name: `${p.spanPrefix}:step-${step + 1}`,
+        phase: p.phase,
+        status: "ERROR",
+        durationMs: Date.now() - llmStartMs,
+        startedAtMs: llmStartMs,
+        error: err instanceof Error ? err.message : String(err),
+        attributes: p.telemetry.buildLlmSpanAttributes({
+          runId: p.state.id,
+          role: p.role,
+          messages: newMessages,
+          messageOffset,
+          attempts: failedAttempts,
+        }),
+      });
+      // The router stops at the phase deadline; that ends the phase, not the turn.
+      if (!p.signal?.aborted && Date.now() >= p.deadlineMs - 250 && Date.now() <= p.hardDeadlineMs) {
+        hitBudget = true;
+        break;
+      }
+      throw err;
+    }
+
+    const credits = p.telemetry.trackCredits(p.state, {
+      kind: p.usageKind,
+      provider: res.provider,
+      model: res.model,
+      promptTokens: res.usage?.promptTokens ?? 0,
+      completionTokens: res.usage?.completionTokens ?? 0,
+      totalTokens: res.usage?.totalTokens ?? 0,
+      usageEstimated: res.usageEstimated,
+    });
+    p.telemetry.recordSpan(p.state, {
+      parentSpanId: p.parentSpanId,
+      kind: "LLM_CALL",
+      name: `${p.spanPrefix}:step-${step + 1}`,
+      phase: p.phase,
+      provider: res.provider,
+      model: res.model,
+      promptTokens: res.usage?.promptTokens ?? 0,
+      completionTokens: res.usage?.completionTokens ?? 0,
+      totalTokens: res.usage?.totalTokens ?? 0,
+      credits,
+      durationMs: Date.now() - llmStartMs,
+      startedAtMs: llmStartMs,
+      attributes: p.telemetry.buildLlmSpanAttributes({
+        runId: p.state.id,
+        role: p.role,
+        messages: newMessages,
+        messageOffset,
+        responseText: res.message.content,
+        toolCalls: res.message.tool_calls,
+        ttftMs: res.ttftMs,
+        attempts: res.attempts,
+        finishReason: res.finishReason,
+        usageEstimated: res.usageEstimated,
+      }),
+    });
+
+    const assistant: ChatMessage = {
+      role: "assistant",
+      content: res.message.content ?? null,
+      ...(res.message.tool_calls?.length ? { tool_calls: res.message.tool_calls } : {}),
+    };
+    history.push(assistant);
+    if (assistant.content?.trim()) finalMessage = assistant.content.trim();
+
+    const cutOff = res.finishReason === "length";
+    const calls = offerTools ? assistant.tool_calls : undefined;
+    if (!calls || calls.length === 0) {
+      if (cutOff && lengthNudges < MAX_LENGTH_NUDGES && !lastStep) {
+        lengthNudges++;
+        history.push({ role: "user", content: TRUNCATED_OUTPUT_NOTE });
+        continue;
+      }
+      if (p.mutation !== "none" && !mutatedFiles && !nudged && !lastStep) {
+        nudged = true;
+        history.push({ role: "user", content: nudgeText });
+        continue;
+      }
+      if (p.mutation === "require" && !mutatedFiles) {
+        throw new Error("Coder agent finished without creating or modifying any files.");
+      }
+      return { hitStepCap: false, hitBudget: false, mutatedFiles, finalMessage, changedPaths: [...changedPaths], steps };
+    }
+
+    await executeStepCalls(p, calls, cutOff, history, changedPaths, () => {
+      mutatedFiles = true;
+    });
+    if (cutOff) lengthNudges++;
+
+    if (lastStep) hitStepCap = true;
+  }
+
+  if (p.mutation === "require" && !mutatedFiles) {
+    throw new Error(
+      hitBudget
+        ? "Coder agent ran out of its time budget without creating any files."
+        : "Coder agent hit tool call cap without creating any files.",
+    );
+  }
+  return { hitStepCap, hitBudget, mutatedFiles, finalMessage, changedPaths: [...changedPaths], steps };
+}
+
+async function executeStepCalls(
+  p: ToolLoopParams,
+  calls: ToolCall[],
+  cutOff: boolean,
+  history: ChatMessage[],
+  changedPaths: Set<string>,
+  markMutated: () => void,
+): Promise<void> {
+  const runOne = async (call: ToolCall): Promise<string> => {
+    const name = call.function.name;
+    const rawArgs = call.function.arguments ?? "";
+    if (cutOff && !parsesAsJson(rawArgs)) {
+      return `Error: the arguments of this ${name} call were cut off at the output token limit, so it was NOT executed. ${TRUNCATED_OUTPUT_NOTE}`;
+    }
+    p.onTool?.(name);
+    const startMs = Date.now();
+    const output = await executeCodingTool(p.sandbox, name, rawArgs, p.signal, p.uiPolicy);
+    const failed = /^error:/i.test(output);
+    if (!failed) {
+      if (MUTATING_TOOL_NAMES.has(name)) {
+        markMutated();
+        const path = pathFromArgs(rawArgs);
+        if (path) changedPaths.add(path);
+      } else if (name === "installPackage") {
+        changedPaths.add("package.json");
+      }
+    }
+    const boundedArgs = truncateBoundedText(rawArgs, 24_000);
+    const boundedOut = truncateBoundedText(output, 16_000);
+    p.telemetry.recordSpan(p.state, {
+      parentSpanId: p.parentSpanId,
+      kind: "TOOL_CALL",
+      name,
+      phase: p.phase,
+      status: failed ? "ERROR" : "OK",
+      durationMs: Date.now() - startMs,
+      startedAtMs: startMs,
+      error: failed ? output.slice(0, 300) : undefined,
+      attributes: {
+        toolArgs: boundedArgs.text,
+        argsTruncated: boundedArgs.truncated,
+        toolOutput: boundedOut.text,
+        outputTruncated: boundedOut.truncated,
+      },
+    });
+    return output;
+  };
+
+  let i = 0;
+  while (i < calls.length) {
+    if (p.signal?.aborted) throw new Error("Run cancelled by user.");
+    if (Date.now() > p.hardDeadlineMs) throw new Error("Wall-time budget exceeded for this turn.");
+    const call = calls[i]!;
+    if (READ_ONLY_TOOL_NAMES.has(call.function.name)) {
+      let j = i;
+      while (j < calls.length && READ_ONLY_TOOL_NAMES.has(calls[j]!.function.name)) j++;
+      const batch = calls.slice(i, j);
+      const outputs = await Promise.all(batch.map((c) => runOne(c)));
+      batch.forEach((c, k) => history.push({ role: "tool", tool_call_id: c.id, content: outputs[k]! }));
+      i = j;
+      continue;
+    }
+    const output = await runOne(call);
+    history.push({ role: "tool", tool_call_id: call.id, content: output });
+    i++;
+  }
+}

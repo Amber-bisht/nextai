@@ -23,19 +23,11 @@ import {
   type SessionDiffBundleItem,
   type SessionTabId,
 } from "@/components/SessionInspectorPanels";
+import { apiFetch, fetchAuthStatus } from "@/lib/api";
+import { nextTabIndexForKey } from "@/lib/hooks";
+import { ACTIVE_RUN_PHASES } from "@/lib/types";
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4000";
-
-const ACTIVE_PHASES = new Set([
-  "QUEUED",
-  "PREFLIGHT",
-  "PLAN",
-  "PROVISION_DB",
-  "BOOT_SANDBOX",
-  "GENERATE_CODE",
-  "GATE_CHECK",
-  "REPAIR",
-]);
+const POLL_INTERVAL_MS = 5000;
 
 export default function SessionDetailPage() {
   const params = useParams<{ id: string }>();
@@ -43,7 +35,11 @@ export default function SessionDetailPage() {
   const [authorized, setAuthorized] = useState(false);
   const [data, setData] = useState<SessionDetailData | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /** A background refresh failed while older data is still on screen. */
+  const [refreshError, setRefreshError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const inFlight = useRef<AbortController | null>(null);
+  const hasData = useRef(false);
   const [activeTab, setActiveTab] = useState<SessionTabId>("overview");
   const tabRefs = useRef<Record<SessionTabId, HTMLButtonElement | null>>({
     overview: null,
@@ -53,55 +49,76 @@ export default function SessionDetailPage() {
     waterfall: null,
   });
 
-  const loadSession = useCallback(async () => {
-    if (!params.id) return;
-    setLoading(true);
-    try {
-      const res = await fetch(`${API_URL}/api/sessions/${encodeURIComponent(params.id)}`, {
-        credentials: "include",
-      });
+  const loadSession = useCallback(
+    async (opts?: { background?: boolean }) => {
+      if (!params.id) return;
+      // Polls never overlap; a manual refresh replaces a running request.
+      if (opts?.background && inFlight.current) return;
+      inFlight.current?.abort();
+      const controller = new AbortController();
+      inFlight.current = controller;
+      setLoading(true);
+      const res = await apiFetch<SessionDetailData>(
+        `/api/sessions/${encodeURIComponent(params.id)}`,
+        { signal: controller.signal, fallbackError: "Could not load this session." },
+      );
+      if (res.aborted || controller.signal.aborted) return;
+      inFlight.current = null;
+      setLoading(false);
       if (res.status === 401) {
         router.replace("/");
         return;
       }
-      if (!res.ok) {
-        const err = (await res.json().catch(() => ({}))) as { error?: string };
-        setError(err.error ?? "Session not found.");
+      if (!res.ok || !res.data) {
+        const message =
+          res.status === 404
+            ? "This session was not found, or it is not one of your runs."
+            : (res.error ?? "Could not load this session.");
+        // Keep the last good data on screen when a refresh fails (W10).
+        if (hasData.current && res.status !== 404) setRefreshError(message);
+        else setError(message);
         return;
       }
+      hasData.current = true;
       setError(null);
-      setData((await res.json()) as SessionDetailData);
-    } catch {
-      setError("Network error talking to Session Inspector API.");
-    } finally {
-      setLoading(false);
-    }
-  }, [params.id, router]);
+      setRefreshError(null);
+      setData(res.data);
+    },
+    [params.id, router],
+  );
 
   useEffect(() => {
-    void (async () => {
-      const authRes = await fetch(`${API_URL}/api/auth/me`, { credentials: "include" });
-      if (!authRes.ok) {
-        router.replace("/");
-        return;
-      }
-      const auth = (await authRes.json()) as { authenticated: boolean };
-      if (!auth.authenticated) {
+    const controller = new AbortController();
+    void fetchAuthStatus(controller.signal).then((auth) => {
+      if (controller.signal.aborted) return;
+      if (!auth?.authenticated) {
         router.replace("/");
         return;
       }
       setAuthorized(true);
-      await loadSession();
-    })();
+      void loadSession();
+    });
+    return () => {
+      controller.abort();
+      inFlight.current?.abort();
+    };
   }, [router, loadSession]);
 
   const currentPhase = data?.session.phase ?? "";
   useEffect(() => {
-    if (!authorized || !ACTIVE_PHASES.has(currentPhase)) return;
+    if (!authorized || !ACTIVE_RUN_PHASES.has(currentPhase)) return;
     const timer = setInterval(() => {
-      void loadSession();
-    }, 5000);
-    return () => clearInterval(timer);
+      if (document.hidden) return;
+      void loadSession({ background: true });
+    }, POLL_INTERVAL_MS);
+    const onVisible = () => {
+      if (!document.hidden) void loadSession({ background: true });
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, [authorized, currentPhase, loadSession]);
 
   function handleExportBundle() {
@@ -123,26 +140,21 @@ export default function SessionDetailPage() {
     const qs = new URLSearchParams();
     if (from) qs.set("from", from);
     if (to) qs.set("to", to);
-    const res = await fetch(
-      `${API_URL}/api/sessions/${encodeURIComponent(params.id)}/diff?${qs.toString()}`,
-      { credentials: "include" },
+    const res = await apiFetch<SessionDiffBundleItem>(
+      `/api/sessions/${encodeURIComponent(params.id)}/diff?${qs.toString()}`,
     );
-    if (!res.ok) return null;
-    return (await res.json()) as SessionDiffBundleItem;
+    return res.ok ? res.data : null;
   }
 
   async function handleLoadFile(
     path: string,
   ): Promise<{ content?: string; error?: string }> {
     if (!params.id) return { error: "Missing session id" };
-    const res = await fetch(
-      `${API_URL}/api/sessions/${encodeURIComponent(params.id)}/file?path=${encodeURIComponent(path)}`,
-      { credentials: "include" },
+    const res = await apiFetch<{ content?: string }>(
+      `/api/sessions/${encodeURIComponent(params.id)}/file?path=${encodeURIComponent(path)}`,
+      { fallbackError: "Read failed" },
     );
-    return (await res.json().catch(() => ({ error: "Read failed" }))) as {
-      content?: string;
-      error?: string;
-    };
+    return res.ok ? { content: res.data?.content ?? "" } : { error: res.error ?? "Read failed" };
   }
 
   if (!authorized || (loading && !data)) {
@@ -232,6 +244,15 @@ export default function SessionDetailPage() {
       </header>
 
       <main className="flex-1 max-w-7xl w-full mx-auto px-6 py-6 space-y-6">
+        {refreshError && (
+          <p
+            role="status"
+            className="text-xs text-amber-300 bg-amber-950/40 border border-amber-500/30 rounded-lg px-3 py-2"
+          >
+            Refresh failed ({refreshError}). Showing the last loaded data.
+          </p>
+        )}
+
         {/* Session Summary KPIs */}
         <section className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
           {[
@@ -288,18 +309,11 @@ export default function SessionDetailPage() {
                 tabIndex={selected ? 0 : -1}
                 onClick={() => setActiveTab(tab.id)}
                 onKeyDown={(e) => {
-                  let targetIdx: number | null = null;
-                  if (e.key === "ArrowRight") targetIdx = (idx + 1) % SESSION_TABS.length;
-                  else if (e.key === "ArrowLeft")
-                    targetIdx = (idx - 1 + SESSION_TABS.length) % SESSION_TABS.length;
-                  else if (e.key === "Home") targetIdx = 0;
-                  else if (e.key === "End") targetIdx = SESSION_TABS.length - 1;
-                  if (targetIdx !== null) {
-                    e.preventDefault();
-                    const nextTab = SESSION_TABS[targetIdx]!;
-                    setActiveTab(nextTab.id);
-                    tabRefs.current[nextTab.id]?.focus();
-                  }
+                  const targetIdx = nextTabIndexForKey(e, idx, SESSION_TABS.length);
+                  if (targetIdx === null) return;
+                  const nextTab = SESSION_TABS[targetIdx]!;
+                  setActiveTab(nextTab.id);
+                  tabRefs.current[nextTab.id]?.focus();
                 }}
                 className={`relative shrink-0 px-4 py-2.5 text-xs font-medium inline-flex items-center gap-2 transition border-b-2 ${
                   selected

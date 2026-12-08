@@ -1,15 +1,9 @@
-import {
-  cpSync,
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync } from "node:fs";
+import { access, cp, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { assertSafePath, sanitizeEnvVars } from "../harness/guardrails";
+import { logStructured } from "./observability";
 
 export const MAX_FIRECRACKER_RAM_MIB = 2048;
 
@@ -19,6 +13,8 @@ export interface ExecResult {
   stderr: string;
   durationMs: number;
   timedOut: boolean;
+  /** Output was capped (head + tail kept with a marker in between). */
+  truncated?: boolean;
 }
 
 export interface RunningServer {
@@ -38,6 +34,7 @@ export interface RuntimeVerifyResult {
   logs: string;
   durationMs: number;
   checkedRoutes?: string[];
+  failures?: Array<{ route: string; kind: string; detail: string }>;
 }
 
 export interface DiffFileEntry {
@@ -62,24 +59,30 @@ export interface GitCheckpointInfo {
   timestamp: string;
 }
 
+export interface ExecOptions {
+  timeoutMs?: number;
+  env?: Record<string, string>;
+  signal?: AbortSignal;
+}
+
+export interface WriteFileOptions {
+  /** Skips only the protected-template-file check. Harness-internal callers only. */
+  allowProtected?: boolean;
+}
+
 export interface SandboxInstance {
   id: string;
   provider: "local" | "firecracker";
   workDir: string;
   lastActivityAt: number;
   touch(): void;
-  exec(
-    cmd: string,
-    opts?: { timeoutMs?: number; env?: Record<string, string>; signal?: AbortSignal },
-  ): Promise<ExecResult>;
-  execArgv(
-    argv: string[],
-    opts?: { timeoutMs?: number; env?: Record<string, string>; signal?: AbortSignal },
-  ): Promise<ExecResult>;
+  execArgv(argv: string[], opts?: ExecOptions): Promise<ExecResult>;
   readFile(relPath: string): Promise<string>;
+  /** Batch text read in input order; `content: null` for missing, blocked or binary files. */
+  readFiles(relPaths: string[]): Promise<Array<{ path: string; content: string | null }>>;
   readFileBuffer(relPath: string): Promise<Buffer>;
-  writeFile(relPath: string, content: string): Promise<void>;
-  writeFileBuffer(relPath: string, data: Buffer): Promise<void>;
+  writeFile(relPath: string, content: string, opts?: WriteFileOptions): Promise<void>;
+  writeFileBuffer(relPath: string, data: Buffer, opts?: WriteFileOptions): Promise<void>;
   deleteFile(relPath: string): Promise<void>;
   writeEnvFiles(envVars: Record<string, string>): Promise<void>;
   listFiles(relDir?: string): Promise<string[]>;
@@ -98,8 +101,12 @@ export interface SandboxProvider {
   readonly name: "local" | "firecracker";
   boot(runId: string, envVars?: Record<string, string>): Promise<SandboxInstance>;
   rehydrate?(runId: string, workDir: string): SandboxInstance | null;
+  /** local: the work dir exists; firecracker: GET /vms/:id answers 200. */
+  isAlive?(instance: SandboxInstance): Promise<boolean>;
 }
 
+// NODE_ENV is deliberately absent: sandbox commands must never inherit the API's NODE_ENV
+// (npm would skip devDependencies under production; next sets its own).
 const SAFE_HOST_ENV_KEYS = [
   "PATH",
   "USER",
@@ -111,13 +118,56 @@ const SAFE_HOST_ENV_KEYS = [
   "LC_ALL",
   "TERM",
   "CI",
-  "NODE_ENV",
   "SSL_CERT_FILE",
   "SSL_CERT_DIR",
   "BUN_INSTALL",
 ] as const;
 
 const BINARY_EXT_RE = /\.(png|jpe?g|webp|gif|ico|woff2?|ttf|eot|pdf|zip|mp4|mp3)$/i;
+
+const OUTPUT_HEAD_CHARS = 128 * 1024;
+const OUTPUT_TAIL_CHARS = 128 * 1024;
+// After the main process exits, how long leftover group members may keep the pipes open.
+const STRAGGLER_GRACE_MS = 2_000;
+const READ_FILES_CONCURRENCY = 16;
+const READ_MANY_MAX_PATHS = 500;
+
+/** Collects stream text, keeping the first and last ~128 KB once the cap is exceeded. */
+export class CappedOutput {
+  private head = "";
+  private tail = "";
+  private dropped = 0;
+
+  push(text: string): void {
+    if (!text) return;
+    if (this.head.length < OUTPUT_HEAD_CHARS) {
+      const room = OUTPUT_HEAD_CHARS - this.head.length;
+      this.head += text.slice(0, room);
+      text = text.slice(room);
+      if (!text) return;
+    }
+    this.tail += text;
+    if (this.tail.length > OUTPUT_TAIL_CHARS * 2) this.trimTail();
+  }
+
+  private trimTail(): void {
+    if (this.tail.length <= OUTPUT_TAIL_CHARS) return;
+    const cut = this.tail.length - OUTPUT_TAIL_CHARS;
+    this.dropped += cut;
+    this.tail = this.tail.slice(cut);
+  }
+
+  get truncated(): boolean {
+    this.trimTail();
+    return this.dropped > 0;
+  }
+
+  toString(): string {
+    this.trimTail();
+    if (this.dropped === 0) return this.head + this.tail;
+    return `${this.head}\n...[output truncated: ${this.dropped} characters omitted]...\n${this.tail}`;
+  }
+}
 
 function parseEnvFile(content: string): Record<string, string> {
   const out: Record<string, string> = {};
@@ -146,25 +196,98 @@ function formatEnvValue(value: string): string {
   return value;
 }
 
-function buildSafeSandboxEnv(
+function isErrnoCode(err: unknown, ...codes: string[]): boolean {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "code" in err &&
+    codes.includes(String((err as { code?: unknown }).code))
+  );
+}
+
+async function readTextIfExists(path: string): Promise<string | null> {
+  try {
+    return await readFile(path, "utf8");
+  } catch (err) {
+    if (isErrnoCode(err, "ENOENT", "ENOTDIR")) return null;
+    throw err;
+  }
+}
+
+async function pathExists(path: string): Promise<boolean> {
+  try {
+    await access(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function buildSafeSandboxEnv(
   workDir: string,
   extraEnv?: Record<string, string>,
-): Record<string, string> {
+): Promise<Record<string, string>> {
   const safe: Record<string, string> = {};
   for (const key of SAFE_HOST_ENV_KEYS) {
     const val = process.env[key];
     if (val !== undefined) safe[key] = val;
   }
 
-  const envLocalPath = join(workDir, ".env.local");
-  if (existsSync(envLocalPath)) {
-    Object.assign(safe, parseEnvFile(readFileSync(envLocalPath, "utf8")));
+  const envLocal = await readTextIfExists(join(workDir, ".env.local"));
+  if (envLocal !== null) {
+    Object.assign(safe, parseEnvFile(envLocal));
   }
 
   if (extraEnv) {
     Object.assign(safe, extraEnv);
   }
   return safe;
+}
+
+function killProcessGroup(pid: number, signal: NodeJS.Signals = "SIGKILL"): void {
+  try {
+    process.kill(-pid, signal);
+  } catch {
+    try {
+      process.kill(pid, signal);
+    } catch {
+      // Already exited
+    }
+  }
+}
+
+async function drainInto(
+  stream: ReadableStream<Uint8Array> | null | undefined,
+  sink: CappedOutput,
+  readers: Array<ReadableStreamDefaultReader<Uint8Array>>,
+): Promise<void> {
+  if (!stream) return;
+  const reader = stream.getReader();
+  readers.push(reader);
+  const decoder = new TextDecoder();
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) sink.push(decoder.decode(value, { stream: true }));
+    }
+    sink.push(decoder.decode());
+  } catch {
+    // Stream cancelled or closed on process exit
+  }
+}
+
+/** Resolves true when `promise` settles within `ms`, false otherwise; never leaves a timer behind. */
+async function settlesWithin(promise: Promise<unknown>, ms: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<boolean>((res) => {
+    timer = setTimeout(() => res(false), ms);
+  });
+  try {
+    return await Promise.race([promise.then(() => true, () => true), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function getFreePort(): Promise<number> {
@@ -184,63 +307,147 @@ async function getFreePort(): Promise<number> {
   });
 }
 
-function walkFiles(root: string, base: string, out: string[]): void {
-  if (!existsSync(base)) return;
-  for (const entry of readdirSync(base, { withFileTypes: true })) {
-    if (
-      entry.name === "node_modules" ||
-      entry.name === ".next" ||
-      entry.name === ".git" ||
-      (entry.name.startsWith(".env") && entry.name !== ".env.example")
-    ) {
-      continue;
-    }
+function isHiddenEntryName(name: string): boolean {
+  const lower = name.toLowerCase();
+  return (
+    lower === "node_modules" ||
+    lower === ".next" ||
+    lower === ".git" ||
+    (lower.startsWith(".env") && lower !== ".env.example") ||
+    lower.endsWith(".tsbuildinfo") ||
+    lower === "next-env.d.ts"
+  );
+}
+
+/**
+ * Contract 1 hide rules for `listFiles`: node_modules, .next, .git, .env* (except .env.example),
+ * src/generated/**, *.tsbuildinfo and next-env.d.ts.
+ */
+export function isHiddenSandboxPath(relPath: string): boolean {
+  const norm = relPath
+    .replace(/\\/g, "/")
+    .replace(/^(\.\/)+/, "")
+    .replace(/\/+$/, "");
+  if (!norm || norm === ".") return false;
+  const lower = norm.toLowerCase();
+  if (lower === "src/generated" || lower.startsWith("src/generated/")) return true;
+  return lower.split("/").some((segment) => isHiddenEntryName(segment));
+}
+
+async function walkFiles(root: string, base: string, out: string[]): Promise<void> {
+  let entries;
+  try {
+    entries = await readdir(base, { withFileTypes: true });
+  } catch (err) {
+    if (isErrnoCode(err, "ENOENT", "ENOTDIR")) return;
+    throw err;
+  }
+  for (const entry of entries) {
+    if (isHiddenEntryName(entry.name)) continue;
     const full = join(base, entry.name);
+    const rel = relative(root, full).replace(/\\/g, "/");
+    if (isHiddenSandboxPath(rel)) continue;
     if (entry.isDirectory()) {
-      walkFiles(root, full, out);
+      await walkFiles(root, full, out);
     } else {
-      out.push(full.slice(root.length + 1).replace(/\\/g, "/"));
+      out.push(rel);
     }
   }
 }
 
-function walkDocPaths(rootDir: string, currentDir: string, out: string[]): void {
-  if (!existsSync(currentDir)) return;
-  for (const entry of readdirSync(currentDir, { withFileTypes: true })) {
+async function walkDocPaths(rootDir: string, currentDir: string, out: string[]): Promise<void> {
+  let entries;
+  try {
+    entries = await readdir(currentDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
     const full = join(currentDir, entry.name);
     if (entry.isDirectory()) {
-      walkDocPaths(rootDir, full, out);
+      await walkDocPaths(rootDir, full, out);
     } else if (/\.(md|mdx)$/i.test(entry.name)) {
-      out.push(full.slice(rootDir.length + 1).replace(/\\/g, "/"));
+      out.push(relative(rootDir, full).replace(/\\/g, "/"));
     }
   }
 }
 
-function copyTemplateFast(templateDir: string, workDir: string): void {
-  cpSync(templateDir, workDir, {
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const out = new Array<R>(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (true) {
+      const i = next++;
+      if (i >= items.length) return;
+      out[i] = await fn(items[i]!, i);
+    }
+  });
+  await Promise.all(workers);
+  return out;
+}
+
+function looksBinary(buf: Buffer): boolean {
+  return buf.subarray(0, 8_000).includes(0);
+}
+
+async function runQuiet(argv: string[]): Promise<boolean> {
+  try {
+    const proc = Bun.spawn(argv, { stdout: "ignore", stderr: "ignore" });
+    return (await proc.exited) === 0;
+  } catch {
+    return false;
+  }
+}
+
+let reflinkWarningLogged = false;
+
+function warnNoReflinkOnce(templateDir: string): void {
+  if (reflinkWarningLogged) return;
+  reflinkWarningLogged = true;
+  logStructured("warn", "sandbox.template_copy.no_reflink", {
+    templateDir,
+    platform: process.platform,
+    message:
+      "Copy-on-write clone (reflink) is unavailable; every local sandbox boot is a full copy of the template node_modules. Put .sandboxes and the template on APFS, Btrfs or XFS (reflink=1) to avoid it.",
+  });
+}
+
+/** Test hook: lets a test observe the one-time reflink warning again. */
+export function resetReflinkWarningForTests(): void {
+  reflinkWarningLogged = false;
+}
+
+async function copyTemplate(templateDir: string, workDir: string): Promise<void> {
+  await cp(templateDir, workDir, {
     recursive: true,
     verbatimSymlinks: true,
     filter: (src) => {
-      const name = src.split("/").pop();
+      const name = basename(src);
       return name !== ".next" && name !== ".git" && name !== "node_modules";
     },
   });
 
   const srcModules = join(templateDir, "node_modules");
   const dstModules = join(workDir, "node_modules");
-  if (!existsSync(srcModules)) return;
+  if (!(await pathExists(srcModules))) return;
 
-  // Use APFS/Btrfs copy-on-write clone when supported so 749 MB node_modules clones in <200ms
-  // without sharing writable state across sandboxes.
+  // Copy-on-write clone (APFS clonefile / Btrfs, XFS reflink) keeps a ~750 MB node_modules
+  // copy under a second without sharing writable state across sandboxes.
   if (process.platform === "darwin") {
-    const res = Bun.spawnSync(["cp", "-Rc", srcModules, dstModules]);
-    if (res.exitCode === 0) return;
+    if (await runQuiet(["cp", "-Rc", srcModules, dstModules])) return;
   } else if (process.platform === "linux") {
-    const res = Bun.spawnSync(["cp", "-a", "--reflink=auto", srcModules, dstModules]);
-    if (res.exitCode === 0) return;
+    if (await runQuiet(["cp", "-a", "--reflink=always", srcModules, dstModules])) return;
   }
+  await rm(dstModules, { recursive: true, force: true });
+  warnNoReflinkOnce(templateDir);
 
-  cpSync(srcModules, dstModules, { recursive: true, verbatimSymlinks: true });
+  if (await runQuiet(["cp", "-a", srcModules, dstModules])) return;
+  await rm(dstModules, { recursive: true, force: true });
+  await cp(srcModules, dstModules, { recursive: true, verbatimSymlinks: true });
 }
 
 const SAFE_GIT_HASH_RE = /^[a-f0-9]{4,40}$/i;
@@ -311,7 +518,7 @@ export function parseUnifiedGitDiff(params: {
 
 /**
  * $0 Local Sandbox Provider for development and benchmark evals.
- * Uses CoW clones when supported and avoids login-shell profile loading.
+ * Runs model-written code on the API host: refused in production (see createSandboxProvider).
  */
 export class LocalSandboxProvider implements SandboxProvider {
   readonly name = "local" as const;
@@ -325,31 +532,52 @@ export class LocalSandboxProvider implements SandboxProvider {
   }
 
   async boot(runId: string, envVars: Record<string, string> = {}): Promise<SandboxInstance> {
-    if (!existsSync(this.templateDir)) {
+    if (!(await pathExists(this.templateDir))) {
       throw new Error(`Template directory not found: ${this.templateDir}`);
     }
 
-    mkdirSync(this.sandboxesRoot, { recursive: true });
+    await mkdir(this.sandboxesRoot, { recursive: true });
     const workDir = join(this.sandboxesRoot, `${runId}-${Date.now()}`);
-    mkdirSync(workDir, { recursive: true });
+    await mkdir(workDir, { recursive: true });
 
-    copyTemplateFast(this.templateDir, workDir);
+    try {
+      await copyTemplate(this.templateDir, workDir);
 
-    const instance = new LocalSandboxInstance(runId, workDir);
-    if (Object.keys(envVars).length > 0) {
-      await instance.writeEnvFiles(envVars);
+      const instance = new LocalSandboxInstance(runId, workDir);
+      if (Object.keys(envVars).length > 0) {
+        await instance.writeEnvFiles(envVars);
+      }
+
+      for (const argv of [
+        ["git", "init"],
+        ["git", "config", "user.email", "harness@next-amber.local"],
+        ["git", "config", "user.name", "next-amber"],
+      ]) {
+        const res = await instance.execArgv(argv);
+        if (res.exitCode !== 0) {
+          throw new Error(`${argv.join(" ")} failed (exit ${res.exitCode}): ${res.stderr.trim()}`);
+        }
+      }
+      await instance.gitCheckpoint("chk-0: base template");
+      return instance;
+    } catch (err) {
+      await rm(workDir, { recursive: true, force: true }).catch(() => {});
+      throw err;
     }
-
-    await instance.execArgv(["git", "init"]);
-    await instance.execArgv(["git", "config", "user.email", "harness@next-amber.local"]);
-    await instance.execArgv(["git", "config", "user.name", "next-amber"]);
-    await instance.gitCheckpoint("chk-0: base template");
-    return instance;
   }
 
   rehydrate(runId: string, workDir: string): SandboxInstance | null {
-    if (!workDir || !existsSync(workDir)) return null;
+    if (!workDir || workDir.startsWith("fc:") || !existsSync(workDir)) return null;
     return new LocalSandboxInstance(runId, workDir);
+  }
+
+  async isAlive(instance: SandboxInstance): Promise<boolean> {
+    if (instance.provider !== "local") return false;
+    try {
+      return (await stat(instance.workDir)).isDirectory();
+    } catch {
+      return false;
+    }
   }
 }
 
@@ -366,58 +594,63 @@ class LocalSandboxInstance implements SandboxInstance {
     this.lastActivityAt = Date.now();
   }
 
-  async exec(
-    cmd: string,
-    opts?: { timeoutMs?: number; env?: Record<string, string>; signal?: AbortSignal },
-  ): Promise<ExecResult> {
-    return this.execArgv(["/bin/sh", "-c", cmd], opts);
-  }
-
-  async execArgv(
-    argv: string[],
-    opts?: { timeoutMs?: number; env?: Record<string, string>; signal?: AbortSignal },
-  ): Promise<ExecResult> {
+  async execArgv(argv: string[], opts?: ExecOptions): Promise<ExecResult> {
     this.touch();
     const timeoutMs = opts?.timeoutMs ?? 60_000;
     const start = Date.now();
+    const env = await buildSafeSandboxEnv(this.workDir, opts?.env);
 
+    // detached: the command leads its own process group, so a timeout or abort can kill
+    // everything it started (npm -> node -> next build workers), not only the direct child.
     const proc = Bun.spawn(argv, {
       cwd: this.workDir,
-      env: buildSafeSandboxEnv(this.workDir, opts?.env),
+      env,
+      stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
+      detached: true,
     });
 
     let timedOut = false;
-    const onAbort = () => {
+    const killAll = () => {
       timedOut = true;
-      proc.kill("SIGKILL");
+      killProcessGroup(proc.pid);
     };
     if (opts?.signal?.aborted) {
-      onAbort();
+      killAll();
     } else {
-      opts?.signal?.addEventListener("abort", onAbort, { once: true });
+      opts?.signal?.addEventListener("abort", killAll, { once: true });
+    }
+    const timer = setTimeout(killAll, timeoutMs);
+
+    const stdout = new CappedOutput();
+    const stderr = new CappedOutput();
+    const readers: Array<ReadableStreamDefaultReader<Uint8Array>> = [];
+    const drains = Promise.all([
+      drainInto(proc.stdout, stdout, readers),
+      drainInto(proc.stderr, stderr, readers),
+    ]);
+
+    const exitCode = await proc.exited;
+    clearTimeout(timer);
+    opts?.signal?.removeEventListener("abort", killAll);
+
+    // A background child that outlives the main process would hold the pipes open forever.
+    const drained = await settlesWithin(drains, STRAGGLER_GRACE_MS);
+    if (!drained) {
+      killProcessGroup(proc.pid);
+      await settlesWithin(drains, 500);
+      for (const reader of readers) reader.cancel().catch(() => {});
     }
 
-    const timer = setTimeout(() => {
-      timedOut = true;
-      proc.kill("SIGKILL");
-    }, timeoutMs);
-
-    const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
-    clearTimeout(timer);
-    opts?.signal?.removeEventListener("abort", onAbort);
-
+    const truncated = stdout.truncated || stderr.truncated;
     return {
       exitCode,
-      stdout,
-      stderr,
+      stdout: stdout.toString(),
+      stderr: stderr.toString(),
       durationMs: Date.now() - start,
       timedOut,
+      ...(truncated ? { truncated: true } : {}),
     };
   }
 
@@ -427,7 +660,24 @@ class LocalSandboxInstance implements SandboxInstance {
       allowProtected: true,
       allowEnvFiles: false,
     });
-    return readFileSync(abs, "utf8");
+    return readFile(abs, "utf8");
+  }
+
+  async readFiles(relPaths: string[]): Promise<Array<{ path: string; content: string | null }>> {
+    this.touch();
+    return mapWithConcurrency(relPaths, READ_FILES_CONCURRENCY, async (path) => {
+      try {
+        if (typeof path !== "string" || BINARY_EXT_RE.test(path)) return { path, content: null };
+        const abs = assertSafePath(this.workDir, path, {
+          allowProtected: true,
+          allowEnvFiles: false,
+        });
+        const buf = await readFile(abs);
+        return { path, content: looksBinary(buf) ? null : buf.toString("utf8") };
+      } catch {
+        return { path, content: null };
+      }
+    });
   }
 
   async readFileBuffer(relPath: string): Promise<Buffer> {
@@ -436,73 +686,89 @@ class LocalSandboxInstance implements SandboxInstance {
       allowProtected: true,
       allowEnvFiles: false,
     });
-    return readFileSync(abs);
+    return readFile(abs);
   }
 
-  async writeFile(relPath: string, content: string): Promise<void> {
+  async writeFile(relPath: string, content: string, opts?: WriteFileOptions): Promise<void> {
     this.touch();
-    const abs = assertSafePath(this.workDir, relPath, { allowEnvFiles: false });
-    mkdirSync(dirname(abs), { recursive: true });
-    writeFileSync(abs, content, "utf8");
+    const abs = assertSafePath(this.workDir, relPath, {
+      allowProtected: opts?.allowProtected === true,
+      allowEnvFiles: false,
+    });
+    await mkdir(dirname(abs), { recursive: true });
+    await writeFile(abs, content, "utf8");
   }
 
-  async writeFileBuffer(relPath: string, data: Buffer): Promise<void> {
+  async writeFileBuffer(relPath: string, data: Buffer, opts?: WriteFileOptions): Promise<void> {
     this.touch();
-    const abs = assertSafePath(this.workDir, relPath, { allowEnvFiles: false });
-    mkdirSync(dirname(abs), { recursive: true });
-    writeFileSync(abs, data);
+    const abs = assertSafePath(this.workDir, relPath, {
+      allowProtected: opts?.allowProtected === true,
+      allowEnvFiles: false,
+    });
+    await mkdir(dirname(abs), { recursive: true });
+    await writeFile(abs, data);
   }
 
   async deleteFile(relPath: string): Promise<void> {
     this.touch();
     const abs = assertSafePath(this.workDir, relPath, { allowEnvFiles: false });
-    rmSync(abs, { force: true });
+    await rm(abs, { force: true });
   }
 
   async writeEnvFiles(envVars: Record<string, string>): Promise<void> {
     this.touch();
     const clean = sanitizeEnvVars(envVars);
     const localPath = join(this.workDir, ".env.local");
-    const existing = existsSync(localPath) ? parseEnvFile(readFileSync(localPath, "utf8")) : {};
+    const existingText = await readTextIfExists(localPath);
+    const existing = existingText !== null ? parseEnvFile(existingText) : {};
     const merged = { ...existing, ...clean };
 
     if (Object.keys(merged).length > 0) {
       const envContent = Object.entries(merged)
         .map(([k, v]) => `${k}=${formatEnvValue(v)}`)
         .join("\n");
-      writeFileSync(localPath, `${envContent}\n`, "utf8");
+      await writeFile(localPath, `${envContent}\n`, "utf8");
     }
 
     const examplePath = join(this.workDir, ".env.example");
-    const exampleExisting = existsSync(examplePath)
-      ? parseEnvFile(readFileSync(examplePath, "utf8"))
-      : {};
+    const exampleText = await readTextIfExists(examplePath);
+    const exampleExisting = exampleText !== null ? parseEnvFile(exampleText) : {};
     const allExampleKeys = Array.from(
       new Set([...Object.keys(exampleExisting), ...Object.keys(merged)]),
     );
     if (allExampleKeys.length > 0) {
-      writeFileSync(
-        examplePath,
-        `${allExampleKeys.map((k) => `${k}=`).join("\n")}\n`,
-        "utf8",
-      );
+      await writeFile(examplePath, `${allExampleKeys.map((k) => `${k}=`).join("\n")}\n`, "utf8");
     }
   }
 
   async listFiles(relDir = "."): Promise<string[]> {
     this.touch();
-    const abs =
-      relDir === "." ? this.workDir : assertSafePath(this.workDir, relDir, { allowProtected: true });
     const out: string[] = [];
-    walkFiles(this.workDir, abs, out);
+    const normalized = relDir.replace(/\\/g, "/").replace(/^(\.\/)+/, "").replace(/\/+$/, "");
+    if (!normalized || normalized === ".") {
+      await walkFiles(this.workDir, this.workDir, out);
+      return out.sort();
+    }
+
+    const abs = assertSafePath(this.workDir, normalized, { allowProtected: true });
+    const rel = relative(this.workDir, abs).replace(/\\/g, "/");
+    if (isHiddenSandboxPath(rel)) return [];
+    let info;
+    try {
+      info = await stat(abs);
+    } catch {
+      return [];
+    }
+    if (!info.isDirectory()) return [rel];
+    await walkFiles(this.workDir, abs, out);
     return out.sort();
   }
 
   async listDocs(filter?: string): Promise<string[]> {
     this.touch();
     const allDocs: string[] = [];
-    walkDocPaths(this.workDir, join(this.workDir, "docs"), allDocs);
-    walkDocPaths(this.workDir, join(this.workDir, "node_modules/next/dist/docs"), allDocs);
+    await walkDocPaths(this.workDir, join(this.workDir, "docs"), allDocs);
+    await walkDocPaths(this.workDir, join(this.workDir, "node_modules/next/dist/docs"), allDocs);
     const q = (filter ?? "").trim().toLowerCase();
     const filtered = q ? allDocs.filter((p) => p.toLowerCase().includes(q)) : allDocs;
     return filtered.sort().slice(0, 120);
@@ -515,8 +781,14 @@ class LocalSandboxInstance implements SandboxInstance {
     const matches: GrepMatch[] = [];
     for (const f of files) {
       if (BINARY_EXT_RE.test(f)) continue;
-      const abs = assertSafePath(this.workDir, f, { allowProtected: true });
-      const lines = readFileSync(abs, "utf8").split("\n");
+      let buf: Buffer;
+      try {
+        buf = await readFile(assertSafePath(this.workDir, f, { allowProtected: true }));
+      } catch {
+        continue;
+      }
+      if (looksBinary(buf)) continue;
+      const lines = buf.toString("utf8").split("\n");
       for (let i = 0; i < lines.length; i++) {
         if (lines[i]!.toLowerCase().includes(lower)) {
           matches.push({ file: f, line: i + 1, text: lines[i]!.slice(0, 200) });
@@ -529,10 +801,27 @@ class LocalSandboxInstance implements SandboxInstance {
 
   async gitCheckpoint(message: string): Promise<string> {
     this.touch();
-    await this.execArgv(["git", "add", "-A"]);
-    await this.execArgv(["git", "commit", "--allow-empty", "-m", message]);
-    const res = await this.execArgv(["git", "rev-parse", "HEAD"]);
-    return res.stdout.trim();
+    const steps: string[][] = [
+      ["git", "add", "-A"],
+      ["git", "commit", "--allow-empty", "--no-verify", "-m", message],
+    ];
+    for (const argv of steps) {
+      const res = await this.execArgv(argv);
+      if (res.exitCode !== 0 || res.timedOut) {
+        const detail = (res.stderr.trim() || res.stdout.trim()).slice(-2_000);
+        throw new Error(
+          `gitCheckpoint failed: \`${argv.slice(0, 2).join(" ")}\` exited ${res.exitCode}${res.timedOut ? " (timed out)" : ""}: ${detail}`,
+        );
+      }
+    }
+    const head = await this.execArgv(["git", "rev-parse", "HEAD"]);
+    const hash = head.stdout.trim();
+    if (head.exitCode !== 0 || !/^[a-f0-9]{40}$/i.test(hash)) {
+      throw new Error(
+        `gitCheckpoint failed: \`git rev-parse HEAD\` exited ${head.exitCode}: ${head.stderr.trim().slice(-2_000)}`,
+      );
+    }
+    return hash;
   }
 
   async gitCheckpoints(): Promise<GitCheckpointInfo[]> {
@@ -628,15 +917,17 @@ class LocalSandboxInstance implements SandboxInstance {
     this.touch();
     const port = requestedPort ?? (await getFreePort());
     const nextBin = join(this.workDir, "node_modules/.bin/next");
-    const spawnCmd = existsSync(nextBin)
+    const spawnCmd = (await pathExists(nextBin))
       ? [nextBin, "start", "-p", String(port), "-H", "127.0.0.1"]
       : ["npx", "next", "start", "-p", String(port), "-H", "127.0.0.1"];
 
     const proc = Bun.spawn(spawnCmd, {
       cwd: this.workDir,
-      env: buildSafeSandboxEnv(this.workDir, { PORT: String(port) }),
+      env: await buildSafeSandboxEnv(this.workDir, { PORT: String(port) }),
+      stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
+      detached: true,
     });
 
     // Continuously drain stdout/stderr so Next.js preview logs never stall on a full OS pipe buffer
@@ -683,11 +974,7 @@ class LocalSandboxInstance implements SandboxInstance {
     }
 
     if (!ready) {
-      try {
-        process.kill(-proc.pid, "SIGKILL");
-      } catch {
-        proc.kill("SIGKILL");
-      }
+      killProcessGroup(proc.pid, "SIGKILL");
       await Promise.race([Promise.allSettled([stdoutDrain, stderrDrain]), Bun.sleep(1_000)]);
       throw new Error(
         `Sandbox server failed to start on port ${port}: ${stderrTail.trim() || `exited with code ${proc.exitCode ?? "unknown"}`}`,
@@ -698,28 +985,42 @@ class LocalSandboxInstance implements SandboxInstance {
       port,
       previewUrl,
       stop: async () => {
-        try {
-          process.kill(-proc.pid, "SIGTERM");
-        } catch {
-          proc.kill("SIGTERM");
-        }
-        await Bun.sleep(200);
-        try {
-          process.kill(-proc.pid, "SIGKILL");
-        } catch {
-          try {
-            proc.kill("SIGKILL");
-          } catch {
-            // Already exited
-          }
-        }
+        killProcessGroup(proc.pid, "SIGTERM");
+        await Promise.race([proc.exited, Bun.sleep(1_000)]);
+        // Next's worker processes may outlive the leader: always sweep the whole group.
+        killProcessGroup(proc.pid, "SIGKILL");
       },
     };
   }
 
   async destroy(): Promise<void> {
-    rmSync(this.workDir, { recursive: true, force: true });
+    await rm(this.workDir, { recursive: true, force: true });
   }
+}
+
+/** Error from the VPS agent, carrying the HTTP status. */
+export class SandboxRpcError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+    this.name = "SandboxRpcError";
+  }
+}
+
+type RpcFn = <T>(
+  path: string,
+  method: "GET" | "POST" | "DELETE",
+  body?: unknown,
+  signal?: AbortSignal,
+  timeoutMs?: number,
+) => Promise<T>;
+
+const DEFAULT_RPC_TIMEOUT_MS = 130_000;
+
+function isVmNotFound(err: unknown): boolean {
+  return err instanceof SandboxRpcError && err.status === 404 && /vm not found/i.test(err.message);
 }
 
 /**
@@ -740,18 +1041,19 @@ export class FirecrackerSandboxProvider implements SandboxProvider {
     ),
   ) {}
 
-  private async rpc<T>(
+  private async request(
     path: string,
     method: "GET" | "POST" | "DELETE",
     body?: unknown,
     signal?: AbortSignal,
-  ): Promise<T> {
+    timeoutMs = DEFAULT_RPC_TIMEOUT_MS,
+  ): Promise<{ status: number; ok: boolean; json: Record<string, unknown> }> {
     if (!this.vpsUrl || !this.vpsSecret) {
       throw new Error(
         "FIRECRACKER_VPS_URL and SANDBOX_VPS_SECRET are required when SANDBOX_PROVIDER=firecracker",
       );
     }
-    const timeoutSignal = AbortSignal.timeout(130_000);
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
     const combinedSignal = signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal;
     const res = await fetch(`${this.vpsUrl.replace(/\/$/, "")}${path}`, {
       method,
@@ -762,11 +1064,26 @@ export class FirecrackerSandboxProvider implements SandboxProvider {
       body: body !== undefined ? JSON.stringify(body) : undefined,
       signal: combinedSignal,
     });
-    const json = (await res.json().catch(() => ({}))) as T & { error?: string };
+    const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    return { status: res.status, ok: res.ok, json: json ?? {} };
+  }
+
+  private async rpc<T>(
+    path: string,
+    method: "GET" | "POST" | "DELETE",
+    body?: unknown,
+    signal?: AbortSignal,
+    timeoutMs?: number,
+  ): Promise<T> {
+    const res = await this.request(path, method, body, signal, timeoutMs);
     if (!res.ok) {
-      throw new Error(json.error ?? `Firecracker VPS RPC ${path} failed (${res.status})`);
+      const error = typeof res.json.error === "string" ? res.json.error : "";
+      throw new SandboxRpcError(
+        error || `Firecracker VPS RPC ${path} failed (${res.status})`,
+        res.status,
+      );
     }
-    return json;
+    return res.json as T;
   }
 
   async boot(runId: string, envVars: Record<string, string> = {}): Promise<SandboxInstance> {
@@ -779,9 +1096,11 @@ export class FirecrackerSandboxProvider implements SandboxProvider {
     return new FirecrackerSandboxInstance(booted.vmId, booted.previewUrl, this.rpc.bind(this));
   }
 
+  /** Builds a handle without contacting the VPS; callers must confirm it with `isAlive`. */
   rehydrate(runId: string, workDir: string): SandboxInstance | null {
     if (!workDir.startsWith("fc:")) return null;
     const vmId = workDir.slice(3);
+    if (!vmId) return null;
     const previewDomain = process.env.FIRECRACKER_PREVIEW_DOMAIN ?? "preview.localhost";
     return new FirecrackerSandboxInstance(
       vmId,
@@ -789,22 +1108,34 @@ export class FirecrackerSandboxProvider implements SandboxProvider {
       this.rpc.bind(this),
     );
   }
+
+  async isAlive(instance: SandboxInstance): Promise<boolean> {
+    if (instance.provider !== "firecracker") return false;
+    try {
+      const res = await this.request(
+        `/vms/${encodeURIComponent(instance.id)}`,
+        "GET",
+        undefined,
+        undefined,
+        10_000,
+      );
+      return res.status === 200 && res.json.alive !== false;
+    } catch {
+      return false;
+    }
+  }
 }
 
 class FirecrackerSandboxInstance implements SandboxInstance {
   readonly provider = "firecracker" as const;
   readonly workDir: string;
   lastActivityAt = Date.now();
+  private readManyUnsupported = false;
 
   constructor(
     readonly id: string,
     private readonly defaultPreviewUrl: string,
-    private readonly rpc: <T>(
-      path: string,
-      method: "GET" | "POST" | "DELETE",
-      body?: unknown,
-      signal?: AbortSignal,
-    ) => Promise<T>,
+    private readonly rpc: RpcFn,
   ) {
     this.workDir = `fc:${id}`;
   }
@@ -813,28 +1144,9 @@ class FirecrackerSandboxInstance implements SandboxInstance {
     this.lastActivityAt = Date.now();
   }
 
-  exec(
-    cmd: string,
-    opts?: { timeoutMs?: number; env?: Record<string, string>; signal?: AbortSignal },
-  ): Promise<ExecResult> {
+  execArgv(argv: string[], opts?: ExecOptions): Promise<ExecResult> {
     this.touch();
-    return this.rpc<ExecResult>(
-      `/vms/${this.id}/exec`,
-      "POST",
-      {
-        cmd,
-        timeoutMs: opts?.timeoutMs,
-        ...(opts?.env ? { env: sanitizeEnvVars(opts.env) } : {}),
-      },
-      opts?.signal,
-    );
-  }
-
-  execArgv(
-    argv: string[],
-    opts?: { timeoutMs?: number; env?: Record<string, string>; signal?: AbortSignal },
-  ): Promise<ExecResult> {
-    this.touch();
+    const commandTimeout = opts?.timeoutMs ?? 60_000;
     return this.rpc<ExecResult>(
       `/vms/${this.id}/exec`,
       "POST",
@@ -844,6 +1156,8 @@ class FirecrackerSandboxInstance implements SandboxInstance {
         ...(opts?.env ? { env: sanitizeEnvVars(opts.env) } : {}),
       },
       opts?.signal,
+      // The HTTP call must outlive the command's own timeout inside the VM.
+      Math.max(DEFAULT_RPC_TIMEOUT_MS, commandTimeout + 15_000),
     );
   }
 
@@ -856,6 +1170,59 @@ class FirecrackerSandboxInstance implements SandboxInstance {
     return res.content;
   }
 
+  async readFiles(relPaths: string[]): Promise<Array<{ path: string; content: string | null }>> {
+    this.touch();
+    const results = relPaths.map((path) => ({ path, content: null as string | null }));
+    const allowed: number[] = [];
+    relPaths.forEach((path, i) => {
+      if (typeof path !== "string" || BINARY_EXT_RE.test(path)) return;
+      try {
+        assertSafePath("/workspace", path, { allowProtected: true, allowEnvFiles: false });
+        allowed.push(i);
+      } catch {
+        // Blocked path stays null
+      }
+    });
+
+    for (let offset = 0; offset < allowed.length; offset += READ_MANY_MAX_PATHS) {
+      const chunk = allowed.slice(offset, offset + READ_MANY_MAX_PATHS);
+      if (!this.readManyUnsupported) {
+        try {
+          const res = await this.rpc<{ files?: Array<{ path: string; content: string | null }> }>(
+            `/vms/${this.id}/files/read-many`,
+            "POST",
+            { paths: chunk.map((i) => relPaths[i]) },
+          );
+          const byPath = new Map((res.files ?? []).map((f) => [f.path, f.content]));
+          for (const i of chunk) {
+            const content = byPath.get(relPaths[i]!);
+            results[i]!.content =
+              typeof content === "string" && !content.includes("\u0000") ? content : null;
+          }
+          continue;
+        } catch (err) {
+          const olderAgent =
+            err instanceof SandboxRpcError &&
+            (err.status === 404 || err.status === 405) &&
+            !isVmNotFound(err);
+          if (!olderAgent) throw err;
+          this.readManyUnsupported = true;
+        }
+      }
+
+      await mapWithConcurrency(chunk, 8, async (i) => {
+        try {
+          const content = await this.readFile(relPaths[i]!);
+          results[i]!.content = content.includes("\u0000") ? null : content;
+        } catch (err) {
+          if (isVmNotFound(err)) throw err;
+          results[i]!.content = null;
+        }
+      });
+    }
+    return results;
+  }
+
   async readFileBuffer(relPath: string): Promise<Buffer> {
     this.touch();
     assertSafePath("/workspace", relPath, { allowProtected: true, allowEnvFiles: false });
@@ -866,15 +1233,21 @@ class FirecrackerSandboxInstance implements SandboxInstance {
     return Buffer.from(res.base64, "base64");
   }
 
-  async writeFile(relPath: string, content: string): Promise<void> {
+  async writeFile(relPath: string, content: string, opts?: WriteFileOptions): Promise<void> {
     this.touch();
-    assertSafePath("/workspace", relPath, { allowEnvFiles: false });
+    assertSafePath("/workspace", relPath, {
+      allowProtected: opts?.allowProtected === true,
+      allowEnvFiles: false,
+    });
     await this.rpc(`/vms/${this.id}/files/write`, "POST", { path: relPath, content });
   }
 
-  async writeFileBuffer(relPath: string, data: Buffer): Promise<void> {
+  async writeFileBuffer(relPath: string, data: Buffer, opts?: WriteFileOptions): Promise<void> {
     this.touch();
-    assertSafePath("/workspace", relPath, { allowEnvFiles: false });
+    assertSafePath("/workspace", relPath, {
+      allowProtected: opts?.allowProtected === true,
+      allowEnvFiles: false,
+    });
     await this.rpc(`/vms/${this.id}/files/write`, "POST", {
       path: relPath,
       base64: data.toString("base64"),
@@ -890,7 +1263,8 @@ class FirecrackerSandboxInstance implements SandboxInstance {
   async writeEnvFiles(envVars: Record<string, string>): Promise<void> {
     this.touch();
     const clean = sanitizeEnvVars(envVars);
-    await this.rpc(`/vms/${this.id}/env`, "POST", { envVars: clean });
+    // Merge into the VM's .env.local (Contract 2); never wipe keys written earlier.
+    await this.rpc(`/vms/${this.id}/env`, "POST", { envVars: clean, replace: false });
   }
 
   async listFiles(relDir = "."): Promise<string[]> {
@@ -898,7 +1272,8 @@ class FirecrackerSandboxInstance implements SandboxInstance {
     const res = await this.rpc<{ files: string[] }>(`/vms/${this.id}/files/list`, "POST", {
       relDir,
     });
-    return res.files;
+    // Older agents do not apply every hide rule yet.
+    return res.files.filter((f) => !isHiddenSandboxPath(f));
   }
 
   async listDocs(filter?: string): Promise<string[]> {
@@ -923,6 +1298,9 @@ class FirecrackerSandboxInstance implements SandboxInstance {
     const res = await this.rpc<{ hash: string }>(`/vms/${this.id}/git/checkpoint`, "POST", {
       message,
     });
+    if (!res.hash || !/^[a-f0-9]{40}$/i.test(res.hash)) {
+      throw new Error(`gitCheckpoint failed: VPS agent returned no commit hash`);
+    }
     return res.hash;
   }
 
@@ -980,10 +1358,24 @@ class FirecrackerSandboxInstance implements SandboxInstance {
   }
 }
 
+/**
+ * Resolves the configured provider. The local provider runs model-written code on the API
+ * host as the API user, so it is refused when NODE_ENV=production unless explicitly allowed.
+ */
 export function createSandboxProvider(): SandboxProvider {
-  const mode = process.env.SANDBOX_PROVIDER ?? "local";
+  const mode = (process.env.SANDBOX_PROVIDER ?? "local").trim().toLowerCase();
   if (mode === "firecracker") {
     return new FirecrackerSandboxProvider();
+  }
+  if (
+    process.env.NODE_ENV === "production" &&
+    process.env.ALLOW_LOCAL_SANDBOX_IN_PRODUCTION !== "1"
+  ) {
+    throw new Error(
+      `Refusing to start: SANDBOX_PROVIDER resolves to "local" while NODE_ENV=production. ` +
+        "The local sandbox runs generated code on the API host. Set SANDBOX_PROVIDER=firecracker, " +
+        "or set ALLOW_LOCAL_SANDBOX_IN_PRODUCTION=1 to accept that risk.",
+    );
   }
   return new LocalSandboxProvider();
 }

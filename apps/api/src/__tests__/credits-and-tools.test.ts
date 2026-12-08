@@ -40,8 +40,9 @@ describe("Credits & ACI Tools suite", () => {
   });
 
   test("executeCodingTool enforces Zod args, line-numbered readFile, grep, and deleteFile", async () => {
-    const tempTpl = join(tmpdir(), `amber-tpl-${Date.now()}`);
-    const tempSbx = join(tmpdir(), `amber-sbx-${Date.now()}`);
+    const tmpRoot = process.env.TEST_TMPDIR ?? tmpdir();
+    const tempTpl = join(tmpRoot, `amber-tpl-${Date.now()}`);
+    const tempSbx = join(tmpRoot, `amber-sbx-${Date.now()}`);
     mkdirSync(join(tempTpl, "src/app"), { recursive: true });
     writeFileSync(join(tempTpl, "package.json"), '{"name":"test"}\n', "utf8");
     writeFileSync(join(tempTpl, "src/app/page.tsx"), "export default function P(){return null;}\n");
@@ -101,20 +102,24 @@ describe("Credits & ACI Tools suite", () => {
       );
       expect(grepAfter).toBe("No matches found.");
 
-      // Immediate UI guardrail feedback during writeFile/applyPatch
-      const blockedEmojiWrite = await executeCodingTool(
+      // UI policy hits are fixed in place: the file is written and a Note lists the fixes
+      const fixedEmojiWrite = await executeCodingTool(
         sandbox,
         "writeFile",
         JSON.stringify({
           path: "src/app/emoji.tsx",
-          content: "export default function E() { return <div>✨ Hello</div>; }\n",
+          content: "export default function E() { return <div>✨ Hello © 2026</div>; }\n",
         }),
         undefined,
         { allowPurple: false, allowGradients: false },
       );
-      expect(blockedEmojiWrite).toContain("no-emoji-in-code");
+      expect(fixedEmojiWrite.startsWith("Wrote src/app/emoji.tsx")).toBe(true);
+      expect(fixedEmojiWrite).toContain("Note: auto-fixed UI policy");
+      expect(await sandbox.readFile("src/app/emoji.tsx")).toBe(
+        "export default function E() { return <div>Hello © 2026</div>; }\n",
+      );
 
-      const blockedPurpleWrite = await executeCodingTool(
+      const fixedPurpleWrite = await executeCodingTool(
         sandbox,
         "writeFile",
         JSON.stringify({
@@ -124,7 +129,12 @@ describe("Credits & ACI Tools suite", () => {
         undefined,
         { allowPurple: false, allowGradients: false },
       );
-      expect(blockedPurpleWrite).toContain("no-unrequested-purple");
+      expect(fixedPurpleWrite.startsWith("Wrote src/app/purple.tsx")).toBe(true);
+      expect(fixedPurpleWrite).toContain("from-purple-600 -> from-[var(--app-primary)]");
+      expect(fixedPurpleWrite).toContain("gradient");
+      const purpleAfter = await sandbox.readFile("src/app/purple.tsx");
+      expect(purpleAfter).not.toContain("purple-600");
+      expect(purpleAfter).not.toContain("bg-gradient-to-r");
 
       // Layout drift guardrails reject root app/ and components/ outside src/
       const blockedRootApp = await executeCodingTool(
