@@ -275,10 +275,10 @@ export default function SessionDetailPage() {
           ].map((kpi) => (
             <div
               key={kpi.label}
-              className="rounded-xl border border-[#1B1E24] bg-[#0F1115] p-3.5 space-y-1"
+              className="rounded-xl border border-[#252526] bg-[#181818] p-3.5 space-y-1"
             >
-              <p className="text-[11px] text-neutral-400">{kpi.label}</p>
-              <p className="text-sm font-semibold font-mono text-[#F5F3EF] truncate">
+              <p className="text-[11px] text-[#858585]">{kpi.label}</p>
+              <p className="text-sm font-semibold font-mono text-[#F5F3EF] truncate tabular-nums">
                 {kpi.value}
               </p>
             </div>
@@ -289,11 +289,21 @@ export default function SessionDetailPage() {
         <div
           role="tablist"
           aria-label="Session debug sections"
-          className="flex overflow-x-auto border-b border-[#1B1E24] gap-1"
+          className="flex overflow-x-auto no-scrollbar border-b border-[#252526] gap-1"
         >
           {SESSION_TABS.map((tab, idx) => {
             const Icon = tab.icon;
             const selected = activeTab === tab.id;
+            const badgeCount =
+              tab.id === "prompts"
+                ? data.summary.llmCalls
+                : tab.id === "code"
+                  ? data.gitCheckpoints.length
+                  : tab.id === "files"
+                    ? data.files.length
+                    : tab.id === "waterfall"
+                      ? data.spans.length
+                      : null;
             return (
               <button
                 key={tab.id}
@@ -316,11 +326,16 @@ export default function SessionDetailPage() {
                 className={`relative shrink-0 px-4 py-2.5 text-xs font-medium inline-flex items-center gap-2 transition border-b-2 ${
                   selected
                     ? "border-[#FFC900] text-[#FFC900]"
-                    : "border-transparent text-neutral-400 hover:text-neutral-200"
+                    : "border-transparent text-[#858585] hover:text-[#CCCCCC]"
                 }`}
               >
                 <Icon className="w-3.5 h-3.5" />
                 <span>{tab.label}</span>
+                {badgeCount !== null && (
+                  <span className="px-1.5 py-0.5 rounded bg-[#252526] text-[10px] font-mono text-[#CCCCCC] tabular-nums">
+                    {badgeCount}
+                  </span>
+                )}
               </button>
             );
           })}

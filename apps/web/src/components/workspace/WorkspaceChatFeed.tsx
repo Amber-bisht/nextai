@@ -158,7 +158,7 @@ export const WorkspaceChatFeed = memo(function WorkspaceChatFeed({
     Boolean(runState?.error && currentPhase === "FAILED");
 
   return (
-    <ChatContainerRoot className="flex-1 min-h-0 px-3.5 py-4">
+    <ChatContainerRoot className="flex-1 min-h-0 px-3.5 py-4 overflow-x-hidden no-scrollbar">
       <ChatContainerContent className="space-y-4">
         {showStreamBanner && (
           <Alert role="status" className="py-1.5 px-2.5 bg-card border-border">
@@ -264,14 +264,14 @@ export const WorkspaceChatFeed = memo(function WorkspaceChatFeed({
                   </ReasoningTrigger>
                   <ReasoningContent
                     className="mt-2"
-                    contentClassName="rounded-lg border border-border bg-card/70 p-2.5 space-y-2.5 font-mono max-h-64 overflow-y-auto"
+                    contentClassName="rounded-xl border border-border bg-card/70 p-3 space-y-3 overflow-x-hidden"
                   >
                     <LiveTokenStreamContainer
                       bus={tokenBus}
                       activePhase={currentPhase}
                       isBuilding={isActiveBuild}
                     />
-                    <RunEventLog events={events} />
+                    <RunEventLog events={events} isBuilding={isActiveBuild} />
                   </ReasoningContent>
                 </Reasoning>
               )}

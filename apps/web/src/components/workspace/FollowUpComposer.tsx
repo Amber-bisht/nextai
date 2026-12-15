@@ -45,7 +45,7 @@ export const FollowUpComposer = memo(function FollowUpComposer({
   }
 
   return (
-    <div className="border-t border-border p-3 bg-background space-y-1.5">
+    <div className="shrink-0 border-t border-border p-3 bg-background space-y-1.5">
       <PromptInput
         value={prompt}
         onValueChange={setPrompt}

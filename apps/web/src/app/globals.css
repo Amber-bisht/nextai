@@ -180,3 +180,12 @@ dialog::backdrop {
   border: 2px solid #ffffff !important;
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.5) !important;
 }
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}

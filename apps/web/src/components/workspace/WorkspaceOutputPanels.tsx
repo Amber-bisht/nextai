@@ -17,9 +17,10 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
-import { ScrollArea } from "@/components/ui/scroll-area";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { CodeEditorPane } from "@/components/workspace/CodeEditorPane";
 import { DinoRunnerGame } from "@/components/workspace/DinoRunnerGame";
+import { FileTreeView } from "@/components/workspace/FileTreeView";
 import { apiOrigin } from "@/lib/api";
 
 export type WorkspaceTabId = "preview" | "code" | "diff" | "traces";
@@ -47,7 +48,7 @@ export const WorkspaceTabBar = memo(function WorkspaceTabBar({
   onSelectTab: (id: WorkspaceTabId) => void;
 }) {
   return (
-    <div className="border-b border-border px-4 py-2 flex items-center justify-between gap-3 bg-card/50">
+    <div className="shrink-0 border-b border-border px-4 py-2 flex items-center justify-between gap-3 bg-card/50">
       <Tabs
         value={tab}
         onValueChange={(v) => onSelectTab(v as WorkspaceTabId)}
@@ -113,7 +114,7 @@ export const ExportedRepoBanner = memo(function ExportedRepoBanner({
   vercelDeployUrl?: string;
 }) {
   return (
-    <Card className="m-6 border-primary/40 ring-primary/30 bg-card">
+    <Card className="shrink-0 m-6 border-primary/40 ring-primary/30 bg-card">
       <CardHeader>
         <CardTitle className="flex items-center gap-2 text-emerald-400 text-sm">
           <CheckCircle2 className="w-4 h-4" />
@@ -184,7 +185,7 @@ export const PreviewPanel = memo(function PreviewPanel({
   const destroyedWithSnapshot = sandboxState === "DESTROYED" && hasSnapshot;
 
   return (
-    <div className="flex-1 bg-black relative min-h-[540px]">
+    <div className="flex-1 bg-black relative min-h-[420px] lg:min-h-0">
       {previewUrl ? (
         <iframe
           key={`${previewUrl}#${reloadKey}`}
@@ -251,32 +252,13 @@ export const CodePanel = memo(function CodePanel({
   onOpenFile: (path: string) => void;
 }) {
   return (
-    <div className="flex-1 grid grid-cols-12 min-h-[540px]">
-      <ScrollArea className="col-span-4 border-r border-border bg-background h-full max-h-[calc(100vh-12rem)]">
-        <div className="p-2 space-y-0.5">
-          {files.map((f) => (
-            <Button
-              key={f}
-              type="button"
-              variant="ghost"
-              size="sm"
-              onClick={() => onOpenFile(f)}
-              className={`w-full justify-start px-2.5 py-1.5 h-auto text-xs font-mono truncate ${
-                selectedFile === f
-                  ? "bg-primary/15 text-primary hover:bg-primary/20 hover:text-primary"
-                  : "text-muted-foreground hover:text-foreground"
-              }`}
-            >
-              <span className="truncate">{f}</span>
-            </Button>
-          ))}
-        </div>
-      </ScrollArea>
-      <ScrollArea className="col-span-8 bg-card/40 h-full max-h-[calc(100vh-12rem)]">
-        <pre className="p-4 text-xs font-mono text-neutral-200 whitespace-pre">
-          {fileContent || "// Select a file from the left tree to inspect generated code"}
-        </pre>
-      </ScrollArea>
+    <div className="flex-1 grid grid-cols-12 min-h-[420px] lg:min-h-0 lg:h-full lg:grid-rows-[minmax(0,1fr)] lg:overflow-hidden bg-[#181818]">
+      <div className="col-span-4 border-r border-[#252526] h-full min-h-0 max-h-[540px] lg:max-h-none overflow-hidden">
+        <FileTreeView files={files} selectedFile={selectedFile} onSelectFile={onOpenFile} />
+      </div>
+      <div className="col-span-8 h-full min-h-0 max-h-[540px] lg:max-h-none overflow-hidden flex flex-col">
+        <CodeEditorPane filePath={selectedFile} content={fileContent} />
+      </div>
     </div>
   );
 });

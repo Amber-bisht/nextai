@@ -690,7 +690,7 @@ export default function WorkspacePage() {
   }
 
   return (
-    <div className="min-h-screen bg-[#08090B] text-[#F5F3EF] flex flex-col">
+    <div className="min-h-screen lg:h-screen lg:overflow-hidden bg-[#08090B] text-[#F5F3EF] flex flex-col">
       <WorkspaceHeader
         project={project}
         title={project?.name ?? "Loading project..."}
@@ -712,8 +712,8 @@ export default function WorkspacePage() {
       />
 
       {/* Main Split Body */}
-      <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 min-h-0">
-        <aside className="lg:col-span-4 border-r border-[#1B1E24] flex flex-col min-h-0 bg-[#08090B]">
+      <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 lg:grid-rows-[minmax(0,1fr)] min-h-0 lg:overflow-hidden">
+        <aside className="lg:col-span-4 border-r border-[#1B1E24] flex flex-col min-h-0 lg:h-full lg:overflow-hidden bg-[#08090B]">
           <WorkspaceChatFeed
             project={project}
             runState={runState}
@@ -800,7 +800,7 @@ export default function WorkspacePage() {
         </aside>
 
         {/* Right: Live Preview / Code Explorer / Diff Viewer / Traces */}
-        <section className="lg:col-span-8 flex flex-col min-h-0">
+        <section className="lg:col-span-8 flex flex-col min-h-0 lg:h-full lg:overflow-hidden">
           <WorkspaceTabBar
             tab={tab}
             fileCount={inspector.files.length}
@@ -821,7 +821,7 @@ export default function WorkspacePage() {
             role="tabpanel"
             aria-labelledby="ws-tab-preview"
             hidden={tab !== "preview"}
-            className={tab === "preview" ? "flex-1 flex flex-col min-h-0" : ""}
+            className={tab === "preview" ? "flex-1 flex flex-col min-h-0 overflow-hidden" : ""}
           >
             <PreviewPanel
               previewUrl={previewUrl}
@@ -837,7 +837,7 @@ export default function WorkspacePage() {
             role="tabpanel"
             aria-labelledby="ws-tab-code"
             hidden={tab !== "code"}
-            className={tab === "code" ? "flex-1 flex flex-col min-h-0" : ""}
+            className={tab === "code" ? "flex-1 flex flex-col min-h-0 overflow-hidden" : ""}
           >
             <CodePanel
               files={inspector.files}
@@ -851,7 +851,7 @@ export default function WorkspacePage() {
             role="tabpanel"
             aria-labelledby="ws-tab-diff"
             hidden={tab !== "diff"}
-            className={tab === "diff" ? "flex-1 flex flex-col min-h-0" : ""}
+            className={tab === "diff" ? "flex-1 flex flex-col min-h-0 overflow-hidden" : ""}
           >
             <DiffAndCheckpointsPanel
               checkpoints={inspector.checkpoints}
@@ -874,7 +874,7 @@ export default function WorkspacePage() {
             role="tabpanel"
             aria-labelledby="ws-tab-traces"
             hidden={tab !== "traces"}
-            className={tab === "traces" ? "flex-1 flex flex-col min-h-0" : ""}
+            className={tab === "traces" ? "flex-1 flex flex-col min-h-0 overflow-hidden" : ""}
           >
             <TracesAndTelemetryPanel
               data={inspector.traceData}

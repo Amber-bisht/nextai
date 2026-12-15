@@ -65,7 +65,7 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
           : "border-[#FFC900]/40 bg-[#FFC900]/10 text-[#FFC900]";
 
   return (
-    <header className="border-b border-border bg-background/80 backdrop-blur-md px-5 py-3 flex flex-wrap items-center justify-between gap-3">
+    <header className="shrink-0 border-b border-border bg-background/80 backdrop-blur-md px-5 py-3 flex flex-wrap items-center justify-between gap-3">
       <div className="flex items-center gap-3 min-w-0">
         <Tooltip>
           <TooltipTrigger asChild>
