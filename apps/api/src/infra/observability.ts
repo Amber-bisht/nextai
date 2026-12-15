@@ -131,7 +131,7 @@ export function logStructured(
   const line = JSON.stringify({
     ts: new Date().toISOString(),
     level,
-    service: "next-amber-api",
+    service: "nextai-api",
     event,
     ...serializedFields,
   });
@@ -613,7 +613,7 @@ export class EventFanoutBus {
 
       this.pubSocket = connectClient(() => {});
       this.subSocket = connectClient((sock) => {
-        sock.write(encodeRespCommand(["PSUBSCRIBE", "next-amber:run:*"]));
+        sock.write(encodeRespCommand(["PSUBSCRIBE", "nextai:run:*"]));
         let buf = "";
         sock.on("data", (chunk) => {
           buf += chunk.toString("utf8");
@@ -684,7 +684,7 @@ export class EventFanoutBus {
           channel,
           payload,
         });
-        this.pubSocket.write(encodeRespCommand(["PUBLISH", `next-amber:run:${channel}`, envelope]));
+        this.pubSocket.write(encodeRespCommand(["PUBLISH", `nextai:run:${channel}`, envelope]));
       } catch {
         // Keep local delivery intact
       }

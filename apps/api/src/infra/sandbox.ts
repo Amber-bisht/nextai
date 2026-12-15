@@ -550,8 +550,8 @@ export class LocalSandboxProvider implements SandboxProvider {
 
       for (const argv of [
         ["git", "init"],
-        ["git", "config", "user.email", "harness@next-amber.local"],
-        ["git", "config", "user.name", "next-amber"],
+        ["git", "config", "user.email", "harness@nextai.local"],
+        ["git", "config", "user.name", "nextai"],
       ]) {
         const res = await instance.execArgv(argv);
         if (res.exitCode !== 0) {

@@ -9,9 +9,9 @@ import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes } f
 export type CryptoPurpose = "session-cookie" | "session-data" | "run-secrets" | "data";
 
 const MIN_SECRET_LENGTH = 32;
-const HKDF_SALT = "next-amber/crypto/v2";
+const HKDF_SALT = "nextai/crypto/v2";
 const LEGACY_DEV_FALLBACK = "dev-only-insecure-secret-change-me";
-const INSECURE_DEV_SECRET = "next-amber-insecure-dev-secret-only-for-tests-and-local-dev";
+const INSECURE_DEV_SECRET = "nextai-insecure-dev-secret-only-for-tests-and-local-dev";
 
 const KNOWN_PLACEHOLDERS = new Set([
   "change-me-to-32-char-random-string",
@@ -66,7 +66,7 @@ function derivePurposeKey(purpose: string): Buffer {
   const cached = keyCache.get(cacheKey);
   if (cached) return cached;
   const key = Buffer.from(
-    hkdfSync("sha256", Buffer.from(secret, "utf8"), HKDF_SALT, `next-amber:${purpose}`, 32),
+    hkdfSync("sha256", Buffer.from(secret, "utf8"), HKDF_SALT, `nextai:${purpose}`, 32),
   );
   if (keyCache.size > 32) keyCache.clear();
   keyCache.set(cacheKey, key);

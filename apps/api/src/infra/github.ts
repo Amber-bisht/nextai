@@ -6,7 +6,7 @@ async function ghFetch<T>(token: string, path: string, init?: RequestInit): Prom
     headers: {
       Authorization: `Bearer ${token}`,
       Accept: "application/vnd.github+json",
-      "User-Agent": "next-amber",
+      "User-Agent": "nextai",
       "Content-Type": "application/json",
       ...init?.headers,
     },
@@ -170,7 +170,7 @@ export async function createRepoAndPush(params: {
     method: "POST",
     body: JSON.stringify({
       name: params.repoName,
-      description: params.description ?? "Generated with next-amber",
+      description: params.description ?? "Generated with nextai",
       private: params.isPrivate ?? true,
       auto_init: true,
     }),
@@ -182,7 +182,7 @@ export async function createRepoAndPush(params: {
     fullName: repo.full_name,
     branch,
     files: params.files,
-    commitMessage: params.commitMessage ?? "feat: initial verified Next.js app from next-amber",
+    commitMessage: params.commitMessage ?? "feat: initial verified Next.js app from nextai",
   });
 
   return { repoUrl: repo.html_url, fullName: repo.full_name };

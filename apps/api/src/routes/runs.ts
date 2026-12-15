@@ -2608,7 +2608,7 @@ runsRoute.post("/:id/publish", async (c) => {
   const repoName =
     parsed.data.repoName ||
     project?.githubRepoName ||
-    `${(entry.state.appSpec?.appName ?? "next-amber-app").replace(/[^A-Za-z0-9._-]+/g, "-")}-${id.slice(-4)}`;
+    `${(entry.state.appSpec?.appName ?? "nextai-app").replace(/[^A-Za-z0-9._-]+/g, "-")}-${id.slice(-4)}`;
   // New repositories are private unless the user asked for public (S4).
   const isPrivate = (parsed.data.visibility ?? project?.githubVisibility ?? "private") === "private";
 

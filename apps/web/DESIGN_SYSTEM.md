@@ -1,4 +1,4 @@
-# next-amber Studio Design System
+# nextai Studio Design System
 
 > **Scope:** Strictly for `apps/web` (the Studio UI). Never inject these tokens into `templates/nextjs-supabase-base`.
 

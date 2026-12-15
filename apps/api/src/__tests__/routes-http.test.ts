@@ -338,7 +338,7 @@ describe("auth", () => {
     const loc = new URL(res.headers.get("location")!);
     expect(loc.searchParams.get("auth_error")).toBe("google_unverified_email");
     expect(loc.searchParams.get("auth_message")).toContain("not verified");
-    expect(res.headers.get("set-cookie") ?? "").not.toContain("next_amber_session=");
+    expect(res.headers.get("set-cookie") ?? "").not.toContain("nextai_session=");
   });
 
   test("Google callback redirects with auth_error when saving the session fails", async () => {
@@ -367,6 +367,6 @@ describe("auth", () => {
     const res = await googleCallback({ id: "1", email: "ok@example.com", verified_email: true });
     expect(res.status).toBe(302);
     expect(res.headers.get("location")).toBe("http://localhost:3000/dashboard");
-    expect(res.headers.get("set-cookie") ?? "").toContain("next_amber_session=");
+    expect(res.headers.get("set-cookie") ?? "").toContain("nextai_session=");
   });
 });

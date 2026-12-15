@@ -254,7 +254,7 @@ authRoute.get("/github/callback", async (c) => {
     const userRes = await fetch("https://api.github.com/user", {
       headers: {
         Authorization: `Bearer ${accessToken}`,
-        "User-Agent": "next-amber",
+        "User-Agent": "nextai",
       },
       signal: AbortSignal.timeout(15_000),
     });

@@ -1,5 +1,5 @@
 {
-  "name": "next-amber",
+  "name": "nextai",
   "private": true,
   "workspaces": [
     "apps/api",

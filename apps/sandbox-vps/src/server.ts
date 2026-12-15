@@ -13,9 +13,9 @@ const previewDomain = process.env.PREVIEW_DOMAIN ?? "preview.localhost";
 
 const manager = new FirecrackerManager({
   firecrackerBin: process.env.FIRECRACKER_BIN ?? "/usr/local/bin/firecracker",
-  kernelPath: process.env.FIRECRACKER_KERNEL ?? "/var/lib/next-amber/vmlinux.bin",
-  baseRootfsPath: process.env.FIRECRACKER_ROOTFS ?? "/var/lib/next-amber/nextjs16-base.ext4",
-  stateDir: process.env.FIRECRACKER_STATE_DIR ?? "/var/lib/next-amber/vms",
+  kernelPath: process.env.FIRECRACKER_KERNEL ?? "/var/lib/nextai/vmlinux.bin",
+  baseRootfsPath: process.env.FIRECRACKER_ROOTFS ?? "/var/lib/nextai/nextjs16-base.ext4",
+  stateDir: process.env.FIRECRACKER_STATE_DIR ?? "/var/lib/nextai/vms",
   bridgeName: process.env.FIRECRACKER_BRIDGE ?? "fc-br0",
   guestAgentPort: Number(process.env.GUEST_AGENT_PORT ?? 9090),
   maxMemoryMib: MAX_VM_MEMORY_MIB,
@@ -94,7 +94,7 @@ app.use("/vms", async (c, next) => {
 app.get("/health", async (c) => {
   return c.json({
     ok: true,
-    service: "next-amber-sandbox-vps",
+    service: "nextai-sandbox-vps",
     maxMemoryMib: MAX_VM_MEMORY_MIB,
     activeVms: manager.listVms().length,
     playwrightReady: await playwrightRunner.isHealthy(),

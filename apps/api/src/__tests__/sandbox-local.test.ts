@@ -10,7 +10,7 @@ import {
   type SandboxInstance,
 } from "../infra/sandbox";
 
-const scratchBase = process.env.SANDBOX_TEST_SCRATCH ?? join(tmpdir(), "next-amber-sandbox-tests");
+const scratchBase = process.env.SANDBOX_TEST_SCRATCH ?? join(tmpdir(), "nextai-sandbox-tests");
 const root = join(scratchBase, `local-${process.pid}-${Date.now()}`);
 const templateDir = join(root, "template");
 const sandboxesRoot = join(root, "sandboxes");

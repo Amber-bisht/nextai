@@ -398,7 +398,7 @@ export default function DashboardPage() {
                 <Terminal className="w-4 h-4" />
               </div>
               <span className="font-semibold tracking-tight text-[#F5F3EF] text-base">
-                next-amber
+                nextai
               </span>
             </Link>
 
@@ -1041,7 +1041,7 @@ export default function DashboardPage() {
           </div>
 
           <p className="text-xs text-neutral-400 leading-relaxed">
-            next-amber deploys directly to <strong className="text-[#F5F3EF]">your</strong> GitHub
+            nextai deploys directly to <strong className="text-[#F5F3EF]">your</strong> GitHub
             and provisions Prisma + Postgres inside <strong className="text-[#F5F3EF]">your</strong>{" "}
             Supabase account. Secrets stay encrypted on the server.
           </p>

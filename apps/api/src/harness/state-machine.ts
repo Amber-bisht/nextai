@@ -1364,7 +1364,7 @@ export class HarnessRunner {
       const rebuild = await sandbox
         .execArgv(["./node_modules/.bin/next", "build"], {
           timeoutMs: 180_000,
-          env: { NEXT_AMBER_SKIP_BUILD_TYPECHECK: "1" },
+          env: { NEXTAI_SKIP_BUILD_TYPECHECK: "1" },
         })
         .catch(() => undefined);
       if (!rebuild || rebuild.exitCode !== 0) {
@@ -1497,7 +1497,7 @@ export class HarnessRunner {
     const { state, sandbox, tracker } = turn;
     const spec =
       state.appSpec ??
-      AppSpecSchema.parse({ appName: "next-amber-app", summary: turn.prompt, routes: DEFAULT_SPEC_ROUTES });
+      AppSpecSchema.parse({ appName: "nextai-app", summary: turn.prompt, routes: DEFAULT_SPEC_ROUTES });
     tracker.emit("GENERATE_CODE", `Applying small edit: "${turn.prompt.slice(0, 80)}"...`);
     await turn.beginMutation();
 
@@ -1730,7 +1730,7 @@ export class HarnessRunner {
 
     const activeSpec = finalizeSpec(
       AppSpecSchema.parse(
-        state.appSpec ?? { appName: "next-amber-app", summary: turn.prompt, routes: DEFAULT_SPEC_ROUTES },
+        state.appSpec ?? { appName: "nextai-app", summary: turn.prompt, routes: DEFAULT_SPEC_ROUTES },
       ),
     );
     state.appSpec = activeSpec;

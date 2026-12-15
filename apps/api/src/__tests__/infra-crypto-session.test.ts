@@ -238,7 +238,7 @@ describe("infra/session", () => {
       },
       "session-cookie",
     );
-    const res = await app.request("/me", { headers: { Cookie: `next_amber_session=${forged}` } });
+    const res = await app.request("/me", { headers: { Cookie: `nextai_session=${forged}` } });
     expect(((await res.json()) as { email: string | null }).email).toBeNull();
 
     // sid + fallbackData together is rejected as well.
@@ -250,7 +250,7 @@ describe("infra/session", () => {
       },
       "session-cookie",
     );
-    const res2 = await app.request("/me", { headers: { Cookie: `next_amber_session=${mixed}` } });
+    const res2 = await app.request("/me", { headers: { Cookie: `nextai_session=${mixed}` } });
     expect(((await res2.json()) as { email: string | null }).email).toBeNull();
     expect(fake.calls.findUnique).toBe(0);
   });

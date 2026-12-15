@@ -31,8 +31,8 @@ interface OAuthStatePayload {
   returnTo?: string;
 }
 
-const COOKIE_NAME = "next_amber_session";
-const OAUTH_STATE_COOKIE = "next_amber_oauth_state";
+const COOKIE_NAME = "nextai_session";
+const OAUTH_STATE_COOKIE = "nextai_oauth_state";
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7;
 
 function getCookieSecurity(): { sameSite: "Lax" | "None"; secure: boolean } {

@@ -1048,7 +1048,7 @@ export class MultiModelRouter {
     };
     if (target.provider === "openrouter") {
       headers["HTTP-Referer"] = process.env.WEB_ORIGIN ?? "http://localhost:3000";
-      headers["X-Title"] = "next-amber";
+      headers["X-Title"] = "nextai";
     }
 
     const wantStream = Boolean(ctx.onToken);

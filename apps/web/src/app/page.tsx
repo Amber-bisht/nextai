@@ -23,7 +23,7 @@ export default function LandingPage() {
         <div className="flex items-center gap-2.5">
           <Terminal className="w-5 h-5 text-[#FFC900]" />
           <span className="font-semibold tracking-tight text-lg text-[#F5F3EF]">
-            next-amber
+            nextai
           </span>
         </div>
 

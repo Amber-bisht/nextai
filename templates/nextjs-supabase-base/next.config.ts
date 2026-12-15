@@ -8,7 +8,7 @@ const nextConfig: NextConfig = {
   // build does not type-check a second time. A plain `npm run build` (e.g. on
   // Vercel) still type-checks.
   typescript: {
-    ignoreBuildErrors: process.env.NEXT_AMBER_SKIP_BUILD_TYPECHECK === "1",
+    ignoreBuildErrors: process.env.NEXTAI_SKIP_BUILD_TYPECHECK === "1",
   },
   images: {
     // Only Supabase Storage is allowed for next/image. Use a plain <img>

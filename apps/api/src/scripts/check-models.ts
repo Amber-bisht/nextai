@@ -96,7 +96,7 @@ async function probeModel(provider: ProviderId, model: string): Promise<ProbeRes
   };
   if (provider === "openrouter") {
     headers["HTTP-Referer"] = process.env.WEB_ORIGIN ?? "http://localhost:3000";
-    headers["X-Title"] = "next-amber-model-check";
+    headers["X-Title"] = "nextai-model-check";
   }
 
   const start = Date.now();

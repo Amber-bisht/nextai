@@ -236,7 +236,7 @@ export default function WorkspacePage() {
       setExportRepoName(
         proj.githubRepoName ||
           proj.name.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-|-$/g, "") ||
-          "next-amber-app",
+          "nextai-app",
       );
       if (proj.design) setClarifyDesign((prev) => ({ ...prev, ...proj.design }));
     });

@@ -24,7 +24,7 @@ export default function GlobalError({
           fontFamily: "system-ui, sans-serif",
         }}
       >
-        <title>next-amber — error</title>
+        <title>nextai — error</title>
         <div
           role="alert"
           style={{

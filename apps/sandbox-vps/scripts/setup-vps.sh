@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Setup script for ONE remote Ubuntu 24.04 KVM VPS hosting:
 # - Firecracker microVMs (<= 2048 MiB RAM each)
-# - the next-amber VPS agent (Bun) and 1 pooled Playwright/Chromium verifier
+# - the nextai VPS agent (Bun) and 1 pooled Playwright/Chromium verifier
 #
 # It does NOT download a guest kernel or build the guest rootfs. The operator supplies:
 # - the kernel at $DATA_DIR/vmlinux.bin (FIRECRACKER_KERNEL), e.g. a Firecracker CI kernel
@@ -28,7 +28,7 @@ esac
 
 FC_VERSION="v1.10.1"
 BUN_VERSION="1.3.11"
-DATA_DIR="/var/lib/next-amber"
+DATA_DIR="/var/lib/nextai"
 VM_SUBNET="172.22.0.0/16"
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
@@ -68,7 +68,7 @@ bunx playwright install chromium
 bunx playwright install-deps chromium
 
 echo "[5/5] IP forwarding, NAT and base firewall rules (persisted across reboots)..."
-cat > /etc/sysctl.d/99-next-amber.conf <<'SYSCTL'
+cat > /etc/sysctl.d/99-nextai.conf <<'SYSCTL'
 net.ipv4.ip_forward = 1
 SYSCTL
 sysctl --system >/dev/null

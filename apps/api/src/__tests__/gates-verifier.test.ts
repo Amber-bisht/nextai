@@ -69,7 +69,7 @@ describe("Gate 1 tooling (EF1)", () => {
       "./node_modules/.bin/tsc --noEmit --pretty false",
       "./node_modules/.bin/next build",
     ]);
-    expect(calls.exec[1]!.env).toEqual({ NEXT_AMBER_SKIP_BUILD_TYPECHECK: "1" });
+    expect(calls.exec[1]!.env).toEqual({ NEXTAI_SKIP_BUILD_TYPECHECK: "1" });
   });
 
   test("falls back to npx when the binary is missing", async () => {

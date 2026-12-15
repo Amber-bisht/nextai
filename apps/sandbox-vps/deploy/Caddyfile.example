@@ -1,4 +1,4 @@
-# Example Caddy config for the next-amber VPS agent.
+# Example Caddy config for the nextai VPS agent.
 #
 # Caddy terminates TLS for:
 #   - the agent API host (FIRECRACKER_VPS_URL on the API side), e.g. https://vps.example.com

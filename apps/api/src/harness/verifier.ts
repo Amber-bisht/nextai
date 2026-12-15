@@ -46,7 +46,7 @@ export interface VerifyOptions {
 const SCRIPT_SRC_RE = /<script[^>]+src=["']([^"']*\/_next\/static\/[^"']+)["']/gi;
 
 /** Survives API restarts; `node_modules/` is git-ignored in the template, so it never shows up in diffs. */
-export const PRISMA_MARKER_PATH = "node_modules/.cache/next-amber/prisma-schema.sha256";
+export const PRISMA_MARKER_PATH = "node_modules/.cache/nextai/prisma-schema.sha256";
 const SCHEMA_PATH = "prisma/schema.prisma";
 const ROUTE_CONCURRENCY = 4;
 const MAX_TSC_FAILURES = 200;
@@ -431,7 +431,7 @@ async function runGates(
   const buildRes = await runTool(sandbox, "GATE_1_STATIC", "next", ["build"], {
     timeoutMs: 120_000,
     signal: opts.signal,
-    env: { NEXT_AMBER_SKIP_BUILD_TYPECHECK: "1" },
+    env: { NEXTAI_SKIP_BUILD_TYPECHECK: "1" },
   });
   if (buildRes.exitCode !== 0) {
     return staticFailure(start, "build", "next build failed:", buildRes);

@@ -8,11 +8,11 @@ Runs on **one KVM-enabled Linux VPS** (`/dev/kvm`):
 
 ## Setup
 
-`scripts/setup-vps.sh` (run as root) installs a pinned, checksum-verified Bun and Firecracker (+ jailer), Playwright Chromium, enables IP forwarding and installs the base firewall rules, and persists both across reboots (`/etc/sysctl.d/99-next-amber.conf`, `netfilter-persistent`).
+`scripts/setup-vps.sh` (run as root) installs a pinned, checksum-verified Bun and Firecracker (+ jailer), Playwright Chromium, enables IP forwarding and installs the base firewall rules, and persists both across reboots (`/etc/sysctl.d/99-nextai.conf`, `netfilter-persistent`).
 
 It does **not** provide the guest kernel or rootfs. The operator supplies:
-- `FIRECRACKER_KERNEL` (default `/var/lib/next-amber/vmlinux.bin`): a Firecracker-compatible uncompressed kernel; verify its checksum yourself.
-- `FIRECRACKER_ROOTFS` (default `/var/lib/next-amber/nextjs16-base.ext4`): ext4 image with the template (`templates/nextjs-supabase-base`, dependencies installed from its `package.json`) at `/workspace`, Bun, git, and `guest/guest-agent.ts` (with `hono`) started at boot on port `9090` with `ENSURE_VM_DNS=1`.
+- `FIRECRACKER_KERNEL` (default `/var/lib/nextai/vmlinux.bin`): a Firecracker-compatible uncompressed kernel; verify its checksum yourself.
+- `FIRECRACKER_ROOTFS` (default `/var/lib/nextai/nextjs16-base.ext4`): ext4 image with the template (`templates/nextjs-supabase-base`, dependencies installed from its `package.json`) at `/workspace`, Bun, git, and `guest/guest-agent.ts` (with `hono`) started at boot on port `9090` with `ENSURE_VM_DNS=1`.
 
 ## Environment variables
 
@@ -31,9 +31,9 @@ VPS_TLS_KEY_FILE=               # PEM private key
 
 # Firecracker
 FIRECRACKER_BIN=/usr/local/bin/firecracker
-FIRECRACKER_KERNEL=/var/lib/next-amber/vmlinux.bin
-FIRECRACKER_ROOTFS=/var/lib/next-amber/nextjs16-base.ext4
-FIRECRACKER_STATE_DIR=/var/lib/next-amber/vms
+FIRECRACKER_KERNEL=/var/lib/nextai/vmlinux.bin
+FIRECRACKER_ROOTFS=/var/lib/nextai/nextjs16-base.ext4
+FIRECRACKER_STATE_DIR=/var/lib/nextai/vms
 GUEST_AGENT_PORT=9090
 
 # Optional jailer (disabled unless FIRECRACKER_JAILER_BIN is set; NOT yet verified on a real host)

@@ -1,4 +1,4 @@
-# next-amber
+# nextai
 
 **Harness-Based Self-Healing Full-Stack Next.js Builder** with **BYOA (Bring Your Own Account)** GitHub + Supabase OAuth and 1-Click Vercel Deployment.
 
@@ -9,7 +9,7 @@
 - **Multi-Model Router:** Unified OpenAI-compatible client routing across **OpenRouter**, **NVIDIA NIM**, and **Groq** (`triage` log compaction).
 - **Guardrails & Two-Gate Verification:**
   - **Gate 0.5 (<50ms):** Path-traversal guard, pinned framework protection, anti-legacy scanner (`pages/`, `next/router`, `@supabase/auth-helpers-nextjs`), and client-secret leak scanner.
-  - **Gate 1 (Static):** `prisma validate`/`generate` (skipped when the schema is unchanged), `tsc --noEmit`, then `next build` with `NEXT_AMBER_SKIP_BUILD_TYPECHECK=1` so the build does not type-check a second time (a plain `npm run build` of a generated app, e.g. on Vercel, still type-checks).
+  - **Gate 1 (Static):** `prisma validate`/`generate` (skipped when the schema is unchanged), `tsc --noEmit`, then `next build` with `NEXTAI_SKIP_BUILD_TYPECHECK=1` so the build does not type-check a second time (a plain `npm run build` of a generated app, e.g. on Vercel, still type-checks).
   - **Gate 2 (Runtime):** Live server `/api/health`, route HTML, and `/_next/static/**` chunk verification (`scripts-dead` detection).
 - **App template (`templates/nextjs-supabase-base`):** every generated app starts from this Next.js 16 + Prisma 7 + Supabase SSR template; its `AGENTS.md` is injected into every model prompt.
 - **Firecracker VPS agent (`apps/sandbox-vps`):** optional remote sandbox provider (microVMs + one Playwright runner).

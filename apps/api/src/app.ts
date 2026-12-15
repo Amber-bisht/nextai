@@ -92,7 +92,7 @@ export function createApp(): { app: Hono; resetRateLimits: () => void } {
     }
     return c.json({
       ok: true,
-      service: "next-amber-api",
+      service: "nextai-api",
       database: dbOk ? "postgresql" : "unconfigured_or_error",
       sandboxProvider: process.env.SANDBOX_PROVIDER ?? "local",
       timestamp: new Date().toISOString(),

@@ -435,7 +435,7 @@ export const ExportGithubDialog = memo(function ExportGithubDialog({
         {!githubConnected ? (
           <div className="space-y-4 text-xs">
             <p className="text-neutral-300 leading-relaxed">
-              Connect your GitHub account so next-amber can create the repository in{" "}
+              Connect your GitHub account so nextai can create the repository in{" "}
               <strong className="text-white">your</strong> GitHub and push clean code without
               secrets (only <code className="text-[#FFC900]">.env.example</code>).
             </p>
