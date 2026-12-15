@@ -8,6 +8,7 @@ import {
   assertSafePath,
   detectUiPolicyFromContext,
   isPurpleHexColor,
+  normalizePrismaSchema,
   redactConnectionSecrets,
   sanitizeAssetFilename,
   scanAntiLegacyAndSecrets,
@@ -305,5 +306,43 @@ export async function GET() {
     expect(manifest).toContain("NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY");
     expect(manifest).toContain("UNCONFIGURED");
     expect(manifest).toContain("STRIPE_SECRET_KEY (secret, required)");
+  });
+
+  test("normalizePrismaSchema expands single-line generator/datasource blocks and strips url = env(...)", () => {
+    const singleLine = [
+      'generator client { provider = "prisma-client" output = "../src/generated/prisma" }',
+      'datasource db { provider = "postgresql" url = env("DATABASE_URL") }',
+      "model Product {",
+      "  id String @id @default(uuid())",
+      "}",
+    ].join("\n");
+
+    const normalized = normalizePrismaSchema(singleLine);
+    expect(normalized).toBe(
+      [
+        "generator client {",
+        '  provider = "prisma-client"',
+        '  output = "../src/generated/prisma"',
+        "}",
+        "datasource db {",
+        '  provider = "postgresql"',
+        "}",
+        "model Product {",
+        "  id String @id @default(uuid())",
+        "}",
+      ].join("\n"),
+    );
+
+    const alreadyMultiLine = [
+      "generator client {",
+      '  provider = "prisma-client"',
+      '  output   = "../src/generated/prisma"',
+      "}",
+      "",
+      "datasource db {",
+      '  provider = "postgresql"',
+      "}",
+    ].join("\n");
+    expect(normalizePrismaSchema(alreadyMultiLine)).toBe(alreadyMultiLine);
   });
 });

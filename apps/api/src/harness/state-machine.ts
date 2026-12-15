@@ -16,6 +16,7 @@ import {
   analyzeSqlSafety,
   detectDestructiveIntent,
   detectUiPolicyFromContext,
+  normalizePrismaSchema,
   redactConnectionSecrets,
   sanitizeAssetFilename,
   sanitizeEnvVars,
@@ -360,7 +361,7 @@ export class HarnessRunner {
     }
 
     let schemaChanged = false;
-    const plannedSchema = appSpec.prismaSchema.trim();
+    const plannedSchema = normalizePrismaSchema(appSpec.prismaSchema).trim();
     if (plannedSchema) {
       const currentSchema = (await sandbox.readFile("prisma/schema.prisma").catch(() => "")).trim();
       schemaChanged = currentSchema !== plannedSchema;

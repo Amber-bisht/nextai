@@ -4,6 +4,7 @@ import type { SandboxInstance } from "../infra/sandbox";
 import {
   assertSafePackage,
   autoFixUiPolicy,
+  normalizePrismaSchema,
   scanAntiLegacyAndSecrets,
   validateSourceWriteLayout,
   type GuardViolation,
@@ -105,23 +106,35 @@ async function prepareGuardedWrite(
   }
 
   const fixed = autoFixUiPolicy(relPath, content, uiPolicy);
+  let normalizedContent = fixed.content;
+  let schemaFixed = false;
+  if (relPath === "prisma/schema.prisma") {
+    const schemaNormalized = normalizePrismaSchema(normalizedContent);
+    if (schemaNormalized !== normalizedContent) {
+      normalizedContent = schemaNormalized;
+      schemaFixed = true;
+    }
+  }
 
-  const lucideError = await checkLucideImports(sandbox, relPath, fixed.content);
+  const lucideError = await checkLucideImports(sandbox, relPath, normalizedContent);
   if (lucideError) {
     return { ok: false, error: `Error: ${lucideError}\nNothing was written to ${relPath}.` };
   }
 
-  const remaining = scanAntiLegacyAndSecrets([{ path: relPath, content: fixed.content }], uiPolicy ?? {}).filter(
+  const remaining = scanAntiLegacyAndSecrets([{ path: relPath, content: normalizedContent }], uiPolicy ?? {}).filter(
     (v) => !LAYOUT_RULES.has(v.rule),
   );
   const trailer: string[] = [];
   if (fixed.fixes.length > 0) {
     trailer.push(`Note: auto-fixed UI policy in ${relPath}: ${fixed.fixes.join("; ")}.`);
   }
+  if (schemaFixed) {
+    trailer.push(`Note: auto-formatted single-line generator/datasource block in ${relPath} to multi-line Prisma 7 format.`);
+  }
   if (remaining.length > 0) {
     trailer.push(`Warning: Gate 0.5 will fail until fixed:\n${formatViolations(remaining)}`);
   }
-  return { ok: true, content: fixed.content, trailer };
+  return { ok: true, content: normalizedContent, trailer };
 }
 
 type EditResult =

@@ -169,7 +169,7 @@ function PromptInputTextarea({
       onChange={handleChange}
       onKeyDown={handleKeyDown}
       className={cn(
-        "text-primary min-h-[44px] w-full resize-none border-none bg-transparent shadow-none outline-none focus-visible:ring-0 focus-visible:ring-offset-0",
+        "text-foreground !min-h-[38px] w-full resize-none !border-0 !bg-transparent dark:!bg-transparent disabled:!bg-transparent dark:disabled:!bg-transparent !shadow-none outline-none focus-visible:!ring-0 focus-visible:!ring-offset-0",
         className
       )}
       rows={1}

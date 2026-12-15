@@ -154,4 +154,34 @@ describe("buildErrorLines", () => {
     expect(out[out.length - 1]).toBe("last error");
     expect(joined).toMatch(/\.\.\. \(\d+ more lines\) \.\.\./);
   });
+
+  test("compacts Prisma schema validation failures locally with Prisma 7 block/url hints", async () => {
+    const verification: VerificationResult = {
+      passed: false,
+      failedGate: "GATE_1_STATIC",
+      durationMs: 42,
+      failures: [
+        {
+          gate: "GATE_1_STATIC",
+          kind: "prisma",
+          file: "prisma/schema.prisma",
+          message:
+            "Error code: P1012\nerror: Error validating: This line is not a valid definition within a datasource.",
+        },
+      ],
+      logs: [
+        "prisma validate failed:",
+        "Error: Prisma schema validation - (validate wasm)",
+        "Error code: P1012",
+        "error: Error validating: This line is not a valid definition within a datasource.",
+        " --> prisma/schema.prisma:4",
+      ].join("\n"),
+    };
+
+    const res = await compactVerificationError(throwingRouter, 1, verification);
+    expect(res.usage).toBeUndefined();
+    expect(res.compacted.targetFiles).toEqual(["prisma/schema.prisma"]);
+    expect(res.compacted.minimalFixHint).toContain("on its own line");
+    expect(res.compacted.minimalFixHint).toContain("url = env");
+  });
 });

@@ -8,9 +8,10 @@ import {
   FileDiff,
   GitBranch,
   History,
+  Loader2,
   RefreshCw,
   RotateCcw,
-  Sparkles,
+  Terminal,
 } from "lucide-react";
 import { DiffPatchView, DiffFileListItem, DiffModeToggle, type DiffViewMode, WORKSPACE_DIFF_TONES } from "@/components/DiffPatchView";
 import { FileTypeIcon } from "@/components/workspace/FileTypeIcon";
@@ -211,6 +212,19 @@ export const LiveTokenStreamContainer = memo(function LiveTokenStreamContainer({
   );
 });
 
+const STREAM_ROLE_LABELS: Record<string, string> = {
+  planner: "Architect plan",
+  coder: "Code generation",
+  fixer: "Repair assistant",
+  triage: "Build diagnostics",
+};
+
+const CONCAT_TOOL_CALL_RE = /\}(?=(?:readFile|writeFile|applyPatch|deleteFile|listFiles|grep|runTypecheck|installPackage|listDocs)\()/g;
+
+function formatStreamPreview(text: string): string {
+  return text.replace(CONCAT_TOOL_CALL_RE, "}\n");
+}
+
 export function LiveTokenStreamCard({
   streamText,
   streamRole,
@@ -234,17 +248,21 @@ export function LiveTokenStreamCard({
 
   if (!isBuilding && !streamText) return null;
 
+  const formattedStream = streamText ? formatStreamPreview(streamText) : "";
+  const title = STREAM_ROLE_LABELS[streamRole] ?? (streamRole ? `${streamRole} stream` : "Live stream");
+
   return (
     <div className="rounded-lg border border-[#2D2D30] bg-[#141414] overflow-hidden font-sans">
       <div className="px-2.5 py-1.5 bg-[#1F1F1F] border-b border-[#252526] flex items-center justify-between gap-2">
         <div className="flex items-center gap-1.5 min-w-0">
-          <Sparkles className="w-3 h-3 text-primary shrink-0" />
-          <span className="text-[11px] font-medium text-[#F5F3EF] truncate">
-            {streamRole ? `${streamRole} output` : "Live output"}
-          </span>
-          {isBuilding && (
-            <span className="inline-block w-1.5 h-1.5 rounded-full bg-primary animate-pulse shrink-0" />
+          {isBuilding ? (
+            <Loader2 className="w-3 h-3 animate-spin text-[#FFC900] shrink-0" />
+          ) : (
+            <Terminal className="w-3 h-3 text-[#858585] shrink-0" />
           )}
+          <span className="text-[11px] font-medium text-[#F5F3EF] truncate">
+            {title}
+          </span>
         </div>
         {streamText && (
           <Button
@@ -263,7 +281,7 @@ export function LiveTokenStreamCard({
         aria-live="off"
         className="px-3 py-2.5 max-h-24 overflow-y-auto overflow-x-hidden no-scrollbar whitespace-pre-wrap [overflow-wrap:anywhere] font-mono text-[11px] leading-[17px] text-[#CCCCCC]"
       >
-        {streamText || `Waiting for response...`}
+        {formattedStream || "Waiting for response..."}
       </pre>
     </div>
   );

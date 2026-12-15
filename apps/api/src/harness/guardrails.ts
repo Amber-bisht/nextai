@@ -1491,3 +1491,56 @@ export function scanAntiLegacyAndSecrets(
 
   return violations;
 }
+
+const PRISMA_BLOCK_HEADER_RE = /^([ \t]*(?:generator|datasource)\s+[A-Za-z_]\w*\s*\{)([^\n]+)$/;
+const PRISMA_ASSIGNMENT_RE = /([A-Za-z_]\w*)\s*=\s*(?:"[^"]*"|'[^']*'|\[[^\]]*\]|[^ \t\}]+)/g;
+
+/**
+ * Prisma 7's WASM schema parser rejects single-line `generator` / `datasource` blocks (`P1012`)
+ * and rejects `url = env(...)` inside `schema.prisma` (`prisma.config.ts` provides the URL).
+ * Expands any single-line `generator`/`datasource` declarations onto separate indented lines.
+ */
+export function normalizePrismaSchema(raw: string): string {
+  if (!raw.trim()) return raw;
+  const lines = raw.split(/\r?\n/);
+  const out: string[] = [];
+
+  for (const line of lines) {
+    const m = PRISMA_BLOCK_HEADER_RE.exec(line);
+    if (!m) {
+      out.push(line);
+      continue;
+    }
+
+    const prefix = m[1]!;
+    let tail = m[2]!.trim();
+    const isDatasource = /^\s*datasource\b/.test(prefix);
+    const closedOnSameLine = tail.endsWith("}");
+    if (closedOnSameLine) {
+      tail = tail.slice(0, -1).trim();
+    }
+
+    const assignments: string[] = [];
+    for (const am of tail.matchAll(PRISMA_ASSIGNMENT_RE)) {
+      const prop = am[0]!.trim();
+      const key = am[1]!;
+      if (isDatasource && key === "url") continue;
+      assignments.push(prop);
+    }
+
+    if (assignments.length === 0 && !closedOnSameLine) {
+      out.push(line);
+      continue;
+    }
+
+    out.push(prefix.trimStart());
+    for (const prop of assignments) {
+      out.push(`  ${prop}`);
+    }
+    if (closedOnSameLine) {
+      out.push("}");
+    }
+  }
+
+  return out.join("\n");
+}

@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { gateRank } from "../harness/repair-loop";
 import type { ChatMessage } from "../harness/router";
 import { compactLoopHistory, HarnessRunner } from "../harness/state-machine";
 import {
@@ -341,5 +342,27 @@ describe("telemetry, streaming and credit cap", () => {
       else process.env.DAILY_CREDIT_CAP = prevCap;
       resetCreditStateForTests();
     }
+  });
+
+  test("gateRank treats prisma -> tsc -> build -> runtime transitions as forward progress", () => {
+    const prismaRank = gateRank({
+      failedGate: "GATE_1_STATIC",
+      failures: [{ gate: "GATE_1_STATIC", kind: "prisma", message: "P1012" }],
+    });
+    const tscRank = gateRank({
+      failedGate: "GATE_1_STATIC",
+      failures: [{ gate: "GATE_1_STATIC", kind: "tsc", message: "TS2304" }],
+    });
+    const buildRank = gateRank({
+      failedGate: "GATE_1_STATIC",
+      failures: [{ gate: "GATE_1_STATIC", kind: "build", message: "Failed to compile" }],
+    });
+    const runtimeRank = gateRank({
+      failedGate: "GATE_2_RUNTIME",
+      failures: [{ gate: "GATE_2_RUNTIME", kind: "route", message: "500" }],
+    });
+    expect(prismaRank).toBeLessThan(tscRank);
+    expect(tscRank).toBeLessThan(buildRank);
+    expect(buildRank).toBeLessThan(runtimeRank);
   });
 });

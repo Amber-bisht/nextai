@@ -71,9 +71,21 @@ interface CheckpointResult {
   errorCount: number;
 }
 
-function gateRank(gate: VerificationResult["failedGate"]): number {
-  if (gate === "GATE_2_RUNTIME") return 2;
-  if (gate === "GATE_1_STATIC") return 1;
+/**
+ * Numeric progress score across gates and sequential GATE_1_STATIC sub-stages.
+ * Advancing from Prisma validation (10) -> TypeScript check (11) -> Next build (12) -> Runtime (20)
+ * is strictly progress even if downstream `tsc` finds more errors than the 1 Prisma failure.
+ */
+export function gateRank(verification: Pick<VerificationResult, "failedGate" | "failures">): number {
+  const gate = verification.failedGate;
+  if (gate === "GATE_2_RUNTIME") return 20;
+  if (gate === "GATE_1_STATIC") {
+    const kinds = new Set((verification.failures ?? []).map((f) => f.kind));
+    if (kinds.has("prisma")) return 10;
+    if (kinds.has("tsc")) return 11;
+    if (kinds.has("build")) return 12;
+    return 10;
+  }
   return 0;
 }
 
@@ -207,7 +219,7 @@ export async function runVerifyAndRepairLoop(p: RepairLoopParams): Promise<Repai
     if (!compacted) {
       compacted = await compact(verification, repairAttempts + 1);
       state.attempts.push(compacted);
-      const rank = gateRank(compacted.failedGate);
+      const rank = gateRank(verification);
       const errorCount = compacted.errorCount;
       const isProgress =
         !best || rank > best.rank || (rank === best.rank && errorCount <= best.errorCount);

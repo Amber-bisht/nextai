@@ -195,7 +195,17 @@ export function buildPlannerArchitectureContract(
     ? `Database mode: a Supabase project / DATABASE_URL is attached.
 - Frontend ('use client'): ONLY Supabase Auth, Storage uploads, and fetch('/api/*'). NEVER call supabase.from() or Prisma on the client.
 - Backend (/api/* Route Handlers, Server Components, Server Actions): Verify auth with supabase.auth.getUser() (if auth enabled), then query Postgres via Prisma 7 (getPrisma()).
-- prismaSchema: complete valid Prisma 7 schema starting with generator client { provider = "prisma-client" output = "../src/generated/prisma" } and datasource db { provider = "postgresql" } WITHOUT url = env(...) when dbTables > 0, else "".`
+- prismaSchema: complete valid Prisma 7 schema when dbTables > 0 (else ""). Every property inside \`generator\` and \`datasource\` (and its closing \`}\`) MUST be on its own line (Prisma 7 rejects single-line blocks with P1012), and NEVER put \`url = env(...)\` inside \`datasource db\` (it lives in prisma.config.ts):
+\`\`\`prisma
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+\`\`\``
     : `Database mode: Skip-DB. NO DATABASE_URL or Supabase project is attached. Set dbTables: [], prismaSchema: "", storageBuckets: [], sqlMigration: "" and avoid requiring Prisma or Supabase Auth credentials at runtime.`;
 
   return `You are a Next.js 16 App Router + TypeScript + Tailwind v4 architect.

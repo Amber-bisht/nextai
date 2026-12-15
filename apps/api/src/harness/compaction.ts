@@ -227,9 +227,34 @@ function compactFromGuard(
   };
 }
 
+function compactFromPrisma(
+  safeLogs: string,
+): Pick<CompactedAttempt, "rootCauseSummary" | "targetFiles" | "minimalFixHint"> {
+  const errorLines = safeLogs
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => /^error\b|P10\d\d|Validation Error/i.test(l));
+  const summary =
+    errorLines.slice(0, 3).join(" | ") ||
+    safeLogs.split(/\r?\n/).slice(0, 6).join(" ");
+  const hasBlockSyntaxHint =
+    /P1012|within a (?:datasource|generator)|Argument .* is missing/i.test(safeLogs);
+  return {
+    rootCauseSummary: redactConnectionSecrets(`Prisma schema check failed: ${summary.slice(0, 450)}`),
+    targetFiles: ["prisma/schema.prisma"],
+    minimalFixHint: [
+      "Read prisma/schema.prisma first.",
+      hasBlockSyntaxHint
+        ? "Prisma 7 rejects single-line generator/datasource blocks (P1012): put every property (provider, output) and closing '}' on its own line."
+        : "Fix the reported schema syntax or relation error in prisma/schema.prisma.",
+      "NEVER put `url = env(...)` inside `datasource db` in schema.prisma — Prisma 7 configures the database URL in `prisma.config.ts`.",
+    ].join(" "),
+  };
+}
+
 /**
  * Turns a failed verification into a compact record for the fixer.
- * Gate 0.5 failures, parsed `tsc` errors and infrastructure failures are
+ * Gate 0.5 failures, Prisma schema errors, parsed `tsc` errors and infrastructure failures are
  * compacted locally (no model call, no `usage`); anything else is triaged by
  * the `triage` model from the head and tail of the log.
  */
@@ -260,6 +285,13 @@ export async function compactVerificationError(
 
   if (failedGate === "GATE_0_GUARD") {
     return { compacted: { ...base, ...compactFromGuard(result, safeLogs) } };
+  }
+
+  const isPrismaFailure =
+    Boolean(result.failures?.some((f) => f.kind === "prisma")) ||
+    /prisma validate failed:|prisma generate failed:|Prisma schema validation/i.test(safeLogs);
+  if (failedGate === "GATE_1_STATIC" && isPrismaFailure) {
+    return { compacted: { ...base, ...compactFromPrisma(safeLogs) } };
   }
 
   const tscErrors = parseTscErrors(safeLogs);
