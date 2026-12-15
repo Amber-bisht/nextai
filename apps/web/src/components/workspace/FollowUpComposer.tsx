@@ -1,42 +1,35 @@
 "use client";
 
 import { memo, useState } from "react";
-import { Loader2, MessageSquareText, Send, X } from "lucide-react";
+import { ArrowUp, Loader2, Square } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
-import { ScrollArea } from "@/components/ui/scroll-area";
-import type { ConversationTurnRecord } from "@/components/WorkspacePhase4Panels";
+import {
+  PromptInput,
+  PromptInputAction,
+  PromptInputActions,
+  PromptInputTextarea,
+} from "@/components/ui/prompt-input";
 import { MIN_FOLLOW_UP_PROMPT_CHARS } from "@/lib/types";
-
-/** Newest "ask" turn that carries an answer, if any. */
-export function latestAskAnswer(turns: ConversationTurnRecord[] | undefined): ConversationTurnRecord | null {
-  if (!turns) return null;
-  for (let i = turns.length - 1; i >= 0; i--) {
-    const t = turns[i]!;
-    if (t.mode === "ask" && t.answer) return t;
-  }
-  return null;
-}
 
 export const FollowUpComposer = memo(function FollowUpComposer({
   canFollowUp,
+  isActiveBuild,
   iterating,
   defaultReviewPlan,
-  askTurn,
   onSubmit,
+  onCancel,
 }: {
   canFollowUp: boolean;
+  isActiveBuild: boolean;
   iterating: boolean;
   /** The run's own setting; the toggle starts here for every turn. */
   defaultReviewPlan: boolean;
-  askTurn: ConversationTurnRecord | null;
   /** Resolves true when the request was accepted (the input is then cleared). */
   onSubmit: (prompt: string, requirePlanApproval: boolean) => Promise<boolean>;
+  onCancel?: () => void;
 }) {
   const [prompt, setPrompt] = useState("");
   const [reviewOverride, setReviewOverride] = useState<boolean | null>(null);
-  const [dismissedAskId, setDismissedAskId] = useState<string | null>(null);
   const reviewPlan = reviewOverride ?? defaultReviewPlan;
   const trimmed = prompt.trim();
   const tooShort = trimmed.length > 0 && trimmed.length < MIN_FOLLOW_UP_PROMPT_CHARS;
@@ -51,58 +44,45 @@ export const FollowUpComposer = memo(function FollowUpComposer({
     }
   }
 
-  const showAsk = askTurn && askTurn.id !== dismissedAskId;
-
   return (
-    <div className="border-t border-border">
-      {showAsk && (
-        <Card size="sm" className="mx-3 mt-3 bg-card text-xs">
-          <CardHeader className="pb-1">
-            <div className="flex items-start justify-between gap-2">
-              <CardTitle className="flex items-center gap-1.5 text-[11px] font-medium text-primary">
-                <MessageSquareText className="w-3.5 h-3.5" />
-                Answer
-              </CardTitle>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-xs"
-                onClick={() => setDismissedAskId(askTurn.id)}
-                aria-label="Dismiss answer"
-              >
-                <X className="w-3.5 h-3.5" />
-              </Button>
-            </div>
-          </CardHeader>
-          <CardContent className="space-y-1.5">
-            <p className="text-[11px] text-muted-foreground line-clamp-2">{askTurn.prompt}</p>
-            <ScrollArea className="max-h-48">
-              <p className="text-neutral-200 whitespace-pre-wrap leading-relaxed pr-2">
-                {askTurn.answer}
-              </p>
-            </ScrollArea>
-          </CardContent>
-        </Card>
-      )}
-
-      <form
-        onSubmit={(e) => {
-          e.preventDefault();
+    <div className="border-t border-border p-3 bg-background space-y-1.5">
+      <PromptInput
+        value={prompt}
+        onValueChange={setPrompt}
+        isLoading={iterating || isActiveBuild}
+        maxHeight={160}
+        disabled={!canFollowUp && !isActiveBuild}
+        onSubmit={() => {
           void submit();
         }}
-        className="p-3 space-y-1.5"
+        className="rounded-2xl border-border bg-card px-2.5 py-2 shadow-none focus-within:border-primary/50 transition"
       >
-        <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
-          <span>Ask a question or request a change</span>
+        <PromptInputTextarea
+          disabled={!canFollowUp || iterating}
+          aria-label="Follow-up request"
+          aria-describedby={tooShort ? "follow-up-hint" : undefined}
+          placeholder={
+            canFollowUp
+              ? "Ask a question, request a feature, or tweak the UI..."
+              : isActiveBuild
+                ? "Building your app..."
+                : "Complete the step above to continue..."
+          }
+          className="text-foreground placeholder:text-muted-foreground text-xs leading-relaxed min-h-[38px] px-1.5 py-1"
+          onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing) e.stopPropagation();
+          }}
+        />
+        <PromptInputActions className="justify-between pt-1.5 px-1">
           <button
             type="button"
             disabled={!canFollowUp || iterating}
             onClick={() => setReviewOverride(!reviewPlan)}
             aria-pressed={reviewPlan}
-            className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border text-[11px] transition shrink-0 disabled:opacity-50 ${
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] transition shrink-0 disabled:opacity-45 ${
               reviewPlan
                 ? "border-primary/40 bg-primary/10 text-primary"
-                : "border-border bg-card text-muted-foreground hover:text-foreground"
+                : "border-border bg-background text-muted-foreground hover:text-foreground"
             }`}
           >
             <span
@@ -112,44 +92,46 @@ export const FollowUpComposer = memo(function FollowUpComposer({
             />
             Review plan first
           </button>
-        </div>
-        <div className="flex items-center gap-2">
-          <Input
-            type="text"
-            disabled={!canFollowUp || iterating}
-            value={prompt}
-            onChange={(e) => setPrompt(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                e.preventDefault();
-                void submit();
-              }
-            }}
-            aria-label="Follow-up request"
-            aria-describedby={tooShort ? "follow-up-hint" : undefined}
-            placeholder={
-              canFollowUp
-                ? "e.g. Add a team dashboard, customer checkout, or dark-mode polish..."
-                : "Wait for current phase to finish..."
-            }
-            className="h-9 flex-1 bg-card text-xs"
-          />
-          <Button
-            type="submit"
-            size="icon"
-            disabled={!canSend}
-            aria-label="Send follow-up change request"
-            className="h-9 w-9 shrink-0"
-          >
-            {iterating ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
-          </Button>
-        </div>
-        {tooShort && (
-          <p id="follow-up-hint" className="text-[11px] text-muted-foreground">
-            Enter at least {MIN_FOLLOW_UP_PROMPT_CHARS} characters.
-          </p>
-        )}
-      </form>
+
+          {isActiveBuild && onCancel ? (
+            <PromptInputAction tooltip="Stop build">
+              <Button
+                type="button"
+                size="icon-sm"
+                variant="destructive"
+                onClick={onCancel}
+                aria-label="Stop current build"
+                className="rounded-full h-7 w-7"
+              >
+                <Square className="w-3 h-3 fill-current" />
+              </Button>
+            </PromptInputAction>
+          ) : (
+            <PromptInputAction tooltip={canSend ? "Send (Enter)" : "Type a message to send"}>
+              <Button
+                type="button"
+                size="icon-sm"
+                disabled={!canSend}
+                onClick={() => void submit()}
+                aria-label="Send follow-up change request"
+                className="rounded-full h-7 w-7"
+              >
+                {iterating ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <ArrowUp className="w-3.5 h-3.5" />
+                )}
+              </Button>
+            </PromptInputAction>
+          )}
+        </PromptInputActions>
+      </PromptInput>
+
+      {tooShort && (
+        <p id="follow-up-hint" className="text-[11px] text-muted-foreground px-1">
+          Enter at least {MIN_FOLLOW_UP_PROMPT_CHARS} characters.
+        </p>
+      )}
     </div>
   );
 });

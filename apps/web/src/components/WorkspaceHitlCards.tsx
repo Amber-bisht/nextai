@@ -18,6 +18,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
+import { ColorPicker } from "@/components/ui/color-picker";
 import { Input } from "@/components/ui/input";
 import {
   Select,
@@ -358,28 +359,22 @@ export const ClarifyingQuestionsCard = memo(function ClarifyingQuestionsCard({
                   </div>
 
                   {clarifyDesign.palettePreset === "custom" && (
-                    <div className="grid grid-cols-3 gap-2 pt-1">
+                    <div className="grid grid-cols-1 gap-2 pt-1">
                       {(
                         [
-                          { label: "Primary", key: "primaryColor" },
-                          { label: "Accent", key: "accentColor" },
-                          { label: "Background", key: "backgroundColor" },
+                          { label: "Primary", key: "primaryColor", fallback: "#2563EB" },
+                          { label: "Accent", key: "accentColor", fallback: "#FFC900" },
+                          { label: "Background", key: "backgroundColor", fallback: "#08090B" },
                         ] as const
                       ).map((c) => (
-                        <label
+                        <ColorPicker
                           key={c.key}
-                          className="flex items-center gap-1.5 text-[10px] text-neutral-300 bg-card border border-border rounded px-2 py-1"
-                        >
-                          <input
-                            type="color"
-                            value={clarifyDesign[c.key] ?? "#2563EB"}
-                            onChange={(e) =>
-                              onChangeDesign((prev) => ({ ...prev, [c.key]: e.target.value }))
-                            }
-                            className="w-4 h-4 bg-transparent border-0 cursor-pointer"
-                          />
-                          <span>{c.label}</span>
-                        </label>
+                          label={c.label}
+                          value={clarifyDesign[c.key] ?? c.fallback}
+                          onChange={(hex) =>
+                            onChangeDesign((prev) => ({ ...prev, [c.key]: hex }))
+                          }
+                        />
                       ))}
                     </div>
                   )}

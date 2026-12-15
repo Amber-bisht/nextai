@@ -1,0 +1,264 @@
+"use client";
+
+import { memo, type ReactNode } from "react";
+import { Activity, CheckCircle2, Loader2, WifiOff, XCircle } from "lucide-react";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import {
+  ChatContainerContent,
+  ChatContainerRoot,
+  ChatContainerScrollAnchor,
+} from "@/components/ui/chat-container";
+import { Message, MessageAvatar, MessageContent } from "@/components/ui/message";
+import { Reasoning, ReasoningContent, ReasoningTrigger } from "@/components/ui/reasoning";
+import {
+  LiveTokenStreamContainer,
+  type ConversationTurnRecord,
+  type TokenStreamBus,
+} from "@/components/WorkspacePhase4Panels";
+import { RunEventLog } from "@/components/workspace/RunEventLog";
+import type { StreamStatus } from "@/components/workspace/useRunConnection";
+import { toErrorMessage } from "@/lib/api";
+import type { ProjectRecord, RunEvent, RunStateSnapshot } from "@/lib/types";
+
+const ACTIVE_PHASE_COPY: Record<string, string> = {
+  QUEUED: "Preparing workspace...",
+  PREFLIGHT: "Understanding your request...",
+  PLAN: "Designing architecture plan...",
+  PROVISION_DB: "Setting up Supabase database & schema...",
+  BOOT_SANDBOX: "Starting sandbox environment...",
+  GENERATE_CODE: "Writing your application code...",
+  GATE_CHECK: "Running typecheck & build verification...",
+  REPAIR: "Fixing issues found during verification...",
+};
+
+const PAUSE_PHASE_COPY: Record<string, string> = {
+  AWAITING_DB_SETUP: "Connect Supabase to set up your database, auth, and storage.",
+  AWAITING_CLARIFICATION: "Answer a few quick questions below so I can tailor your app.",
+  AWAITING_PLAN_APPROVAL: "Review the architecture plan below before I start coding.",
+  AWAITING_CONFIRMATION: "Confirm the database action below to proceed.",
+};
+
+const TURN_MODE_LABELS: Record<string, string> = {
+  initial: "Initial build",
+  iterate: "Feature",
+  replan: "Plan update",
+  ask: "Answer",
+  edit: "Quick edit",
+};
+
+function AssistantTurnItem({ turn }: { turn: ConversationTurnRecord }) {
+  return (
+    <div className="space-y-3">
+      <Message className="justify-end">
+        <MessageContent className="max-w-[88%] rounded-2xl rounded-tr-sm bg-[#161920] border border-border px-3.5 py-2.5 text-xs text-foreground leading-relaxed shadow-xs">
+          {turn.prompt}
+        </MessageContent>
+      </Message>
+
+      <Message className="items-start gap-2.5">
+        <MessageAvatar
+          src="/logo-icon.png"
+          alt="nextai"
+          fallback="N"
+          className="h-6 w-6 mt-0.5 border border-border bg-card"
+        />
+        <div className="flex-1 min-w-0 space-y-1.5">
+          {turn.mode === "ask" && turn.answer ? (
+            <MessageContent
+              markdown
+              className="bg-transparent p-0 text-xs text-neutral-200 leading-relaxed max-w-none [&_p]:my-1.5 [&_ul]:my-1.5 [&_ol]:my-1.5 [&_pre]:my-2"
+            >
+              {turn.answer}
+            </MessageContent>
+          ) : (
+            <MessageContent className="bg-transparent p-0 text-xs text-neutral-200 leading-relaxed max-w-none space-y-2">
+              <p>{turn.summary}</p>
+              <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-muted-foreground pt-0.5">
+                <Badge variant="outline" className="h-5 px-1.5 text-[10px] font-normal">
+                  {TURN_MODE_LABELS[turn.mode] ?? turn.mode}
+                </Badge>
+                {turn.filesChanged.length > 0 && (
+                  <Badge variant="outline" className="h-5 px-1.5 text-[10px] font-normal">
+                    {turn.filesChanged.length}{" "}
+                    {turn.filesChanged.length === 1 ? "file" : "files"} updated
+                  </Badge>
+                )}
+                {turn.checkpoint && (
+                  <span className="font-mono text-neutral-500">@{turn.checkpoint.slice(0, 7)}</span>
+                )}
+                <span className="ml-auto inline-flex items-center gap-1">
+                  {turn.status === "READY" ? (
+                    <CheckCircle2 className="w-3 h-3 text-emerald-400" />
+                  ) : (
+                    <XCircle className="w-3 h-3 text-rose-400" />
+                  )}
+                  <span className="tabular-nums">{turn.creditsUsed.toFixed(2)} cr</span>
+                </span>
+              </div>
+            </MessageContent>
+          )}
+        </div>
+      </Message>
+    </div>
+  );
+}
+
+export const WorkspaceChatFeed = memo(function WorkspaceChatFeed({
+  project,
+  runState,
+  currentPhase,
+  isActiveBuild,
+  turns,
+  events,
+  tokenBus,
+  streamStatus,
+  actionError,
+  hitlContent,
+}: {
+  project: ProjectRecord | null;
+  runState: RunStateSnapshot | null;
+  currentPhase: string;
+  isActiveBuild: boolean;
+  turns: ConversationTurnRecord[];
+  events: RunEvent[];
+  tokenBus: TokenStreamBus;
+  streamStatus: StreamStatus;
+  actionError: string | null;
+  hitlContent?: ReactNode;
+}) {
+  const showStreamBanner =
+    (streamStatus === "reconnecting" || streamStatus === "polling") &&
+    !currentPhase.startsWith("AWAITING_") &&
+    currentPhase !== "READY" &&
+    currentPhase !== "FAILED" &&
+    currentPhase !== "CANCELLED";
+
+  const initialPromptNotInTurns = turns.length === 0 && Boolean(project?.prompt);
+  const lastTurnPrompt = turns.length > 0 ? turns[turns.length - 1]!.prompt : undefined;
+  const pendingFollowUpPrompt =
+    runState?.pendingFollowUpPrompt && runState.pendingFollowUpPrompt !== lastTurnPrompt
+      ? runState.pendingFollowUpPrompt
+      : null;
+
+  const activeHeadline =
+    ACTIVE_PHASE_COPY[currentPhase] ??
+    PAUSE_PHASE_COPY[currentPhase] ??
+    (currentPhase === "FAILED" ? "Run stopped with an error." : null);
+
+  const showAssistantWorkingTurn =
+    Boolean(activeHeadline) ||
+    Boolean(hitlContent) ||
+    events.length > 0 ||
+    Boolean(runState?.error && currentPhase === "FAILED");
+
+  return (
+    <ChatContainerRoot className="flex-1 min-h-0 px-3.5 py-4">
+      <ChatContainerContent className="space-y-4">
+        {showStreamBanner && (
+          <Alert role="status" className="py-1.5 px-2.5 bg-card border-border">
+            {streamStatus === "reconnecting" ? (
+              <Loader2 className="w-3 h-3 animate-spin text-primary" />
+            ) : (
+              <WifiOff className="w-3 h-3 text-amber-300" />
+            )}
+            <AlertDescription className="text-[11px] text-muted-foreground">
+              {streamStatus === "reconnecting"
+                ? "Reconnecting to live updates..."
+                : "Live stream unavailable; refreshing periodically."}
+            </AlertDescription>
+          </Alert>
+        )}
+
+        {actionError && (
+          <Alert variant="destructive" className="border-rose-500/40 bg-rose-500/10 text-rose-300">
+            <AlertDescription className="text-xs text-rose-300">{actionError}</AlertDescription>
+          </Alert>
+        )}
+
+        {initialPromptNotInTurns && (
+          <Message className="justify-end">
+            <MessageContent className="max-w-[88%] rounded-2xl rounded-tr-sm bg-[#161920] border border-border px-3.5 py-2.5 text-xs text-foreground leading-relaxed shadow-xs">
+              {project!.prompt}
+            </MessageContent>
+          </Message>
+        )}
+
+        {turns.map((turn) => (
+          <AssistantTurnItem key={turn.id} turn={turn} />
+        ))}
+
+        {pendingFollowUpPrompt && (
+          <Message className="justify-end">
+            <MessageContent className="max-w-[88%] rounded-2xl rounded-tr-sm bg-[#161920] border border-border px-3.5 py-2.5 text-xs text-foreground leading-relaxed shadow-xs">
+              {pendingFollowUpPrompt}
+            </MessageContent>
+          </Message>
+        )}
+
+        {showAssistantWorkingTurn && (
+          <Message className="items-start gap-2.5">
+            <MessageAvatar
+              src="/logo-icon.png"
+              alt="nextai"
+              fallback="N"
+              className="h-6 w-6 mt-0.5 border border-border bg-card"
+            />
+            <div className="flex-1 min-w-0 space-y-3">
+              {activeHeadline && currentPhase !== "FAILED" && (
+                <div className="flex items-center gap-2 text-xs text-neutral-200 pt-0.5">
+                  {isActiveBuild && (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-primary shrink-0" />
+                  )}
+                  <span className={isActiveBuild ? "font-medium text-foreground" : "text-neutral-300"}>
+                    {activeHeadline}
+                  </span>
+                </div>
+              )}
+
+              {hitlContent}
+
+              {runState?.error && currentPhase === "FAILED" && (
+                <Alert
+                  variant="destructive"
+                  className="border-rose-500/40 bg-rose-500/10 text-rose-300"
+                >
+                  <XCircle className="w-4 h-4 shrink-0" />
+                  <AlertDescription className="text-xs text-rose-300">
+                    {toErrorMessage(runState.error, "Run failed.")}
+                  </AlertDescription>
+                </Alert>
+              )}
+
+              {(isActiveBuild || events.length > 0) && (
+                <Reasoning isStreaming={isActiveBuild} className="pt-0.5">
+                  <ReasoningTrigger className="text-[11px] font-medium text-muted-foreground hover:text-foreground [&>span]:text-muted-foreground hover:[&>span]:text-foreground">
+                    <span className="inline-flex items-center gap-1.5">
+                      <Activity className="w-3 h-3 text-primary" />
+                      {isActiveBuild
+                        ? "Live build activity"
+                        : `Build activity (${events.length} ${events.length === 1 ? "event" : "events"})`}
+                    </span>
+                  </ReasoningTrigger>
+                  <ReasoningContent
+                    className="mt-2"
+                    contentClassName="rounded-lg border border-border bg-card/70 p-2.5 space-y-2.5 font-mono max-h-64 overflow-y-auto"
+                  >
+                    <LiveTokenStreamContainer
+                      bus={tokenBus}
+                      activePhase={currentPhase}
+                      isBuilding={isActiveBuild}
+                    />
+                    <RunEventLog events={events} />
+                  </ReasoningContent>
+                </Reasoning>
+              )}
+            </div>
+          </Message>
+        )}
+
+        <ChatContainerScrollAnchor />
+      </ChatContainerContent>
+    </ChatContainerRoot>
+  );
+});

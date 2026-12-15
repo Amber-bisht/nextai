@@ -3,8 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
-import { Loader2, WifiOff, XCircle } from "lucide-react";
-import { Alert, AlertDescription } from "@/components/ui/alert";
+import { XCircle } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ExportGithubDialog, RollbackConfirmDialog } from "@/components/WorkspaceDialogs";
 import {
@@ -17,16 +16,14 @@ import {
   type HitlDesignPreferences,
 } from "@/components/WorkspaceHitlCards";
 import {
-  ConversationMemoryCard,
   DiffAndCheckpointsPanel,
-  LiveTokenStreamContainer,
   TracesAndTelemetryPanel,
   type ConversationTurnRecord,
   type GitCheckpointItem,
 } from "@/components/WorkspacePhase4Panels";
 import { DbSetupController } from "@/components/workspace/DbSetupController";
-import { FollowUpComposer, latestAskAnswer } from "@/components/workspace/FollowUpComposer";
-import { RunEventLog } from "@/components/workspace/RunEventLog";
+import { FollowUpComposer } from "@/components/workspace/FollowUpComposer";
+import { WorkspaceChatFeed } from "@/components/workspace/WorkspaceChatFeed";
 import { useRunConnection } from "@/components/workspace/useRunConnection";
 import { useWorkspaceInspector } from "@/components/workspace/useWorkspaceInspector";
 import { WorkspaceHeader } from "@/components/workspace/WorkspaceHeader";
@@ -37,7 +34,7 @@ import {
   WorkspaceTabBar,
   type WorkspaceTabId,
 } from "@/components/workspace/WorkspaceOutputPanels";
-import { apiFetch, fetchAuthStatus, toErrorMessage, type AuthStatus } from "@/lib/api";
+import { apiFetch, fetchAuthStatus, type AuthStatus } from "@/lib/api";
 import { readFileAsBase64, useStableCallback } from "@/lib/hooks";
 import {
   ACTIVE_RUN_PHASES,
@@ -630,7 +627,6 @@ export default function WorkspacePage() {
   const isWaitingHuman = WAITING_PHASES.has(currentPhase);
   const isActiveBuild = ACTIVE_RUN_PHASES.has(currentPhase);
   const turns = runState?.conversationTurns ?? NO_TURNS;
-  const askTurn = useMemo(() => latestAskAnswer(turns), [turns]);
 
   const hasWorkspaceSource = Boolean(
     previewUrl || runState?.sandboxState === "RUNNING" || runState?.snapshot,
@@ -688,124 +684,87 @@ export default function WorkspacePage() {
       {/* Main Split Body */}
       <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 min-h-0">
         <aside className="lg:col-span-4 border-r border-[#1B1E24] flex flex-col min-h-0 bg-[#08090B]">
-          <ConversationMemoryCard turns={turns} />
+          <WorkspaceChatFeed
+            project={project}
+            runState={runState}
+            currentPhase={currentPhase}
+            isActiveBuild={isActiveBuild}
+            turns={turns}
+            events={events}
+            tokenBus={tokenBus}
+            streamStatus={streamStatus}
+            actionError={actionError}
+            hitlContent={
+              <>
+                {currentPhase === "AWAITING_DB_SETUP" && (
+                  <DbSetupBannerCard onOpenPopup={openDbPopup} />
+                )}
 
-          {(streamStatus === "reconnecting" || streamStatus === "polling") &&
-            !currentPhase.startsWith("AWAITING_") &&
-            currentPhase !== "READY" &&
-            currentPhase !== "FAILED" &&
-            currentPhase !== "CANCELLED" && (
-            <Alert role="status" className="mx-4 mt-3 w-auto py-1.5 px-2.5 bg-card border-border">
-              {streamStatus === "reconnecting" ? (
-                <Loader2 className="w-3 h-3 animate-spin text-primary" />
-              ) : (
-                <WifiOff className="w-3 h-3 text-amber-300" />
-              )}
-              <AlertDescription className="text-[11px] text-muted-foreground">
-                {streamStatus === "reconnecting"
-                  ? "Reconnecting to the live log..."
-                  : "Live log unavailable; refreshing every few seconds."}
-              </AlertDescription>
-            </Alert>
-          )}
+                {currentPhase === "AWAITING_CONFIRMATION" && runState?.pendingConfirmation && (
+                  <DestructiveConfirmCard
+                    confirmation={runState.pendingConfirmation}
+                    confirmPhrase={confirmPhrase}
+                    submittingConfirm={submittingConfirm}
+                    onChangePhrase={setConfirmPhrase}
+                    onConfirm={onConfirmCard}
+                  />
+                )}
 
-          {actionError && (
-            <Alert
-              variant="destructive"
-              className="mx-4 mt-3 w-auto border-rose-500/40 bg-rose-500/10 text-rose-300"
-            >
-              <AlertDescription className="text-xs text-rose-300">{actionError}</AlertDescription>
-            </Alert>
-          )}
+                {currentPhase === "AWAITING_CLARIFICATION" && runState?.clarifyingQuestions && (
+                  <ClarifyingQuestionsCard
+                    pendingFollowUpMode={Boolean(runState.pendingFollowUpMode)}
+                    questions={runState.clarifyingQuestions}
+                    answers={answers}
+                    clarifySiteName={clarifySiteName}
+                    clarifyDesign={clarifyDesign}
+                    clarifyAssets={clarifyAssets}
+                    logoMode={logoMode}
+                    clarifyEnvVars={clarifyEnvVars}
+                    revealedSecrets={revealedSecrets}
+                    submittingClarify={submittingClarify}
+                    onSubmit={onClarifySubmit}
+                    onChangeAnswer={changeAnswer}
+                    onChangeSiteName={setClarifySiteName}
+                    onChangeDesign={setClarifyDesign}
+                    onChangeLogoMode={setLogoMode}
+                    onLogoUpload={onLogoUpload}
+                    onClearAssets={clearAssets}
+                    onChangeEnvVar={changeEnvVar}
+                    onToggleRevealSecret={toggleRevealSecret}
+                  />
+                )}
 
-          {/* Scrollable HITL Panel + Live Logs */}
-          <div className="flex-1 overflow-y-auto p-4 space-y-3 font-mono text-xs">
-            {currentPhase === "AWAITING_DB_SETUP" && (
-              <DbSetupBannerCard onOpenPopup={openDbPopup} />
-            )}
-
-            {currentPhase === "AWAITING_CONFIRMATION" && runState?.pendingConfirmation && (
-              <DestructiveConfirmCard
-                confirmation={runState.pendingConfirmation}
-                confirmPhrase={confirmPhrase}
-                submittingConfirm={submittingConfirm}
-                onChangePhrase={setConfirmPhrase}
-                onConfirm={onConfirmCard}
-              />
-            )}
-
-            {currentPhase === "AWAITING_CLARIFICATION" && runState?.clarifyingQuestions && (
-              <ClarifyingQuestionsCard
-                pendingFollowUpMode={Boolean(runState.pendingFollowUpMode)}
-                questions={runState.clarifyingQuestions}
-                answers={answers}
-                clarifySiteName={clarifySiteName}
-                clarifyDesign={clarifyDesign}
-                clarifyAssets={clarifyAssets}
-                logoMode={logoMode}
-                clarifyEnvVars={clarifyEnvVars}
-                revealedSecrets={revealedSecrets}
-                submittingClarify={submittingClarify}
-                onSubmit={onClarifySubmit}
-                onChangeAnswer={changeAnswer}
-                onChangeSiteName={setClarifySiteName}
-                onChangeDesign={setClarifyDesign}
-                onChangeLogoMode={setLogoMode}
-                onLogoUpload={onLogoUpload}
-                onClearAssets={clearAssets}
-                onChangeEnvVar={changeEnvVar}
-                onToggleRevealSecret={toggleRevealSecret}
-              />
-            )}
-
-            {currentPhase === "AWAITING_PLAN_APPROVAL" && editedPlan && (
-              <PlanApprovalCard
-                key={planVersion}
-                pendingFollowUpMode={Boolean(runState?.pendingFollowUpMode)}
-                pendingFollowUpPrompt={runState?.pendingFollowUpPrompt}
-                editedPlan={editedPlan}
-                configuredEnvKeys={runState?.envKeys ?? project?.envKeys ?? []}
-                planEnvVars={planEnvVars}
-                revealedPlanSecrets={revealedPlanSecrets}
-                planFeedback={planFeedback}
-                replanning={replanning}
-                submittingPlan={submittingPlan}
-                onChangePlan={setEditedPlan}
-                onChangePlanEnvVar={changePlanEnvVar}
-                onToggleRevealPlanSecret={toggleRevealPlanSecret}
-                onChangeFeedback={setPlanFeedback}
-                onReplan={onReplan}
-                onApprove={onApprovePlan}
-              />
-            )}
-
-            <LiveTokenStreamContainer
-              bus={tokenBus}
-              activePhase={currentPhase}
-              isBuilding={isActiveBuild}
-            />
-
-            <RunEventLog events={events} />
-
-            {runState?.error && currentPhase === "FAILED" && (
-              <Alert
-                variant="destructive"
-                className="border-rose-500/40 bg-rose-500/10 text-rose-300 font-sans"
-              >
-                <XCircle className="w-4 h-4 shrink-0" />
-                <AlertDescription className="text-xs text-rose-300">
-                  {toErrorMessage(runState.error, "Run failed.")}
-                </AlertDescription>
-              </Alert>
-            )}
-          </div>
+                {currentPhase === "AWAITING_PLAN_APPROVAL" && editedPlan && (
+                  <PlanApprovalCard
+                    key={planVersion}
+                    pendingFollowUpMode={Boolean(runState?.pendingFollowUpMode)}
+                    pendingFollowUpPrompt={runState?.pendingFollowUpPrompt}
+                    editedPlan={editedPlan}
+                    configuredEnvKeys={runState?.envKeys ?? project?.envKeys ?? []}
+                    planEnvVars={planEnvVars}
+                    revealedPlanSecrets={revealedPlanSecrets}
+                    planFeedback={planFeedback}
+                    replanning={replanning}
+                    submittingPlan={submittingPlan}
+                    onChangePlan={setEditedPlan}
+                    onChangePlanEnvVar={changePlanEnvVar}
+                    onToggleRevealPlanSecret={toggleRevealPlanSecret}
+                    onChangeFeedback={setPlanFeedback}
+                    onReplan={onReplan}
+                    onApprove={onApprovePlan}
+                  />
+                )}
+              </>
+            }
+          />
 
           <FollowUpComposer
             canFollowUp={canFollowUp}
+            isActiveBuild={isActiveBuild}
             iterating={iterating}
             defaultReviewPlan={Boolean(runState?.requirePlanApproval)}
-            askTurn={askTurn}
             onSubmit={submitFollowUp}
+            onCancel={onCancel}
           />
         </aside>
 

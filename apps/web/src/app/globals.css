@@ -157,3 +157,26 @@ dialog::backdrop {
     @apply font-sans;
   }
 }
+
+.react-colorful {
+  width: 100% !important;
+  height: 164px !important;
+}
+
+.react-colorful__saturation {
+  border-radius: calc(var(--radius) - 2px) !important;
+  border-bottom: none !important;
+  margin-bottom: 8px;
+}
+
+.react-colorful__hue {
+  height: 14px !important;
+  border-radius: 9999px !important;
+}
+
+.react-colorful__pointer {
+  width: 16px !important;
+  height: 16px !important;
+  border: 2px solid #ffffff !important;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.5) !important;
+}
