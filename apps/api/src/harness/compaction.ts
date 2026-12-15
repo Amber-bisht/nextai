@@ -186,6 +186,11 @@ function compactFromTsc(errors: TscError[]): Pick<CompactedAttempt, "rootCauseSu
     .map((code) => TSC_CODE_HINTS[code])
     .filter((h): h is string => Boolean(h))
     .slice(0, 3);
+  const portalClassHint = errors.some(
+    (e) => /PortalProps/i.test(e.message) && /className/i.test(e.message),
+  )
+    ? "Radix Portal components (e.g. DialogPrimitive.Portal / DialogPortal) do NOT accept a `className` prop — remove `className` from `<DialogPortal>` / `<DialogPrimitive.Portal>` and put positioning classes on `<DialogOverlay>` or `<DialogContent>` instead."
+    : undefined;
   return {
     rootCauseSummary: redactConnectionSecrets(
       `TypeScript reported ${errors.length} error(s) in ${fileCount} file(s). First: ${first}`,
@@ -193,6 +198,7 @@ function compactFromTsc(errors: TscError[]): Pick<CompactedAttempt, "rootCauseSu
     targetFiles: files,
     minimalFixHint: [
       "Read each target file around the listed lines and fix every listed type error in one pass; do not rewrite unrelated code.",
+      ...(portalClassHint ? [portalClassHint] : []),
       ...codeHints,
     ].join(" "),
   };

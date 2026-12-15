@@ -113,9 +113,9 @@ const ROLE_TIMEOUT_MS: Record<AgentRole, number> = {
   planner: 45_000,
   triage: 45_000,
   coder: 180_000,
-  fixer: 180_000,
+  fixer: 90_000,
 };
-const DEFAULT_IDLE_TIMEOUT_MS = 30_000;
+const DEFAULT_IDLE_TIMEOUT_MS = 20_000;
 const COOLDOWN_429_MS = 20_000;
 const COOLDOWN_5XX_MS = 10_000;
 const COOLDOWN_NETWORK_MS = 10_000;

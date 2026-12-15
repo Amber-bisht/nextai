@@ -1,9 +1,10 @@
 "use client";
 
 import { memo, type ReactNode } from "react";
-import { Activity, CheckCircle2, Loader2, WifiOff, XCircle } from "lucide-react";
+import { Activity, CheckCircle2, Loader2, RotateCcw, WifiOff, XCircle } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import {
   ChatContainerContent,
   ChatContainerRoot,
@@ -114,6 +115,8 @@ export const WorkspaceChatFeed = memo(function WorkspaceChatFeed({
   tokenBus,
   streamStatus,
   actionError,
+  retrying,
+  onRetry,
   hitlContent,
 }: {
   project: ProjectRecord | null;
@@ -125,6 +128,8 @@ export const WorkspaceChatFeed = memo(function WorkspaceChatFeed({
   tokenBus: TokenStreamBus;
   streamStatus: StreamStatus;
   actionError: string | null;
+  retrying?: boolean;
+  onRetry?: () => void;
   hitlContent?: ReactNode;
 }) {
   const showStreamBanner =
@@ -224,8 +229,25 @@ export const WorkspaceChatFeed = memo(function WorkspaceChatFeed({
                   className="border-rose-500/40 bg-rose-500/10 text-rose-300"
                 >
                   <XCircle className="w-4 h-4 shrink-0" />
-                  <AlertDescription className="text-xs text-rose-300">
-                    {toErrorMessage(runState.error, "Run failed.")}
+                  <AlertDescription className="text-xs text-rose-300 space-y-2.5">
+                    <p>{toErrorMessage(runState.error, "Run failed.")}</p>
+                    {onRetry && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={retrying}
+                        onClick={onRetry}
+                        className="h-7 px-2.5 text-xs border-rose-400/40 bg-rose-950/60 text-rose-100 hover:bg-rose-900/70 hover:text-white"
+                      >
+                        {retrying ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <RotateCcw className="w-3.5 h-3.5" />
+                        )}
+                        {retrying ? "Resuming..." : "Resume Build"}
+                      </Button>
+                    )}
                   </AlertDescription>
                 </Alert>
               )}

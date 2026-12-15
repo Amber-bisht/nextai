@@ -168,3 +168,14 @@ model UserSession {
   @@index([email])
   @@index([expiresAt])
 }
+
+model CreditGrant {
+  id        String   @id @default(cuid())
+  email     String
+  day       String
+  credits   Float
+  reason    String?
+  createdAt DateTime @default(now())
+
+  @@index([email, day])
+}

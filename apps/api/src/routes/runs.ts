@@ -49,12 +49,14 @@ import {
   updateProjectByRunId,
 } from "../infra/projects";
 import {
+  ACTIVE_CRASH_PHASES,
   deletePersistedRunState,
   loadEncryptedRunSecrets,
   loadPersistedRunState,
-  reconcileStaleActiveRuns,
+  reconcileStaleActiveRunIds,
   saveEncryptedRunSecrets,
   savePersistedRunState,
+  STALE_RUN_ERROR,
   touchRunActivity,
 } from "../infra/runs-store";
 import {
@@ -1046,11 +1048,36 @@ export async function heartbeatActiveRuns(): Promise<number> {
  */
 export function startRunMaintenance(): () => void {
   const reconcile = () =>
-    void reconcileStaleActiveRuns().catch((err) => {
-      logStructured("warn", "run.reconcile_failed", {
-        error: err instanceof Error ? err.message : String(err),
+    void reconcileStaleActiveRunIds()
+      .then((failedIds) => {
+        for (const runId of failedIds) {
+          const entry = runStore.get(runId);
+          if (entry) {
+            entry.abortController?.abort();
+            entry.transitionBusy = false;
+            entry.state.error = STALE_RUN_ERROR;
+            entry.state.finishedAt = Date.now();
+            entry.projectPhase = "FAILED";
+            emitRunEvent(entry, "FAILED", STALE_RUN_ERROR);
+          } else {
+            runEventBus.publish(runId, {
+              kind: "phase",
+              phase: "FAILED",
+              event: {
+                id: `${runId}-stale`,
+                timestamp: new Date().toISOString(),
+                phase: "FAILED",
+                message: STALE_RUN_ERROR,
+              },
+            } satisfies BusEnvelope);
+          }
+        }
+      })
+      .catch((err) => {
+        logStructured("warn", "run.reconcile_failed", {
+          error: err instanceof Error ? err.message : String(err),
+        });
       });
-    });
   reconcile();
   const timers = [
     setInterval(() => void heartbeatActiveRuns().catch(() => {}), RUN_HEARTBEAT_MS),
@@ -1410,6 +1437,19 @@ runsRoute.get("/:id", async (c) => {
   const entry = await getOrLoadRun(c.req.param("id"), session.googleUser.email);
   if (!entry) {
     return c.json({ error: "Run not found" }, 404);
+  }
+
+  // Reconcile or another worker may have finished/failed this run in Postgres while cached.
+  if (
+    !entry.transitionBusy &&
+    ACTIVE_CRASH_PHASES.includes(entry.state.phase) &&
+    isDatabaseConfigured()
+  ) {
+    const fresh = await loadPersistedRunState(entry.state.id).catch(() => undefined);
+    if (fresh && fresh.phase !== entry.state.phase) {
+      entry.state = fresh;
+      entry.projectPhase = fresh.phase;
+    }
   }
 
   if (entry.state.phase === "READY" && entry.sandbox && !entry.server && !entry.transitionBusy) {
@@ -2034,6 +2074,97 @@ runsRoute.post("/:id/iterate", async (c) => {
   return c.json({ ok: true, status: "ITERATING", rehydrated }, 202);
 });
 
+runsRoute.post("/:id/retry", async (c) => {
+  const session = await getSession(c);
+  if (!session.googleUser) {
+    return c.json({ error: "Unauthorized" }, 401);
+  }
+  const id = c.req.param("id");
+  const entry = await getOrLoadRun(id, session.googleUser.email);
+  if (!entry) {
+    return c.json({ error: "Run not found" }, 404);
+  }
+  if (entry.transitionBusy) {
+    return c.json({ error: "Run transition already in progress" }, 409);
+  }
+  if (entry.state.phase !== "FAILED") {
+    return c.json({ error: "Only failed builds can be resumed." }, 400);
+  }
+
+  const capped = await creditCapResponse(c, session.googleUser.email);
+  if (capped) return capped;
+
+  entry.transitionBusy = true;
+  const supabaseToken = await resolveRunSupabaseToken(c, entry.state.id, session.googleUser.email);
+  const secrets = await loadEncryptedRunSecrets(entry.state.id);
+  const envVars = secrets?.envVars ?? entry.pendingEnvVars ?? {};
+  const dbPass = secrets?.dbPassword ?? entry.pendingDbPassword;
+
+  const hasSnapshot =
+    !entry.sandbox && Boolean(await loadSnapshotMetadata(id).catch(() => undefined));
+  if (entry.sandbox || hasSnapshot) {
+    let rehydrated = false;
+    let runtimeEnv: Record<string, string> | undefined;
+    try {
+      ({ rehydrated, runtimeEnv } = await ensureLiveSandbox(entry, { supabaseToken }));
+    } catch (err) {
+      entry.transitionBusy = false;
+      await savePersistedRunState(entry.state).catch(() => {});
+      return sandboxErrorResponse(c, err);
+    }
+
+    const resumePrompt =
+      entry.state.pendingFollowUpPrompt ||
+      entry.pendingFollowUpPrompt ||
+      "Resume the interrupted build, fix any remaining TypeScript or build errors, and verify the app runs cleanly.";
+    entry.state.error = undefined;
+    entry.state.finishedAt = undefined;
+    entry.state.confirmDestructive = false;
+    if (entry.state.appSpec) entry.state.planApproved = true;
+    entry.state.phase = "GENERATE_CODE";
+    await savePersistedRunState(entry.state);
+
+    launchIterateExecution(entry, {
+      followUpPrompt: resumePrompt,
+      clarificationAnswers: entry.state.clarificationAnswers,
+      confirmDestructive: false,
+      planApproved: Boolean(entry.state.appSpec),
+      interactiveMode: true,
+      supabaseToken,
+      requirePlanApproval: false,
+      intent: entry.state.appSpec ? "feature" : "edit",
+      runtimeEnv,
+    });
+
+    return c.json({ ok: true, status: "RESUMING", rehydrated }, 202);
+  }
+
+  entry.state.error = undefined;
+  entry.state.finishedAt = undefined;
+  entry.state.phase = entry.state.appSpec && entry.state.planApproved ? "PROVISION_DB" : "PLAN";
+  await savePersistedRunState(entry.state);
+
+  launchRunExecution(entry, {
+    prompt: entry.state.prompt,
+    design: entry.state.design,
+    envVars,
+    assets: entry.pendingAssets,
+    supabaseProjectId: entry.state.supabaseProjectId,
+    supabaseProjectName: entry.state.supabaseProjectName,
+    supabaseDbPassword: dbPass,
+    supabaseToken: supabaseToken ?? entry.pendingSupabaseToken,
+    clarificationAnswers: entry.state.clarificationAnswers,
+    confirmDestructive: false,
+    requirePlanApproval: false,
+    requireDbSetup: false,
+    dbSetupCompleted: entry.state.dbSetupCompleted ?? true,
+    siteNameProvided: entry.siteNameProvided,
+    planApproved: Boolean(entry.state.appSpec && entry.state.planApproved),
+  });
+
+  return c.json({ ok: true, status: "RESUMING", rehydrated: false }, 202);
+});
+
 runsRoute.post("/:id/migrate", async (c) => {
   const session = await getSession(c);
   if (!session.googleUser) {
@@ -2236,7 +2367,29 @@ runsRoute.get("/:id/stream", async (c) => {
       replaying = false;
       for (const raw of buffered.splice(0)) void handleLive(raw);
       heartbeat = setInterval(() => {
-        void enqueue(() => stream.write(": ping\n\n"));
+        void enqueue(async () => {
+          if (
+            !entry.transitionBusy &&
+            ACTIVE_CRASH_PHASES.includes(entry.state.phase) &&
+            isDatabaseConfigured()
+          ) {
+            const fresh = await loadPersistedRunState(runId).catch(() => undefined);
+            if (fresh && fresh.phase !== entry.state.phase) {
+              entry.state = fresh;
+              entry.projectPhase = fresh.phase;
+              if (fresh.phase === "READY" || fresh.phase === "FAILED") {
+                const lastEvt = fresh.events[fresh.events.length - 1];
+                if (lastEvt) {
+                  await writePhaseEvent(lastEvt, eventSequence(lastEvt.id, runId) ?? lastSent + 1);
+                }
+                await writeDone(fresh.phase, fresh.previewUrl);
+                cleanup();
+                return;
+              }
+            }
+          }
+          await stream.write(": ping\n\n");
+        });
       }, streamHeartbeatMs);
     }
 

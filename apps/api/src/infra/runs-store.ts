@@ -95,7 +95,7 @@ function markRunDeleted(runId: string): void {
   deletedRuns.set(runId, now);
 }
 
-const ACTIVE_CRASH_PHASES = [
+export const ACTIVE_CRASH_PHASES = [
   "QUEUED",
   "PREFLIGHT",
   "PLAN",
@@ -405,13 +405,17 @@ export function clearDeletedRunMarker(runId: string): void {
 }
 
 export const DEFAULT_STALE_RUN_MS = 180_000;
+export const STALE_RUN_ERROR =
+  "Build interrupted because the API worker stopped. Click Resume Build below to continue.";
 
 /**
  * Fails runs left in an active phase whose heartbeat (`lastActivityAt`) is older than `staleMs`,
- * i.e. runs whose worker died. Runs still heartbeating (this or another replica) are left alone.
+ * i.e. runs whose worker died. Returns the reconciled run IDs so callers can notify SSE streams.
  */
-export async function reconcileStaleActiveRuns(opts: { staleMs?: number } = {}): Promise<number> {
-  if (!isDatabaseConfigured()) return 0;
+export async function reconcileStaleActiveRunIds(
+  opts: { staleMs?: number } = {},
+): Promise<string[]> {
+  if (!isDatabaseConfigured()) return [];
   const staleMs =
     opts.staleMs !== undefined && Number.isFinite(opts.staleMs) && opts.staleMs >= 0
       ? opts.staleMs
@@ -426,7 +430,7 @@ export async function reconcileStaleActiveRuns(opts: { staleMs?: number } = {}):
     where: staleWhere,
     select: { id: true },
   });
-  if (stuck.length === 0) return 0;
+  if (stuck.length === 0) return [];
 
   const ids = stuck.map((r) => r.id);
   const now = Date.now();
@@ -436,7 +440,7 @@ export async function reconcileStaleActiveRuns(opts: { staleMs?: number } = {}):
       where: { id: { in: ids }, ...staleWhere },
       data: {
         phase: "FAILED",
-        error: "Build interrupted because the API worker stopped. Submit a retry or iterate.",
+        error: STALE_RUN_ERROR,
         finishedAt: now,
       },
     }),
@@ -445,7 +449,21 @@ export async function reconcileStaleActiveRuns(opts: { staleMs?: number } = {}):
       data: { status: "FAILED" },
     }),
   ]);
-  return updated.count;
+  if (updated.count === 0) return [];
+  if (updated.count >= ids.length) return ids;
+  const confirmed = await prisma.harnessRun
+    .findMany({
+      where: { id: { in: ids }, phase: "FAILED" },
+      select: { id: true },
+    })
+    .catch(() => []);
+  return confirmed.length > 0 ? confirmed.map((r) => r.id) : ids;
+}
+
+/** Numeric wrapper over reconcileStaleActiveRunIds for callers that only need the count. */
+export async function reconcileStaleActiveRuns(opts: { staleMs?: number } = {}): Promise<number> {
+  const ids = await reconcileStaleActiveRunIds(opts);
+  return ids.length;
 }
 
 export async function listPersistedRuns(params: {

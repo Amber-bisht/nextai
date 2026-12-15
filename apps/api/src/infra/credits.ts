@@ -72,6 +72,7 @@ const CAP_CACHE_TTL_MS = 15_000;
 interface OwnerDayTally {
   day: string;
   dbUsed: number;
+  dbBonus: number;
   dbFetchedAt: number;
   pending: number;
   refreshing?: Promise<void>;
@@ -92,7 +93,7 @@ function getOwnerTally(owner: string): OwnerDayTally {
   const day = utcDayKey();
   let tally = ownerTallies.get(owner);
   if (!tally || tally.day !== day) {
-    tally = { day, dbUsed: 0, dbFetchedAt: 0, pending: 0 };
+    tally = { day, dbUsed: 0, dbBonus: 0, dbFetchedAt: 0, pending: 0 };
     ownerTallies.set(owner, tally);
   }
   return tally;
@@ -123,12 +124,22 @@ async function refreshOwnerTally(owner: string, ownerEmail: string, tally: Owner
   const dayStart = new Date(`${tally.day}T00:00:00.000Z`);
   tally.refreshing = (async () => {
     try {
-      const agg = await getPrisma().usageEvent.aggregate({
-        where: { ownerEmail, createdAt: { gte: dayStart } },
-        _sum: { credits: true },
-      });
+      const prisma = getPrisma();
+      const [agg, grantAgg] = await Promise.all([
+        prisma.usageEvent.aggregate({
+          where: { ownerEmail, createdAt: { gte: dayStart } },
+          _sum: { credits: true },
+        }),
+        prisma.creditGrant
+          ?.aggregate({
+            where: { email: owner, day: tally.day },
+            _sum: { credits: true },
+          })
+          ?.catch(() => ({ _sum: { credits: 0 } })) ?? Promise.resolve({ _sum: { credits: 0 } }),
+      ]);
       if (ownerTallies.get(owner) === tally) {
         tally.dbUsed = roundCredits(agg._sum.credits ?? 0);
+        tally.dbBonus = roundCredits(grantAgg._sum.credits ?? 0);
         tally.dbFetchedAt = Date.now();
       }
     } catch {
@@ -149,13 +160,43 @@ export async function checkCreditCap(
   const tally = getOwnerTally(owner);
 
   if (!isDatabaseConfigured()) {
-    return { ok: true, used: roundCredits(tally.pending), cap };
+    const effectiveCap =
+      cap <= 0 ? cap : tally.dbBonus > 0 ? roundCredits(cap + tally.dbBonus) : cap;
+    return { ok: true, used: roundCredits(tally.pending), cap: effectiveCap };
   }
   if (Date.now() - tally.dbFetchedAt > CAP_CACHE_TTL_MS) {
     await refreshOwnerTally(owner, ownerEmail!.trim(), tally);
   }
   const used = roundCredits(tally.dbUsed + tally.pending);
-  return { ok: cap <= 0 || used < cap, used, cap };
+  const effectiveCap =
+    cap <= 0 ? cap : tally.dbBonus > 0 ? roundCredits(cap + tally.dbBonus) : cap;
+  return { ok: effectiveCap <= 0 || used < effectiveCap, used, cap: effectiveCap };
+}
+
+export async function grantDailyCredits(params: {
+  email: string;
+  credits: number;
+  day?: string;
+  reason?: string;
+}): Promise<{ email: string; day: string; credits: number }> {
+  const email = normalizeOwner(params.email);
+  if (!email) throw new Error("Email is required for credit grant.");
+  const credits = roundCredits(Math.max(0, params.credits));
+  if (!Number.isFinite(credits) || credits <= 0) {
+    throw new Error("Credits must be greater than 0.");
+  }
+  const day = params.day ?? utcDayKey();
+  if (isDatabaseConfigured()) {
+    await getPrisma().creditGrant.create({
+      data: { email, day, credits, reason: params.reason ?? null },
+    });
+  }
+  const tally = ownerTallies.get(email);
+  if (tally && tally.day === day) {
+    tally.dbBonus = roundCredits(tally.dbBonus + credits);
+    tally.dbFetchedAt = Date.now();
+  }
+  return { email, day, credits };
 }
 
 export async function assertWithinCreditCap(ownerEmail?: string): Promise<void> {

@@ -100,6 +100,7 @@ export default function WorkspacePage() {
   const [submittingPlan, setSubmittingPlan] = useState(false);
   const [replanning, setReplanning] = useState(false);
   const [iterating, setIterating] = useState(false);
+  const [retrying, setRetrying] = useState(false);
   const [migrating, setMigrating] = useState(false);
 
   // GitHub export + rollback
@@ -511,6 +512,29 @@ export default function WorkspacePage() {
     },
   );
 
+  const handleRetryBuild = useStableCallback(async () => {
+    if (!runId || retrying) return;
+    setActionError(null);
+    setRetrying(true);
+    try {
+      const res = await apiFetch(`/api/runs/${runId}/retry`, {
+        method: "POST",
+        fallbackError: "Could not resume build.",
+      });
+      if (!res.ok) {
+        setActionError(res.error);
+        return;
+      }
+      tokenBus.clear();
+      setPreviewUrl(null);
+      setCurrentPhase("GENERATE_CODE");
+      openStream();
+      await syncNow();
+    } finally {
+      setRetrying(false);
+    }
+  });
+
   const handleMigrate = useStableCallback(async () => {
     if (!runId) return;
     setActionError(null);
@@ -700,6 +724,8 @@ export default function WorkspacePage() {
             tokenBus={tokenBus}
             streamStatus={streamStatus}
             actionError={actionError}
+            retrying={retrying}
+            onRetry={() => void handleRetryBuild()}
             hitlContent={
               <>
                 {currentPhase === "AWAITING_DB_SETUP" && (
