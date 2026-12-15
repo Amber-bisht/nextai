@@ -4,6 +4,8 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { Loader2, WifiOff, XCircle } from "lucide-react";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
 import { ExportGithubDialog, RollbackConfirmDialog } from "@/components/WorkspaceDialogs";
 import {
   ClarifyingQuestionsCard,
@@ -78,7 +80,6 @@ export default function WorkspacePage() {
   // DB setup popup (the form itself lives in DbSetupController)
   const [showDbModal, setShowDbModal] = useState(false);
   const [dbModalDismissed, setDbModalDismissed] = useState(false);
-  const [skippingDb, setSkippingDb] = useState(false);
 
   // Destructive confirmation + clarifier HITL state
   const [confirmPhrase, setConfirmPhrase] = useState("");
@@ -291,25 +292,6 @@ export default function WorkspacePage() {
       ]);
     } finally {
       setRollingBack(false);
-    }
-  });
-
-  const handleSkipDbFromBanner = useStableCallback(async () => {
-    if (!runId) return;
-    setActionError(null);
-    setSkippingDb(true);
-    try {
-      const res = await apiFetch(`/api/runs/${runId}/db-config`, {
-        json: { mode: "none" },
-        fallbackError: "Could not skip database setup.",
-      });
-      if (!res.ok) {
-        setActionError(res.error);
-        return;
-      }
-      handleDbConfigured();
-    } finally {
-      setSkippingDb(false);
     }
   });
 
@@ -612,7 +594,6 @@ export default function WorkspacePage() {
   );
   const onConfirmCard = useStableCallback((confirmed: boolean) => void handleConfirm(confirmed));
   const onApprovePlan = useStableCallback((approved: boolean) => void handleApprovePlan(approved));
-  const onSkipDb = useStableCallback(() => void handleSkipDbFromBanner());
   const onLogoUpload = useStableCallback((files: FileList | null) => void handleLogoUpload(files));
   const onClarifySubmit = useStableCallback((e: FormEvent) => void handleClarifySubmit(e));
   const onReplan = useStableCallback((e: FormEvent) => void handleReplan(e));
@@ -669,23 +650,16 @@ export default function WorkspacePage() {
 
   if (projectLoadError && !project) {
     return (
-      <div className="min-h-screen bg-[#08090B] text-[#F5F3EF] flex flex-col items-center justify-center gap-4 p-6 text-center">
+      <div className="min-h-screen bg-background text-foreground flex flex-col items-center justify-center gap-4 p-6 text-center">
         <XCircle className="w-6 h-6 text-rose-400" />
         <p className="text-sm text-rose-300 max-w-md">{projectLoadError}</p>
         <div className="flex gap-2">
-          <button
-            type="button"
-            onClick={() => setProjectReloadKey((k) => k + 1)}
-            className="px-4 py-2 rounded-lg border border-[#1B1E24] bg-[#0F1115] text-xs text-neutral-200 hover:text-white"
-          >
+          <Button type="button" variant="outline" onClick={() => setProjectReloadKey((k) => k + 1)}>
             Try again
-          </button>
-          <Link
-            href="/dashboard"
-            className="px-4 py-2 rounded-lg bg-[#FFC900] text-[#08090B] text-xs font-semibold"
-          >
-            Back to dashboard
-          </Link>
+          </Button>
+          <Button asChild>
+            <Link href="/dashboard">Back to dashboard</Link>
+          </Button>
         </div>
       </div>
     );
@@ -721,41 +695,33 @@ export default function WorkspacePage() {
           <ConversationMemoryCard turns={turns} />
 
           {(streamStatus === "reconnecting" || streamStatus === "polling") && (
-            <div
-              role="status"
-              className="mx-4 mt-3 px-2.5 py-1.5 rounded-lg border border-[#1B1E24] bg-[#0F1115] text-[11px] text-neutral-400 flex items-center gap-1.5"
-            >
+            <Alert role="status" className="mx-4 mt-3 w-auto py-1.5 px-2.5 bg-card border-border">
               {streamStatus === "reconnecting" ? (
-                <>
-                  <Loader2 className="w-3 h-3 animate-spin text-[#FFC900]" />
-                  Reconnecting to the live log...
-                </>
+                <Loader2 className="w-3 h-3 animate-spin text-primary" />
               ) : (
-                <>
-                  <WifiOff className="w-3 h-3 text-amber-300" />
-                  Live log unavailable; refreshing every few seconds.
-                </>
+                <WifiOff className="w-3 h-3 text-amber-300" />
               )}
-            </div>
+              <AlertDescription className="text-[11px] text-muted-foreground">
+                {streamStatus === "reconnecting"
+                  ? "Reconnecting to the live log..."
+                  : "Live log unavailable; refreshing every few seconds."}
+              </AlertDescription>
+            </Alert>
           )}
 
           {actionError && (
-            <div
-              role="alert"
-              className="mx-4 mt-3 p-2.5 rounded-lg border border-rose-500/40 bg-rose-500/10 text-xs text-rose-300"
+            <Alert
+              variant="destructive"
+              className="mx-4 mt-3 w-auto border-rose-500/40 bg-rose-500/10 text-rose-300"
             >
-              {actionError}
-            </div>
+              <AlertDescription className="text-xs text-rose-300">{actionError}</AlertDescription>
+            </Alert>
           )}
 
           {/* Scrollable HITL Panel + Live Logs */}
           <div className="flex-1 overflow-y-auto p-4 space-y-3 font-mono text-xs">
             {currentPhase === "AWAITING_DB_SETUP" && (
-              <DbSetupBannerCard
-                submittingDb={skippingDb}
-                onOpenPopup={openDbPopup}
-                onSkipDb={onSkipDb}
-              />
+              <DbSetupBannerCard onOpenPopup={openDbPopup} />
             )}
 
             {currentPhase === "AWAITING_CONFIRMATION" && runState?.pendingConfirmation && (
@@ -822,10 +788,15 @@ export default function WorkspacePage() {
             <RunEventLog events={events} />
 
             {runState?.error && currentPhase === "FAILED" && (
-              <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-rose-300 flex items-start gap-2 font-sans">
-                <XCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                <span>{toErrorMessage(runState.error, "Run failed.")}</span>
-              </div>
+              <Alert
+                variant="destructive"
+                className="border-rose-500/40 bg-rose-500/10 text-rose-300 font-sans"
+              >
+                <XCircle className="w-4 h-4 shrink-0" />
+                <AlertDescription className="text-xs text-rose-300">
+                  {toErrorMessage(runState.error, "Run failed.")}
+                </AlertDescription>
+              </Alert>
             )}
           </div>
 

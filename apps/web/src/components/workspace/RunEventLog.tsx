@@ -1,6 +1,7 @@
 "use client";
 
 import { memo, useState } from "react";
+import { Button } from "@/components/ui/button";
 import type { RunEvent } from "@/lib/types";
 
 const PAGE_SIZE = 300;
@@ -15,7 +16,7 @@ const EventRow = memo(function EventRow({ evt }: { evt: RunEvent }) {
       <span className="text-neutral-600 mr-1.5">
         [{new Date(evt.timestamp).toLocaleTimeString()}]
       </span>
-      <span className="text-[#FFC900] mr-1.5">{evt.phase}</span>
+      <span className="text-primary mr-1.5">{evt.phase}</span>
       <span className="text-neutral-300">{evt.message}</span>
     </div>
   );
@@ -30,13 +31,15 @@ export const RunEventLog = memo(function RunEventLog({ events }: { events: RunEv
   return (
     <>
       {hidden > 0 && (
-        <button
+        <Button
           type="button"
+          variant="outline"
+          size="sm"
           onClick={() => setVisibleCount((n) => n + PAGE_SIZE)}
-          className="w-full py-1.5 rounded-lg border border-[#1B1E24] bg-[#0F1115] text-[11px] text-neutral-400 hover:text-[#F5F3EF] font-sans"
+          className="w-full text-[11px] text-muted-foreground font-sans"
         >
           Show earlier events ({hidden} hidden)
-        </button>
+        </Button>
       )}
       {shown.map((evt) => (
         <EventRow key={eventKey(evt)} evt={evt} />

@@ -5,25 +5,21 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   ArrowUp,
-  Check,
   CheckCircle2,
   ChevronDown,
   ExternalLink,
   FolderGit2,
   Github,
-  ImagePlus,
   LogOut,
-  Plus,
   RefreshCw,
   Search,
-  Sparkles,
   Terminal,
   Trash2,
   X,
 } from "lucide-react";
 import { BrandLogo, CreditsCoinIcon } from "@/components/BrandLogo";
 import { apiFetch, apiUrl, fetchAuthStatus, type AuthStatus } from "@/lib/api";
-import { readFileAsBase64, useModalDialog } from "@/lib/hooks";
+import { useModalDialog } from "@/lib/hooks";
 import { MIN_PROJECT_PROMPT_CHARS, type ProjectRecord } from "@/lib/types";
 
 interface DesignPreferences {
@@ -40,12 +36,6 @@ interface AccountUsageInfo {
   maxProjects: number;
   totalCreditsUsed: number;
   totalTokensUsed: number;
-}
-
-interface AssetUpload {
-  filename: string;
-  base64: string;
-  mimeType: string;
 }
 
 const PALETTE_COLOR_MAP: Record<string, { bg: string; surface: string; accent: string; dark: boolean }> = {
@@ -149,9 +139,6 @@ export default function DashboardPage() {
 
   // Hero composer state
   const [prompt, setPrompt] = useState("");
-  const [requirePlanApproval, setRequirePlanApproval] = useState(true);
-  const [optionalName, setOptionalName] = useState("");
-  const [assets, setAssets] = useState<AssetUpload[]>([]);
   const [creating, setCreating] = useState(false);
   const [composerError, setComposerError] = useState<string | null>(null);
   const [listError, setListError] = useState<string | null>(null);
@@ -159,22 +146,14 @@ export default function DashboardPage() {
   const creatingRef = useRef(false);
 
   // Popovers & native dialogs
-  const [showPlusMenu, setShowPlusMenu] = useState(false);
-  const [showModeMenu, setShowModeMenu] = useState(false);
   const [showAccountMenu, setShowAccountMenu] = useState(false);
   const [showConnectModal, setShowConnectModal] = useState(false);
-  const [showPreConfigModal, setShowPreConfigModal] = useState(false);
 
   // Project list filters
   const [searchQuery, setSearchQuery] = useState("");
   const [filterTab, setFilterTab] = useState<"all" | "published" | "active">("all");
 
   const connectDialogRef = useRef<HTMLDialogElement>(null);
-  const preConfigDialogRef = useRef<HTMLDialogElement>(null);
-  const fileInputRef = useRef<HTMLInputElement>(null);
-  const heroPromptRef = useRef<HTMLTextAreaElement>(null);
-  const plusMenuRef = useRef<HTMLDivElement>(null);
-  const modeMenuRef = useRef<HTMLDivElement>(null);
   const accountMenuRef = useRef<HTMLDivElement>(null);
 
   async function loadProjects(signal?: AbortSignal) {
@@ -232,25 +211,16 @@ export default function DashboardPage() {
   }, [router]);
 
   useModalDialog(connectDialogRef, showConnectModal);
-  useModalDialog(preConfigDialogRef, showPreConfigModal);
 
   useEffect(() => {
     function handleOutside(e: MouseEvent) {
       const target = e.target as Node;
-      if (showPlusMenu && plusMenuRef.current && !plusMenuRef.current.contains(target)) {
-        setShowPlusMenu(false);
-      }
-      if (showModeMenu && modeMenuRef.current && !modeMenuRef.current.contains(target)) {
-        setShowModeMenu(false);
-      }
       if (showAccountMenu && accountMenuRef.current && !accountMenuRef.current.contains(target)) {
         setShowAccountMenu(false);
       }
     }
     function handleEsc(e: KeyboardEvent) {
       if (e.key === "Escape") {
-        setShowPlusMenu(false);
-        setShowModeMenu(false);
         setShowAccountMenu(false);
       }
     }
@@ -260,34 +230,11 @@ export default function DashboardPage() {
       document.removeEventListener("mousedown", handleOutside);
       document.removeEventListener("keydown", handleEsc);
     };
-  }, [showPlusMenu, showModeMenu, showAccountMenu]);
+  }, [showAccountMenu]);
 
   async function handleLogout() {
     await apiFetch("/api/auth/logout", { method: "POST" });
     router.replace("/");
-  }
-
-  function handleAssetFiles(filesList: FileList | null) {
-    if (!filesList) return;
-    Array.from(filesList)
-      .slice(0, 5 - assets.length)
-      .forEach((file) => {
-        if (file.size > 1_500_000) {
-          setComposerError(`Asset "${file.name}" exceeds the 1.5MB upload limit.`);
-          return;
-        }
-        void readFileAsBase64(file).then((base64) => {
-          if (!base64) return;
-          setAssets((prev) => [
-            ...prev.slice(0, 4),
-            {
-              filename: file.name,
-              base64,
-              mimeType: file.type || "application/octet-stream",
-            },
-          ]);
-        });
-      });
   }
 
   async function submitHeroPrompt() {
@@ -310,10 +257,8 @@ export default function DashboardPage() {
     try {
       const res = await apiFetch<{ project?: ProjectRecord }>("/api/projects", {
         json: {
-          name: optionalName.trim().length >= 2 ? optionalName.trim() : undefined,
           prompt: trimmedPrompt,
-          assets: assets.length > 0 ? assets : undefined,
-          requirePlanApproval,
+          requirePlanApproval: true,
           requireDbSetup: true,
           githubVisibility: "private",
         },
@@ -521,8 +466,8 @@ export default function DashboardPage() {
         </header>
 
         {/* Prompt-First Centered Hero Composer */}
-        <section className="relative z-10 px-6 pt-12 pb-16 sm:pt-16 sm:pb-20">
-          <div className="max-w-3xl mx-auto text-center space-y-6">
+        <section className="relative z-10 px-6 pt-14 pb-18 sm:pt-20 sm:pb-24">
+          <div className="max-w-4xl mx-auto text-center space-y-7">
             <h1 className="text-3xl sm:text-5xl font-semibold tracking-tight text-white drop-shadow-sm">
               What&apos;s on your mind, {firstName}?
             </h1>
@@ -534,14 +479,13 @@ export default function DashboardPage() {
               }}
               className="text-left"
             >
-              <div className="rounded-[26px] border border-white/15 bg-[#15171D]/92 shadow-[0_24px_80px_rgba(0,0,0,0.65)] backdrop-blur-xl p-4 sm:p-5 focus-within:border-[#FFC900]/60 transition">
+              <div className="rounded-[28px] border border-white/15 bg-[#15171D]/92 shadow-[0_24px_80px_rgba(0,0,0,0.65)] backdrop-blur-xl px-6 py-5 flex items-end gap-4 focus-within:border-[#FFC900]/60 transition">
                 <label htmlFor="hero-prompt" className="sr-only">
-                  Describe the full-stack Next.js app you want to build
+                  Describe the product or app you want to build
                 </label>
                 <textarea
-                  ref={heroPromptRef}
                   id="hero-prompt"
-                  rows={3}
+                  rows={4}
                   value={prompt}
                   onChange={(e) => {
                     setPrompt(e.target.value);
@@ -553,197 +497,22 @@ export default function DashboardPage() {
                       if (!creating) void submitHeroPrompt();
                     }
                   }}
-                  placeholder="Describe your Next.js 16 + Prisma + Supabase app — e.g. SaaS invoicing portal with RBAC roles, S3 receipts, and Stripe billing..."
-                  className="w-full bg-transparent text-base text-[#F5F3EF] placeholder:text-neutral-400 resize-none focus:outline-none leading-relaxed"
+                  placeholder="Describe the product you want to build — e.g. A client booking and invoicing portal where teams manage projects, track payments, and share files..."
+                  className="flex-1 min-w-0 min-h-[112px] bg-transparent text-base sm:text-[17px] text-[#F5F3EF] placeholder:text-neutral-400 resize-none focus:outline-none leading-relaxed"
                 />
 
-                {/* Optional attachment summary pills */}
-                {(assets.length > 0 || optionalName.trim()) && (
-                  <div className="flex flex-wrap items-center gap-1.5 pb-3">
-                    {optionalName.trim() && (
-                      <span className="inline-flex items-center gap-1.5 text-[11px] px-2.5 py-1 rounded-full bg-white/5 border border-white/10 text-neutral-200">
-                        Site: {optionalName.trim()}
-                        <button
-                          type="button"
-                          onClick={() => setOptionalName("")}
-                          aria-label="Clear optional site name"
-                          className="text-neutral-400 hover:text-white"
-                        >
-                          <X className="w-3 h-3" />
-                        </button>
-                      </span>
-                    )}
-                    {assets.map((a) => (
-                      <span
-                        key={a.filename}
-                        className="inline-flex items-center gap-1.5 text-[11px] px-2.5 py-1 rounded-full bg-white/5 border border-white/10 text-neutral-200"
-                      >
-                        <ImagePlus className="w-3 h-3 text-[#FFC900]" />
-                        {a.filename}
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setAssets((prev) => prev.filter((item) => item.filename !== a.filename))
-                          }
-                          aria-label={`Remove ${a.filename}`}
-                          className="text-neutral-400 hover:text-white"
-                        >
-                          <X className="w-3 h-3" />
-                        </button>
-                      </span>
-                    ))}
-                  </div>
-                )}
-
-                {/* Bottom Action Toolbar */}
-                <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-white/10">
-                  <div className="flex items-center gap-2">
-                    {/* + Menu */}
-                    <div ref={plusMenuRef} className="relative">
-                      <button
-                        type="button"
-                        aria-haspopup="menu"
-                        aria-expanded={showPlusMenu}
-                        aria-label="Attach logo, secrets, or options"
-                        onClick={() => {
-                          setShowPlusMenu((v) => !v);
-                          setShowModeMenu(false);
-                        }}
-                        className="w-9 h-9 rounded-full border border-white/15 bg-white/5 hover:bg-white/10 text-neutral-200 flex items-center justify-center transition"
-                      >
-                        <Plus className="w-4 h-4" />
-                      </button>
-
-                      {showPlusMenu && (
-                        <div
-                          role="menu"
-                          className="absolute left-0 bottom-11 z-30 w-64 rounded-xl border border-[#262933] bg-[#0F1115] shadow-2xl p-1.5 space-y-0.5 text-xs"
-                        >
-                          <button
-                            type="button"
-                            role="menuitem"
-                            onClick={() => {
-                              setShowPlusMenu(false);
-                              fileInputRef.current?.click();
-                            }}
-                            className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-left text-neutral-200 hover:bg-white/5"
-                          >
-                            <ImagePlus className="w-3.5 h-3.5 text-[#FFC900]" />
-                            <span>Upload Logo / Brand Asset</span>
-                          </button>
-                          <button
-                            type="button"
-                            role="menuitem"
-                            onClick={() => {
-                              setShowPlusMenu(false);
-                              setShowPreConfigModal(true);
-                            }}
-                            className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-left text-neutral-200 hover:bg-white/5"
-                          >
-                            <Sparkles className="w-3.5 h-3.5 text-[#FFC900]" />
-                            <span>Set Optional Site Name</span>
-                          </button>
-                        </div>
-                      )}
-
-                      <input
-                        ref={fileInputRef}
-                        type="file"
-                        accept="image/*,.svg"
-                        multiple
-                        className="sr-only"
-                        onChange={(e) => handleAssetFiles(e.target.files)}
-                      />
-                    </div>
-
-                    <span className="text-[11px] text-neutral-400 hidden sm:inline">
-                      DB password &amp; site style are asked right inside your workspace.
-                    </span>
-                  </div>
-
-                  <div className="flex items-center gap-2">
-                    {/* Mode Switcher */}
-                    <div ref={modeMenuRef} className="relative">
-                      <button
-                        type="button"
-                        aria-haspopup="menu"
-                        aria-expanded={showModeMenu}
-                        onClick={() => {
-                          setShowModeMenu((v) => !v);
-                          setShowPlusMenu(false);
-                        }}
-                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium text-neutral-200 bg-white/5 border border-white/10 hover:border-white/25 transition"
-                      >
-                        <Sparkles className="w-3.5 h-3.5 text-[#FFC900]" />
-                        <span>{requirePlanApproval ? "Plan First" : "Fast Build"}</span>
-                        <ChevronDown className="w-3.5 h-3.5 text-neutral-400" />
-                      </button>
-
-                      {showModeMenu && (
-                        <div
-                          role="menu"
-                          className="absolute right-0 bottom-11 z-30 w-64 rounded-xl border border-[#262933] bg-[#0F1115] shadow-2xl p-1.5 space-y-1 text-xs"
-                        >
-                          <button
-                            type="button"
-                            role="menuitemradio"
-                            aria-checked={requirePlanApproval}
-                            onClick={() => {
-                              setRequirePlanApproval(true);
-                              setShowModeMenu(false);
-                            }}
-                            className="w-full text-left px-3 py-2 rounded-lg hover:bg-white/5 flex items-start justify-between gap-2"
-                          >
-                            <div>
-                              <div className="font-medium text-[#F5F3EF]">Plan First (Recommended)</div>
-                              <div className="text-[11px] text-neutral-400">
-                                Clarifies brand/RBAC, pauses for plan review before writing code.
-                              </div>
-                            </div>
-                            {requirePlanApproval && (
-                              <Check className="w-3.5 h-3.5 text-[#FFC900] shrink-0 mt-0.5" />
-                            )}
-                          </button>
-
-                          <button
-                            type="button"
-                            role="menuitemradio"
-                            aria-checked={!requirePlanApproval}
-                            onClick={() => {
-                              setRequirePlanApproval(false);
-                              setShowModeMenu(false);
-                            }}
-                            className="w-full text-left px-3 py-2 rounded-lg hover:bg-white/5 flex items-start justify-between gap-2"
-                          >
-                            <div>
-                              <div className="font-medium text-[#F5F3EF]">Fast Build</div>
-                              <div className="text-[11px] text-neutral-400">
-                                Clarifies requirements, then auto-approves the architecture plan.
-                              </div>
-                            </div>
-                            {!requirePlanApproval && (
-                              <Check className="w-3.5 h-3.5 text-[#FFC900] shrink-0 mt-0.5" />
-                            )}
-                          </button>
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Submit Circular CTA */}
-                    <button
-                      type="submit"
-                      disabled={creating}
-                      aria-label="Start building project"
-                      className={`w-9 h-9 rounded-full flex items-center justify-center transition disabled:opacity-50 ${
-                        prompt.trim().length >= 3
-                          ? "bg-[#FFC900] text-[#08090B] hover:brightness-110 shadow-md"
-                          : "bg-white/15 text-neutral-300 hover:bg-white/25"
-                      }`}
-                    >
-                      <ArrowUp className="w-4 h-4" />
-                    </button>
-                  </div>
-                </div>
+                <button
+                  type="submit"
+                  disabled={creating}
+                  aria-label="Start building project"
+                  className={`w-11 h-11 shrink-0 rounded-full flex items-center justify-center transition disabled:opacity-50 ${
+                    prompt.trim().length >= 3
+                      ? "bg-[#FFC900] text-[#08090B] hover:brightness-110 shadow-md"
+                      : "bg-white/15 text-neutral-300 hover:bg-white/25"
+                  }`}
+                >
+                  <ArrowUp className="w-5 h-5" />
+                </button>
               </div>
 
               {composerError && (
@@ -1058,62 +827,6 @@ export default function DashboardPage() {
                 <ExternalLink className="w-3.5 h-3.5 text-neutral-400" />
               )}
             </a>
-          </div>
-        </div>
-      </dialog>
-
-      {/* Native Optional Site Name Dialog */}
-      <dialog
-        ref={preConfigDialogRef}
-        aria-labelledby="preconfig-title"
-        onCancel={() => setShowPreConfigModal(false)}
-      >
-        <div className="w-[min(92vw,34rem)] rounded-2xl border border-[#1B1E24] bg-[#0F1115] p-6 space-y-5 shadow-2xl">
-          <div className="flex items-center justify-between">
-            <h1 id="preconfig-title" className="text-base font-semibold text-[#F5F3EF]">
-              Optional Project Settings
-            </h1>
-            <button
-              type="button"
-              onClick={() => setShowPreConfigModal(false)}
-              aria-label="Close optional settings modal"
-              className="text-neutral-500 hover:text-[#F5F3EF] p-1"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-
-          <div className="space-y-4 text-xs">
-            <div className="space-y-1.5">
-              <label htmlFor="opt-site-name" className="block text-neutral-300 font-medium">
-                Site / Project Name (optional — AI can ask or suggest later)
-              </label>
-              <input
-                id="opt-site-name"
-                type="text"
-                autoFocus
-                value={optionalName}
-                onChange={(e) => setOptionalName(e.target.value)}
-                placeholder="Leave blank so AI asks your site name"
-                className="w-full px-3 py-2.5 rounded-lg border border-[#1B1E24] bg-[#08090B] text-sm text-[#F5F3EF] placeholder:text-neutral-500 focus:outline-none focus:border-[#FFC900]"
-              />
-            </div>
-
-            <div className="rounded-xl border border-[#1B1E24] bg-[#08090B] p-3 text-neutral-400 leading-relaxed">
-              App environment variables (API keys, webhook secrets, public URLs, numeric or
-              boolean flags) are automatically declared with their types after AI planning so you
-              only fill in what your app actually needs.
-            </div>
-          </div>
-
-          <div className="flex justify-end">
-            <button
-              type="button"
-              onClick={() => setShowPreConfigModal(false)}
-              className="px-4 py-2 rounded-lg bg-[#FFC900] text-[#08090B] text-xs font-semibold hover:brightness-110 transition"
-            >
-              Done
-            </button>
           </div>
         </div>
       </dialog>

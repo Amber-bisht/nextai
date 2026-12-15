@@ -2,8 +2,12 @@
 
 import { memo, useState } from "react";
 import { Loader2, MessageSquareText, Send, X } from "lucide-react";
-import { MIN_FOLLOW_UP_PROMPT_CHARS } from "@/lib/types";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { ScrollArea } from "@/components/ui/scroll-area";
 import type { ConversationTurnRecord } from "@/components/WorkspacePhase4Panels";
+import { MIN_FOLLOW_UP_PROMPT_CHARS } from "@/lib/types";
 
 /** Newest "ask" turn that carries an answer, if any. */
 export function latestAskAnswer(turns: ConversationTurnRecord[] | undefined): ConversationTurnRecord | null {
@@ -50,28 +54,35 @@ export const FollowUpComposer = memo(function FollowUpComposer({
   const showAsk = askTurn && askTurn.id !== dismissedAskId;
 
   return (
-    <div className="border-t border-[#1B1E24]">
+    <div className="border-t border-border">
       {showAsk && (
-        <div className="mx-3 mt-3 rounded-lg border border-[#1B1E24] bg-[#0F1115] p-2.5 space-y-1.5 text-xs">
-          <div className="flex items-start justify-between gap-2">
-            <span className="flex items-center gap-1.5 text-[11px] font-medium text-[#FFC900]">
-              <MessageSquareText className="w-3.5 h-3.5" />
-              Answer
-            </span>
-            <button
-              type="button"
-              onClick={() => setDismissedAskId(askTurn.id)}
-              aria-label="Dismiss answer"
-              className="text-neutral-500 hover:text-[#F5F3EF]"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
-          <p className="text-[11px] text-neutral-400 line-clamp-2">{askTurn.prompt}</p>
-          <p className="text-neutral-200 whitespace-pre-wrap leading-relaxed max-h-48 overflow-y-auto">
-            {askTurn.answer}
-          </p>
-        </div>
+        <Card size="sm" className="mx-3 mt-3 bg-card text-xs">
+          <CardHeader className="pb-1">
+            <div className="flex items-start justify-between gap-2">
+              <CardTitle className="flex items-center gap-1.5 text-[11px] font-medium text-primary">
+                <MessageSquareText className="w-3.5 h-3.5" />
+                Answer
+              </CardTitle>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                onClick={() => setDismissedAskId(askTurn.id)}
+                aria-label="Dismiss answer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </Button>
+            </div>
+          </CardHeader>
+          <CardContent className="space-y-1.5">
+            <p className="text-[11px] text-muted-foreground line-clamp-2">{askTurn.prompt}</p>
+            <ScrollArea className="max-h-48">
+              <p className="text-neutral-200 whitespace-pre-wrap leading-relaxed pr-2">
+                {askTurn.answer}
+              </p>
+            </ScrollArea>
+          </CardContent>
+        </Card>
       )}
 
       <form
@@ -81,7 +92,7 @@ export const FollowUpComposer = memo(function FollowUpComposer({
         }}
         className="p-3 space-y-1.5"
       >
-        <div className="flex items-center justify-between gap-2 text-[11px] text-neutral-500">
+        <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
           <span>Ask a question, request a change, or add a feature</span>
           <label className="inline-flex items-center gap-1.5 text-neutral-400 cursor-pointer shrink-0">
             <input
@@ -95,7 +106,7 @@ export const FollowUpComposer = memo(function FollowUpComposer({
           </label>
         </div>
         <div className="flex items-center gap-2">
-          <input
+          <Input
             type="text"
             disabled={!canFollowUp || iterating}
             value={prompt}
@@ -110,22 +121,23 @@ export const FollowUpComposer = memo(function FollowUpComposer({
             aria-describedby={tooShort ? "follow-up-hint" : undefined}
             placeholder={
               canFollowUp
-                ? "e.g. Add RBAC admin portal or Stripe checkout..."
+                ? "e.g. Add a team dashboard, customer checkout, or dark-mode polish..."
                 : "Wait for current phase to finish..."
             }
-            className="flex-1 px-3 py-2 rounded-lg border border-[#1B1E24] bg-[#0F1115] text-xs text-[#F5F3EF] placeholder:text-neutral-500 focus:outline-none focus:border-[#FFC900] disabled:opacity-50"
+            className="h-9 flex-1 bg-card text-xs"
           />
-          <button
+          <Button
             type="submit"
+            size="icon"
             disabled={!canSend}
             aria-label="Send follow-up change request"
-            className="p-2 rounded-lg bg-[#FFC900] text-[#08090B] hover:brightness-110 disabled:opacity-40"
+            className="h-9 w-9 shrink-0"
           >
             {iterating ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
-          </button>
+          </Button>
         </div>
         {tooShort && (
-          <p id="follow-up-hint" className="text-[11px] text-neutral-500">
+          <p id="follow-up-hint" className="text-[11px] text-muted-foreground">
             Enter at least {MIN_FOLLOW_UP_PROMPT_CHARS} characters.
           </p>
         )}

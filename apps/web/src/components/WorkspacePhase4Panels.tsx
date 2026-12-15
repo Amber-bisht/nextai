@@ -15,6 +15,17 @@ import {
   XCircle,
 } from "lucide-react";
 import { DiffPatchView, WORKSPACE_DIFF_TONES } from "@/components/DiffPatchView";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { ScrollArea } from "@/components/ui/scroll-area";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 
 export interface ConversationTurnRecord {
   id: string;
@@ -224,11 +235,11 @@ export function LiveTokenStreamCard({
   if (!isBuilding && !streamText) return null;
 
   return (
-    <div className="rounded-xl border border-[#1B1E24] bg-[#0F1115] overflow-hidden font-sans">
-      <div className="px-3 py-2 border-b border-[#1B1E24] flex items-center justify-between gap-2">
+    <Card size="sm" className="bg-card overflow-hidden font-sans gap-0 py-0">
+      <div className="px-3 py-2 border-b border-border flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
-          <Sparkles className="w-3.5 h-3.5 text-[#FFC900] shrink-0" />
-          <span className="text-[11px] font-semibold text-[#F5F3EF] truncate">
+          <Sparkles className="w-3.5 h-3.5 text-primary shrink-0" />
+          <span className="text-[11px] font-semibold text-foreground truncate">
             Live Model Stream ({streamRole || activePhase})
           </span>
         </div>
@@ -240,24 +251,26 @@ export function LiveTokenStreamCard({
             />
           )}
           {streamText && (
-            <button
+            <Button
               type="button"
+              variant="ghost"
+              size="xs"
               onClick={onClear}
-              className="text-[10px] text-neutral-400 hover:text-[#F5F3EF]"
+              className="h-5 px-1.5 text-[10px] text-muted-foreground hover:text-foreground"
             >
               Clear
-            </button>
+            </Button>
           )}
         </div>
       </div>
       <pre
         ref={preRef}
         aria-live="off"
-        className="p-2.5 max-h-40 overflow-y-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-neutral-300 bg-[#08090B]"
+        className="p-2.5 max-h-40 overflow-y-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-neutral-300 bg-background"
       >
         {streamText || `Waiting for streamed tokens in ${activePhase.replaceAll("_", " ")}...`}
       </pre>
-    </div>
+    </Card>
   );
 }
 
@@ -311,17 +324,18 @@ export const ConversationMemoryCard = memo(function ConversationMemoryCard({
                   <span className="uppercase tracking-wide font-semibold text-[#FFC900] text-[10px]">
                     {TURN_MODE_LABELS[t.mode] ?? t.mode}
                   </span>
-                  <div className="flex items-center gap-1.5 text-[10px] text-neutral-400">
+                  <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
                     <span>{t.creditsUsed.toFixed(2)} cr</span>
-                    <span
-                      className={`px-1.5 py-0.5 rounded border ${
+                    <Badge
+                      variant="outline"
+                      className={`h-4 px-1.5 rounded text-[10px] ${
                         t.status === "READY"
                           ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
                           : "border-rose-500/40 bg-rose-500/10 text-rose-300"
                       }`}
                     >
                       {t.status}
-                    </span>
+                    </Badge>
                   </div>
                 </div>
                 <p className="text-[#F5F3EF] line-clamp-2 font-medium">{t.prompt}</p>
@@ -389,63 +403,64 @@ export const DiffAndCheckpointsPanel = memo(function DiffAndCheckpointsPanel({
   return (
     <div className="flex flex-col h-full min-h-[540px] bg-[#08090B]">
       {/* Controls Bar */}
-      <div className="border-b border-[#1B1E24] px-4 py-3 flex flex-wrap items-center justify-between gap-3 bg-[#0F1115]/60">
+      <div className="border-b border-border px-4 py-3 flex flex-wrap items-center justify-between gap-3 bg-card/60">
         <div className="flex flex-wrap items-center gap-3 text-xs">
           <div className="flex items-center gap-1.5">
-            <label htmlFor="diff-from-select" className="text-neutral-400">
+            <label htmlFor="diff-from-select" className="text-muted-foreground">
               From
             </label>
-            <select
-              id="diff-from-select"
-              value={fromHash}
-              onChange={(e) => onChangeFrom(e.target.value)}
-              className="px-2.5 py-1.5 rounded-lg border border-[#1B1E24] bg-[#08090B] text-xs font-mono text-[#F5F3EF]"
+            <Select
+              value={fromHash || "__base__"}
+              onValueChange={(v) => onChangeFrom(v === "__base__" ? "" : v)}
             >
-              <option value="">Base Checkpoint</option>
-              {checkpoints.map((cp) => (
-                <option key={cp.hash} value={cp.hash}>
-                  {cp.shortHash} — {cp.message.slice(0, 32)}
-                </option>
-              ))}
-            </select>
+              <SelectTrigger id="diff-from-select" size="sm" className="bg-background text-xs font-mono min-w-[160px]">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="__base__">Base Checkpoint</SelectItem>
+                {checkpoints.map((cp) => (
+                  <SelectItem key={cp.hash} value={cp.hash}>
+                    {cp.shortHash} — {cp.message.slice(0, 32)}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
           </div>
 
           <div className="flex items-center gap-1.5">
-            <label htmlFor="diff-to-select" className="text-neutral-400">
+            <label htmlFor="diff-to-select" className="text-muted-foreground">
               To
             </label>
-            <select
-              id="diff-to-select"
-              value={toHash}
-              onChange={(e) => onChangeTo(e.target.value)}
-              className="px-2.5 py-1.5 rounded-lg border border-[#1B1E24] bg-[#08090B] text-xs font-mono text-[#F5F3EF]"
+            <Select
+              value={toHash || "__head__"}
+              onValueChange={(v) => onChangeTo(v === "__head__" ? "" : v)}
             >
-              <option value="">Latest HEAD</option>
-              {checkpoints.map((cp) => (
-                <option key={cp.hash} value={cp.hash}>
-                  {cp.shortHash} — {cp.message.slice(0, 32)}
-                </option>
-              ))}
-            </select>
+              <SelectTrigger id="diff-to-select" size="sm" className="bg-background text-xs font-mono min-w-[160px]">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="__head__">Latest HEAD</SelectItem>
+                {checkpoints.map((cp) => (
+                  <SelectItem key={cp.hash} value={cp.hash}>
+                    {cp.shortHash} — {cp.message.slice(0, 32)}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={onRefresh}
-          disabled={loading}
-          className="px-3 py-1.5 rounded-lg border border-[#1B1E24] bg-[#0F1115] text-xs text-neutral-300 hover:text-[#F5F3EF] flex items-center gap-1.5"
-        >
+        <Button type="button" variant="outline" size="sm" onClick={onRefresh} disabled={loading}>
           <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
           Refresh Diff
-        </button>
+        </Button>
       </div>
 
       {/* Checkpoint Timeline + Rollback Bar */}
-      <div className="border-b border-[#1B1E24] px-4 py-3 bg-[#08090B]">
+      <div className="border-b border-border px-4 py-3 bg-background">
         <div className="flex items-center justify-between mb-2">
-          <span className="text-[11px] uppercase tracking-wider text-neutral-500 font-medium flex items-center gap-1.5">
-            <GitBranch className="w-3.5 h-3.5 text-[#FFC900]" />
+          <span className="text-[11px] uppercase tracking-wider text-muted-foreground font-medium flex items-center gap-1.5">
+            <GitBranch className="w-3.5 h-3.5 text-primary" />
             Git Checkpoints ({checkpoints.length})
           </span>
           {!sandboxLive && (
@@ -456,49 +471,56 @@ export const DiffAndCheckpointsPanel = memo(function DiffAndCheckpointsPanel({
         </div>
 
         {checkpoints.length === 0 ? (
-          <p className="text-xs text-neutral-500">No checkpoints recorded yet.</p>
+          <p className="text-xs text-muted-foreground">No checkpoints recorded yet.</p>
         ) : (
           <div className="flex gap-2 overflow-x-auto pb-1">
             {checkpoints.map((cp, idx) => {
               const isCurrent = cp.hash === currentHash;
               const prevHash = idx > 0 ? checkpoints[idx - 1]!.hash : "";
               return (
-                <div
+                <Card
                   key={cp.hash}
-                  className={`shrink-0 rounded-lg border p-2.5 w-60 space-y-1.5 ${
+                  size="sm"
+                  className={`shrink-0 w-60 gap-1.5 py-2.5 ${
                     isCurrent
-                      ? "border-[#FFC900]/50 bg-[#FFC900]/10"
-                      : "border-[#1B1E24] bg-[#0F1115]"
+                      ? "border-primary/50 ring-primary/35 bg-primary/10"
+                      : "bg-card"
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-mono text-[11px] text-[#FFC900]">{cp.shortHash}</span>
-                    <span className="text-[10px] text-neutral-500">
-                      {new Date(cp.timestamp).toLocaleTimeString()}
-                    </span>
-                  </div>
-                  <p className="text-xs text-[#F5F3EF] truncate">{cp.message}</p>
-                  <div className="flex items-center gap-1.5 pt-1">
-                    {prevHash && (
-                      <button
+                  <CardContent className="px-2.5 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono text-[11px] text-primary">{cp.shortHash}</span>
+                      <span className="text-[10px] text-muted-foreground">
+                        {new Date(cp.timestamp).toLocaleTimeString()}
+                      </span>
+                    </div>
+                    <p className="text-xs text-foreground truncate">{cp.message}</p>
+                    <div className="flex items-center gap-1.5 pt-1">
+                      {prevHash && (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="xs"
+                          onClick={() => onSelectCompare(prevHash, cp.hash)}
+                          className="text-[10px]"
+                        >
+                          View Delta
+                        </Button>
+                      )}
+                      <Button
                         type="button"
-                        onClick={() => onSelectCompare(prevHash, cp.hash)}
-                        className="px-2 py-1 rounded border border-[#1B1E24] bg-[#08090B] text-[10px] text-neutral-300 hover:text-white"
+                        variant="outline"
+                        size="xs"
+                        disabled={!sandboxLive || rollingBack}
+                        onClick={() => onRequestRollback(cp)}
+                        className="border-amber-500/40 bg-amber-500/10 text-[10px] text-amber-300 hover:bg-amber-500/20 hover:text-amber-200 ml-auto"
                       >
-                        View Delta
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      disabled={!sandboxLive || rollingBack}
-                      onClick={() => onRequestRollback(cp)}
-                      className="px-2 py-1 rounded border border-amber-500/40 bg-amber-500/10 text-[10px] text-amber-300 hover:bg-amber-500/20 disabled:opacity-40 flex items-center gap-1 ml-auto"
-                    >
-                      <RotateCcw className="w-3 h-3" />
-                      Rollback
-                    </button>
-                  </div>
-                </div>
+                        <RotateCcw className="w-3 h-3" />
+                        Rollback
+                      </Button>
+                    </div>
+                  </CardContent>
+                </Card>
               );
             })}
           </div>
@@ -507,63 +529,67 @@ export const DiffAndCheckpointsPanel = memo(function DiffAndCheckpointsPanel({
 
       {/* Main Diff Split */}
       {diff?.note ? (
-        <div className="p-6 text-xs text-neutral-400">{diff.note}</div>
+        <div className="p-6 text-xs text-muted-foreground">{diff.note}</div>
       ) : !diff || diff.files.length === 0 ? (
         <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-2">
           <FileDiff className="w-7 h-7 text-neutral-600" />
           <p className="text-sm text-neutral-300 font-medium">No file changes between selected checkpoints</p>
-          <p className="text-xs text-neutral-500">
+          <p className="text-xs text-muted-foreground">
             Select two different commits above or complete a code generation pass to inspect diffs.
           </p>
         </div>
       ) : (
         <div className="flex-1 grid grid-cols-12 min-h-0">
-          <div className="col-span-4 border-r border-[#1B1E24] overflow-y-auto p-2 space-y-1 bg-[#08090B]">
-            {diff.files.map((f) => {
-              const selected = activeFile?.path === f.path;
-              return (
-                <button
-                  key={f.path}
-                  type="button"
-                  onClick={() => setSelectedDiffFile(f.path)}
-                  className={`w-full text-left px-2.5 py-2 rounded-lg text-xs font-mono space-y-1 transition ${
-                    selected
-                      ? "bg-[#FFC900]/15 text-[#FFC900] border border-[#FFC900]/30"
-                      : "text-neutral-300 hover:bg-[#0F1115] border border-transparent"
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="truncate">{f.path}</span>
-                    <span
-                      className={`text-[10px] uppercase shrink-0 ${
-                        f.status === "added"
-                          ? "text-emerald-400"
-                          : f.status === "deleted"
-                            ? "text-rose-400"
-                            : "text-amber-300"
-                      }`}
-                    >
-                      {f.status}
-                    </span>
-                  </div>
-                  <div className="text-[10px] text-neutral-500 flex gap-2">
-                    <span className="text-emerald-400">+{f.additions}</span>
-                    <span className="text-rose-400">-{f.deletions}</span>
-                  </div>
-                </button>
-              );
-            })}
-          </div>
+          <ScrollArea className="col-span-4 border-r border-border bg-background h-full max-h-[calc(100vh-18rem)]">
+            <div className="p-2 space-y-1">
+              {diff.files.map((f) => {
+                const selected = activeFile?.path === f.path;
+                return (
+                  <button
+                    key={f.path}
+                    type="button"
+                    onClick={() => setSelectedDiffFile(f.path)}
+                    className={`w-full text-left px-2.5 py-2 rounded-lg text-xs font-mono space-y-1 transition ${
+                      selected
+                        ? "bg-primary/15 text-primary border border-primary/30"
+                        : "text-neutral-300 hover:bg-card border border-transparent"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate">{f.path}</span>
+                      <span
+                        className={`text-[10px] uppercase shrink-0 ${
+                          f.status === "added"
+                            ? "text-emerald-400"
+                            : f.status === "deleted"
+                              ? "text-rose-400"
+                              : "text-amber-300"
+                        }`}
+                      >
+                        {f.status}
+                      </span>
+                    </div>
+                    <div className="text-[10px] text-muted-foreground flex gap-2">
+                      <span className="text-emerald-400">+{f.additions}</span>
+                      <span className="text-rose-400">-{f.deletions}</span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </ScrollArea>
 
-          <div className="col-span-8 overflow-auto bg-[#0F1115]/40 p-3 font-mono text-xs">
-            {activeFile ? (
-              <DiffPatchView
-                patch={activeFile.patch}
-                tones={WORKSPACE_DIFF_TONES}
-                className="space-y-0.5"
-              />
-            ) : null}
-          </div>
+          <ScrollArea className="col-span-8 bg-card/40 h-full max-h-[calc(100vh-18rem)]">
+            <div className="p-3 font-mono text-xs">
+              {activeFile ? (
+                <DiffPatchView
+                  patch={activeFile.patch}
+                  tones={WORKSPACE_DIFF_TONES}
+                  className="space-y-0.5"
+                />
+              ) : null}
+            </div>
+          </ScrollArea>
         </div>
       )}
     </div>
@@ -596,15 +622,10 @@ export const TracesAndTelemetryPanel = memo(function TracesAndTelemetryPanel({
             <p className="text-[11px] font-mono text-neutral-500">Trace ID: {data.traceId}</p>
           )}
         </div>
-        <button
-          type="button"
-          onClick={onRefresh}
-          disabled={loading}
-          className="px-3 py-1.5 rounded-lg border border-[#1B1E24] bg-[#0F1115] text-xs text-neutral-300 hover:text-[#F5F3EF] flex items-center gap-1.5"
-        >
+        <Button type="button" variant="outline" size="sm" onClick={onRefresh} disabled={loading}>
           <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
           Refresh Traces
-        </button>
+        </Button>
       </div>
 
       {/* KPI Cards */}
@@ -624,25 +645,28 @@ export const TracesAndTelemetryPanel = memo(function TracesAndTelemetryPanel({
             value: `${(data?.summary.totalCredits ?? 0).toFixed(3)} cr`,
           },
         ].map((card) => (
-          <div
-            key={card.label}
-            className="rounded-xl border border-[#1B1E24] bg-[#0F1115] p-3.5 space-y-1"
-          >
-            <p className="text-[11px] text-neutral-400">{card.label}</p>
-            <p className="text-base font-semibold text-[#F5F3EF] font-mono">{card.value}</p>
-          </div>
+          <Card key={card.label} size="sm" className="bg-card gap-1 py-3">
+            <CardHeader className="px-3.5 pb-0">
+              <CardTitle className="text-[11px] font-normal text-muted-foreground">
+                {card.label}
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="px-3.5">
+              <p className="text-base font-semibold text-foreground font-mono">{card.value}</p>
+            </CardContent>
+          </Card>
         ))}
       </div>
 
       {/* Span Table */}
-      <div className="rounded-xl border border-[#1B1E24] bg-[#0F1115] overflow-hidden">
+      <Card className="bg-card overflow-hidden py-0 gap-0">
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse text-xs">
-            <caption className="px-4 py-2.5 text-left text-xs font-medium text-neutral-400 border-b border-[#1B1E24]">
+            <caption className="px-4 py-2.5 text-left text-xs font-medium text-muted-foreground border-b border-border">
               Chronological Execution Spans ({data?.spans.length ?? 0})
             </caption>
             <thead>
-              <tr className="border-b border-[#1B1E24] text-[11px] text-neutral-400 bg-[#08090B]">
+              <tr className="border-b border-border text-[11px] text-muted-foreground bg-background">
                 <th scope="col" className="px-3 py-2 font-medium">
                   Kind
                 </th>
@@ -669,7 +693,7 @@ export const TracesAndTelemetryPanel = memo(function TracesAndTelemetryPanel({
             <tbody>
               {!data || data.spans.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="px-4 py-6 text-center text-neutral-500">
+                  <td colSpan={7} className="px-4 py-6 text-center text-muted-foreground">
                     No trace spans recorded for this run yet.
                   </td>
                 </tr>
@@ -677,16 +701,16 @@ export const TracesAndTelemetryPanel = memo(function TracesAndTelemetryPanel({
                 data.spans.map((sp) => {
                   const pct = Math.max(4, Math.round((sp.durationMs / maxSpanMs) * 100));
                   return (
-                    <tr key={sp.id} className="border-b border-[#1B1E24]/70 hover:bg-[#1B1E24]/30">
+                    <tr key={sp.id} className="border-b border-border/70 hover:bg-secondary/40">
                       <td className="px-3 py-2">
-                        <span className="px-1.5 py-0.5 rounded text-[10px] font-mono border border-[#1B1E24] bg-[#08090B] text-[#FFC900]">
+                        <Badge variant="outline" className="h-5 px-1.5 rounded text-[10px] font-mono bg-background text-primary">
                           {sp.kind}
-                        </span>
+                        </Badge>
                       </td>
-                      <td className="px-3 py-2 font-mono text-[#F5F3EF]">
+                      <td className="px-3 py-2 font-mono text-foreground">
                         <div>{sp.name}</div>
                         {sp.phase && (
-                          <div className="text-[10px] text-neutral-500">{sp.phase}</div>
+                          <div className="text-[10px] text-muted-foreground">{sp.phase}</div>
                         )}
                       </td>
                       <td className="px-3 py-2 text-neutral-300 font-mono text-[11px]">
@@ -694,12 +718,12 @@ export const TracesAndTelemetryPanel = memo(function TracesAndTelemetryPanel({
                       </td>
                       <td className="px-3 py-2 font-mono text-neutral-300 min-w-[120px]">
                         <div className="flex items-center gap-2">
-                          <Clock className="w-3 h-3 text-neutral-500 shrink-0" />
+                          <Clock className="w-3 h-3 text-muted-foreground shrink-0" />
                           <span>{sp.durationMs}ms</span>
                         </div>
-                        <div className="mt-1 h-1 w-full bg-[#1B1E24] rounded-full overflow-hidden">
+                        <div className="mt-1 h-1 w-full bg-border rounded-full overflow-hidden">
                           <div
-                            className="h-full bg-[#FFC900]"
+                            className="h-full bg-primary"
                             style={{ width: `${pct}%` }}
                           />
                         </div>
@@ -707,7 +731,7 @@ export const TracesAndTelemetryPanel = memo(function TracesAndTelemetryPanel({
                       <td className="px-3 py-2 font-mono text-neutral-300">
                         {sp.totalTokens > 0 ? sp.totalTokens.toLocaleString() : "—"}
                       </td>
-                      <td className="px-3 py-2 font-mono text-[#FFC900]">
+                      <td className="px-3 py-2 font-mono text-primary">
                         {sp.credits > 0 ? sp.credits.toFixed(3) : "—"}
                       </td>
                       <td className="px-3 py-2">
@@ -734,18 +758,18 @@ export const TracesAndTelemetryPanel = memo(function TracesAndTelemetryPanel({
             </tbody>
           </table>
         </div>
-      </div>
+      </Card>
 
       {/* Itemized Credit Ledger */}
       {data && data.usageEvents.length > 0 && (
-        <div className="rounded-xl border border-[#1B1E24] bg-[#0F1115] overflow-hidden">
+        <Card className="bg-card overflow-hidden py-0 gap-0">
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">
-              <caption className="px-4 py-2.5 text-left text-xs font-medium text-neutral-400 border-b border-[#1B1E24]">
+              <caption className="px-4 py-2.5 text-left text-xs font-medium text-muted-foreground border-b border-border">
                 Usage Credit Ledger ({data.usageEvents.length} recent entries)
               </caption>
               <thead>
-                <tr className="border-b border-[#1B1E24] text-[11px] text-neutral-400 bg-[#08090B]">
+                <tr className="border-b border-border text-[11px] text-muted-foreground bg-background">
                   <th scope="col" className="px-3 py-2 font-medium">
                     Kind
                   </th>
@@ -762,21 +786,21 @@ export const TracesAndTelemetryPanel = memo(function TracesAndTelemetryPanel({
               </thead>
               <tbody>
                 {data.usageEvents.map((u) => (
-                  <tr key={u.id} className="border-b border-[#1B1E24]/70">
-                    <td className="px-3 py-2 font-mono text-[#F5F3EF]">{u.kind}</td>
+                  <tr key={u.id} className="border-b border-border/70">
+                    <td className="px-3 py-2 font-mono text-foreground">{u.kind}</td>
                     <td className="px-3 py-2 font-mono text-neutral-300">
                       {u.provider && u.model ? `${u.provider}/${u.model}` : "runtime"}
                     </td>
                     <td className="px-3 py-2 font-mono text-neutral-300">
                       {u.totalTokens.toLocaleString()}
                     </td>
-                    <td className="px-3 py-2 font-mono text-[#FFC900]">{u.credits.toFixed(3)}</td>
+                    <td className="px-3 py-2 font-mono text-primary">{u.credits.toFixed(3)}</td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
-        </div>
+        </Card>
       )}
     </div>
   );

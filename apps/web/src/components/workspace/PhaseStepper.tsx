@@ -1,6 +1,7 @@
 "use client";
 
 import { memo } from "react";
+import { Badge } from "@/components/ui/badge";
 import type { RunEvent } from "@/lib/types";
 
 export const PIPELINE_PHASES = [
@@ -41,8 +42,8 @@ export const PhaseStepper = memo(function PhaseStepper({
   const failed = currentPhase === "FAILED";
 
   return (
-    <div className="p-4 border-b border-[#1B1E24] space-y-2">
-      <p className="text-[11px] uppercase tracking-wider text-neutral-500 font-medium">
+    <div className="p-4 border-b border-border space-y-2">
+      <p className="text-[11px] uppercase tracking-wider text-muted-foreground font-medium">
         Harness Pipeline
       </p>
       <div className="grid grid-cols-4 gap-1.5">
@@ -54,16 +55,17 @@ export const PhaseStepper = memo(function PhaseStepper({
             : here && failed
               ? "border-rose-500/40 bg-rose-500/10 text-rose-300"
               : here
-                ? "border-[#FFC900]/50 bg-[#FFC900]/15 text-[#FFC900]"
-                : "border-[#1B1E24] bg-[#0F1115] text-neutral-500";
+                ? "border-primary/50 bg-primary/15 text-primary"
+                : "border-border bg-card text-muted-foreground";
           return (
-            <div
+            <Badge
               key={phase}
+              variant="outline"
               aria-current={here ? "step" : undefined}
-              className={`px-2 py-1 rounded text-[10px] font-medium truncate border ${tone}`}
+              className={`w-full justify-start px-2 py-1 h-auto rounded text-[10px] font-medium truncate ${tone}`}
             >
-              {phase.replace("_", " ")}
-            </div>
+              <span className="truncate">{phase.replace("_", " ")}</span>
+            </Badge>
           );
         })}
       </div>
