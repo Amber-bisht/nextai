@@ -353,7 +353,7 @@ export async function analyzePreflight(params: {
       questions.push({
         id: "site_design",
         question: "Choose your site colour palette, theme mode, and style",
-        why: "Wires exact CSS tokens (--app-bg, --app-primary, --app-accent) and design mood before planning.",
+        why: "Sets your app's theme mode, color palette, and visual style before planning.",
         type: "design",
       });
     }
@@ -362,7 +362,7 @@ export async function analyzePreflight(params: {
       questions.push({
         id: "site_logo",
         question: "Upload your brand logo if you have one (optional)",
-        why: "Uploaded logos go into public/assets/; if skipped, the agent generates a clean matching SVG mark.",
+        why: "Upload an image or SVG for your header and branding, or let AI generate a matching mark.",
         type: "asset",
         defaultValue: "Auto-generate matching SVG logo",
       });

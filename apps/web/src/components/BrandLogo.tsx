@@ -115,3 +115,17 @@ export function CreditsCoinIcon({ size = 18, className = "" }: CreditsCoinIconPr
     />
   );
 }
+
+export function SupabaseLogoIcon({ size = 18, className = "" }: CreditsCoinIconProps) {
+  const style: CSSProperties = { width: size, height: size };
+  return (
+    <img
+      src="/supabase-logo.png"
+      alt="Supabase"
+      width={size}
+      height={size}
+      style={style}
+      className={`shrink-0 select-none object-contain inline-block ${className}`}
+    />
+  );
+}

@@ -676,7 +676,7 @@ export class HarnessRunner {
       if (state.requireDbSetup && !state.dbSetupCompleted) {
         emit(
           "AWAITING_DB_SETUP",
-          "Configure Supabase database & password (or skip DB) in the popup to proceed.",
+          "Connect Supabase & enter your database password in the popup to proceed.",
         );
         await flushAll("OK");
         return { state };

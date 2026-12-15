@@ -12,12 +12,12 @@ function eventKey(evt: RunEvent): string {
 
 const EventRow = memo(function EventRow({ evt }: { evt: RunEvent }) {
   return (
-    <div className="leading-relaxed">
-      <span className="text-neutral-600 mr-1.5">
-        [{new Date(evt.timestamp).toLocaleTimeString()}]
+    <div className="leading-relaxed text-[11px] flex items-baseline gap-1.5">
+      <span className="text-neutral-500 tabular-nums shrink-0">
+        {new Date(evt.timestamp).toLocaleTimeString([], { hour12: false })}
       </span>
-      <span className="text-primary mr-1.5">{evt.phase}</span>
-      <span className="text-neutral-300">{evt.message}</span>
+      <span className="text-primary/90 font-medium shrink-0">{evt.phase}</span>
+      <span className="text-neutral-300 break-words">{evt.message}</span>
     </div>
   );
 });

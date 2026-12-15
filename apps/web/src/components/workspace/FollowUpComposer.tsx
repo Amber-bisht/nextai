@@ -93,17 +93,25 @@ export const FollowUpComposer = memo(function FollowUpComposer({
         className="p-3 space-y-1.5"
       >
         <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
-          <span>Ask a question, request a change, or add a feature</span>
-          <label className="inline-flex items-center gap-1.5 text-neutral-400 cursor-pointer shrink-0">
-            <input
-              type="checkbox"
-              checked={reviewPlan}
-              disabled={!canFollowUp || iterating}
-              onChange={(e) => setReviewOverride(e.target.checked)}
-              className="accent-[#FFC900]"
+          <span>Ask a question or request a change</span>
+          <button
+            type="button"
+            disabled={!canFollowUp || iterating}
+            onClick={() => setReviewOverride(!reviewPlan)}
+            aria-pressed={reviewPlan}
+            className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border text-[11px] transition shrink-0 disabled:opacity-50 ${
+              reviewPlan
+                ? "border-primary/40 bg-primary/10 text-primary"
+                : "border-border bg-card text-muted-foreground hover:text-foreground"
+            }`}
+          >
+            <span
+              className={`w-1.5 h-1.5 rounded-full ${
+                reviewPlan ? "bg-primary" : "bg-muted-foreground/50"
+              }`}
             />
             Review plan first
-          </label>
+          </button>
         </div>
         <div className="flex items-center gap-2">
           <Input

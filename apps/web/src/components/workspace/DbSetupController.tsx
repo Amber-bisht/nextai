@@ -5,11 +5,12 @@ import { apiFetch } from "@/lib/api";
 import { useStableCallback } from "@/lib/hooks";
 import {
   DbSetupDialog,
+  type DbWizardStep,
   type SupabaseOrgOption,
   type SupabaseProjectOption,
 } from "@/components/WorkspaceDialogs";
 
-type DbMode = "existing" | "new" | "custom";
+type SupabasePickMode = "existing" | "new";
 
 function generateStrongDbPassword(): string {
   const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*";
@@ -19,8 +20,10 @@ function generateStrongDbPassword(): string {
 }
 
 /**
- * Owns the database-setup form so typing in it does not re-render the whole workspace.
- * Secrets (password, connection URLs) are cleared as soon as the API accepted them.
+ * Owns the 3-step Supabase setup wizard:
+ *  1. Connect Supabase (OAuth per project — required for Postgres, Auth & Storage)
+ *  2. Choose an existing Supabase project or create a new one
+ *  3. Enter (or generate) the database password and verify Postgres
  */
 export const DbSetupController = memo(function DbSetupController({
   open,
@@ -35,21 +38,21 @@ export const DbSetupController = memo(function DbSetupController({
   runId: string | null;
   projectId: string;
   supabaseConnected: boolean;
-  /** Auth status has loaded (so supabaseConnected is meaningful). */
+  /** Project metadata has loaded (so supabaseConnected is meaningful). */
   authKnown: boolean;
   onMinimize: () => void;
   onConfigured: () => void;
 }) {
+  const [step, setStep] = useState<DbWizardStep>("connect");
+  const [dbMode, setDbMode] = useState<SupabasePickMode>("existing");
+  const [loadingSupabase, setLoadingSupabase] = useState(false);
   const [supaProjects, setSupaProjects] = useState<SupabaseProjectOption[]>([]);
   const [supaOrgs, setSupaOrgs] = useState<SupabaseOrgOption[]>([]);
-  const [dbMode, setDbMode] = useState<DbMode>("existing");
   const [selectedSupaId, setSelectedSupaId] = useState("");
   const [selectedOrgId, setSelectedOrgId] = useState("");
   const [newSupaName, setNewSupaName] = useState("");
   const [dbPassword, setDbPassword] = useState("");
   const [showDbPassword, setShowDbPassword] = useState(false);
-  const [customDatabaseUrl, setCustomDatabaseUrl] = useState("");
-  const [customDirectUrl, setCustomDirectUrl] = useState("");
   const [submittingDb, setSubmittingDb] = useState(false);
   const [dbError, setDbError] = useState<string | null>(null);
   // A Supabase project created by an earlier attempt whose db-config step failed (W6):
@@ -67,34 +70,64 @@ export const DbSetupController = memo(function DbSetupController({
   useEffect(() => {
     if (!authKnown) return;
     if (!supabaseConnected) {
-      setDbMode("custom");
+      setStep("connect");
       return;
     }
+
+    setStep((prev) => (prev === "connect" ? "choose" : prev));
     const controller = new AbortController();
     const qs = `projectId=${encodeURIComponent(projectId)}`;
-    void apiFetch<{ projects?: SupabaseProjectOption[] }>(`/api/supabase/projects?${qs}`, {
-      signal: controller.signal,
-    }).then((res) => {
-      if (!res.ok) return;
-      const list = res.data?.projects ?? [];
-      setSupaProjects(list);
-      if (list[0]) {
-        setSelectedSupaId((prev) => prev || list[0]!.id);
-        setDbMode("existing");
-      } else {
-        setDbMode("new");
+    setLoadingSupabase(true);
+
+    void Promise.all([
+      apiFetch<{ projects?: SupabaseProjectOption[] }>(`/api/supabase/projects?${qs}`, {
+        signal: controller.signal,
+      }),
+      apiFetch<{ orgs?: SupabaseOrgOption[] }>(`/api/supabase/orgs?${qs}`, {
+        signal: controller.signal,
+      }),
+    ]).then(([projRes, orgRes]) => {
+      if (controller.signal.aborted || !mounted.current) return;
+      setLoadingSupabase(false);
+      if (projRes.ok) {
+        const list = projRes.data?.projects ?? [];
+        setSupaProjects(list);
+        if (list[0]) {
+          setSelectedSupaId((prev) => prev || list[0]!.id);
+          setDbMode("existing");
+        } else {
+          setDbMode("new");
+        }
+      }
+      if (orgRes.ok) {
+        const list = orgRes.data?.orgs ?? [];
+        setSupaOrgs(list);
+        if (list[0]) setSelectedOrgId((prev) => prev || list[0]!.id);
       }
     });
-    void apiFetch<{ orgs?: SupabaseOrgOption[] }>(`/api/supabase/orgs?${qs}`, {
-      signal: controller.signal,
-    }).then((res) => {
-      if (!res.ok) return;
-      const list = res.data?.orgs ?? [];
-      setSupaOrgs(list);
-      if (list[0]) setSelectedOrgId((prev) => prev || list[0]!.id);
-    });
+
     return () => controller.abort();
   }, [authKnown, projectId, supabaseConnected]);
+
+  const handleNextToPassword = useStableCallback(() => {
+    setDbError(null);
+    if (dbMode === "existing") {
+      if (!selectedSupaId) {
+        setDbError("Select a Supabase project or switch to Create New Project.");
+        return;
+      }
+    } else {
+      if (!selectedOrgId) {
+        setDbError("Select a Supabase organization.");
+        return;
+      }
+      if (newSupaName.trim().length < 3) {
+        setDbError("Enter a project name (at least 3 characters).");
+        return;
+      }
+    }
+    setStep("password");
+  });
 
   const handleSubmit = useStableCallback(async () => {
     if (!runId || submittingDb) return;
@@ -104,7 +137,7 @@ export const DbSetupController = memo(function DbSetupController({
       let finalSupaId: string | undefined;
       let finalSupaName: string | undefined;
       let effectivePassword = dbPassword.trim();
-      const effectiveMode: DbMode = dbMode;
+      const effectiveMode = dbMode;
 
       if (effectiveMode === "new") {
         if (createdProject) {
@@ -112,7 +145,7 @@ export const DbSetupController = memo(function DbSetupController({
           finalSupaName = createdProject.name;
         } else {
           if (!supabaseConnected) {
-            setDbError("Connect Supabase for this project first or switch to Custom Postgres URL.");
+            setDbError("Connect Supabase for this project first.");
             return;
           }
           if (!newSupaName.trim() || !selectedOrgId) {
@@ -147,23 +180,23 @@ export const DbSetupController = memo(function DbSetupController({
         }
       } else if (effectiveMode === "existing") {
         if (!selectedSupaId) {
-          setDbError("Select a Supabase project or switch to Custom URL / Create New.");
+          setDbError("Select a Supabase project.");
+          return;
+        }
+        if (!effectivePassword) {
+          setDbError("Enter your Supabase database password to verify connection.");
           return;
         }
         finalSupaId = selectedSupaId;
         finalSupaName = supaProjects.find((p) => p.id === selectedSupaId)?.name;
       }
 
-      // Only send what the chosen mode needs (W7).
-      const usesPassword = effectiveMode === "existing" || effectiveMode === "new";
       const res = await apiFetch("/api/runs/" + runId + "/db-config", {
         json: {
           mode: effectiveMode,
           supabaseProjectId: finalSupaId,
           supabaseProjectName: finalSupaName,
-          dbPassword: usesPassword && effectivePassword ? effectivePassword : undefined,
-          customDatabaseUrl: effectiveMode === "custom" ? customDatabaseUrl.trim() : undefined,
-          customDirectUrl: effectiveMode === "custom" ? customDirectUrl.trim() || undefined : undefined,
+          dbPassword: effectivePassword || undefined,
         },
         fallbackError: "Could not verify database configuration.",
       });
@@ -173,8 +206,6 @@ export const DbSetupController = memo(function DbSetupController({
       }
 
       setDbPassword("");
-      setCustomDatabaseUrl("");
-      setCustomDirectUrl("");
       setShowDbPassword(false);
       setCreatedProject(null);
       onConfigured();
@@ -183,21 +214,24 @@ export const DbSetupController = memo(function DbSetupController({
     }
   });
 
+  const selectedProjectObj = supaProjects.find((p) => p.id === selectedSupaId);
+
   return (
     <DbSetupDialog
       open={open}
       projectId={projectId}
+      step={step}
       supabaseConnected={supabaseConnected}
+      loadingSupabase={loadingSupabase}
       supaProjects={supaProjects}
       supaOrgs={supaOrgs}
       dbMode={dbMode}
       selectedSupaId={selectedSupaId}
+      selectedSupaProject={selectedProjectObj ?? createdProject ?? null}
       selectedOrgId={selectedOrgId}
       newSupaName={newSupaName}
       dbPassword={dbPassword}
       showDbPassword={showDbPassword}
-      customDatabaseUrl={customDatabaseUrl}
-      customDirectUrl={customDirectUrl}
       submittingDb={submittingDb}
       dbError={dbError}
       createdProjectNote={
@@ -206,6 +240,10 @@ export const DbSetupController = memo(function DbSetupController({
           : null
       }
       onMinimize={onMinimize}
+      onSetStep={(next) => {
+        setStep(next);
+        setDbError(null);
+      }}
       onSetDbMode={(mode) => {
         setDbMode(mode);
         setDbError(null);
@@ -219,11 +257,7 @@ export const DbSetupController = memo(function DbSetupController({
       }}
       onToggleShowDbPassword={() => setShowDbPassword((v) => !v)}
       onGeneratePassword={() => setDbPassword(generateStrongDbPassword())}
-      onSetCustomDatabaseUrl={(val) => {
-        setCustomDatabaseUrl(val);
-        if (dbError) setDbError(null);
-      }}
-      onSetCustomDirectUrl={setCustomDirectUrl}
+      onNextToPassword={handleNextToPassword}
       onSubmit={() => void handleSubmit()}
     />
   );

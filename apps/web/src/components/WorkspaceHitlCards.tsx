@@ -4,7 +4,6 @@ import { memo, useState, type FormEvent } from "react";
 import {
   AlertTriangle,
   Check,
-  Database,
   Eye,
   EyeOff,
   HelpCircle,
@@ -14,6 +13,7 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
+import { SupabaseLogoIcon } from "@/components/BrandLogo";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -111,6 +111,14 @@ const PALETTE_PRESETS = [
   { id: "custom", label: "Custom Hex", swatches: ["#111827", "#6366F1", "#EC4899"] },
 ] as const;
 
+const STYLE_MOODS = [
+  { id: "minimal", label: "Minimal" },
+  { id: "saas", label: "SaaS" },
+  { id: "editorial", label: "Editorial" },
+  { id: "playful", label: "Playful" },
+  { id: "brutalist", label: "Brutalist" },
+] as const;
+
 export const DbSetupBannerCard = memo(function DbSetupBannerCard({
   onOpenPopup,
 }: {
@@ -120,18 +128,18 @@ export const DbSetupBannerCard = memo(function DbSetupBannerCard({
     <Card size="sm" className="border-primary/45 ring-primary/30 bg-card font-sans">
       <CardHeader>
         <CardTitle className="flex items-center gap-2 text-xs text-foreground">
-          <Database className="w-4 h-4 text-primary shrink-0" />
-          Step 1: Connect Database
+          <SupabaseLogoIcon size={16} />
+          Step 1: Connect Supabase
         </CardTitle>
         <CardDescription className="text-xs leading-relaxed">
           Connect Supabase for this project + enter your DB password (encrypted at rest via
-          AES-256-GCM), or provide custom Postgres credentials.
+          AES-256-GCM) for Postgres, Auth, and Storage.
         </CardDescription>
       </CardHeader>
       <CardContent>
         <Button type="button" size="sm" onClick={onOpenPopup} className="w-full">
-          <Database className="w-3.5 h-3.5" />
-          Open Database Setup
+          <SupabaseLogoIcon size={14} />
+          Open Supabase Setup
         </Button>
       </CardContent>
     </Card>
@@ -252,24 +260,27 @@ export const ClarifyingQuestionsCard = memo(function ClarifyingQuestionsCard({
   onToggleRevealSecret: (envKey: string) => void;
 }) {
   return (
-    <Card size="sm" className="border-primary/45 ring-primary/30 bg-card font-sans">
+    <Card size="sm" className="border-primary/45 ring-primary/25 bg-card font-sans">
       <form onSubmit={onSubmit}>
-        <CardHeader>
+        <CardHeader className="pb-2">
           <div className="flex items-center justify-between gap-2">
             <CardTitle className="flex items-center gap-2 text-xs text-primary">
               <HelpCircle className="w-4 h-4 shrink-0" />
               <span>{pendingFollowUpMode ? "Follow-Up Clarifications" : "Brand & Feature Questions"}</span>
             </CardTitle>
             <Badge variant="outline" className="text-[10px] text-muted-foreground">
-              {questions.length} question(s)
+              {questions.length} {questions.length === 1 ? "question" : "questions"}
             </Badge>
           </div>
+          <CardDescription className="text-[11px] leading-relaxed">
+            Personalize your app before generating the architecture plan.
+          </CardDescription>
         </CardHeader>
 
-        <CardContent className="space-y-4 pt-3">
+        <CardContent className="space-y-4 pt-2">
           {questions.map((q, idx) => (
             <div key={q.id} className="space-y-2">
-              {idx > 0 && <Separator className="mb-3" />}
+              {idx > 0 && <Separator className="mb-4" />}
               <label className="block text-xs font-semibold text-foreground">{q.question}</label>
               <p className="text-[11px] text-muted-foreground leading-relaxed">{q.why}</p>
 
@@ -287,9 +298,9 @@ export const ClarifyingQuestionsCard = memo(function ClarifyingQuestionsCard({
               )}
 
               {q.type === "design" && (
-                <div className="space-y-3 rounded-lg border border-border bg-background p-3">
+                <div className="space-y-3 rounded-xl border border-border bg-background p-3">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] text-muted-foreground flex items-center gap-1">
+                    <span className="text-[11px] text-muted-foreground flex items-center gap-1.5">
                       <Palette className="w-3.5 h-3.5 text-primary" />
                       Theme Mode
                     </span>
@@ -301,7 +312,7 @@ export const ClarifyingQuestionsCard = memo(function ClarifyingQuestionsCard({
                           size="xs"
                           variant={clarifyDesign.themeMode === m ? "secondary" : "outline"}
                           onClick={() => onChangeDesign((prev) => ({ ...prev, themeMode: m }))}
-                          className={`capitalize text-[11px] ${
+                          className={`capitalize text-[11px] px-2.5 ${
                             clarifyDesign.themeMode === m
                               ? "border-primary bg-primary/15 text-primary"
                               : "text-muted-foreground"
@@ -335,7 +346,7 @@ export const ClarifyingQuestionsCard = memo(function ClarifyingQuestionsCard({
                             {preset.swatches.map((hex) => (
                               <span
                                 key={hex}
-                                className="w-3 h-3 rounded-full border border-black/40"
+                                className="w-3 h-3 rounded-full border border-white/20 ring-1 ring-black/50"
                                 style={{ backgroundColor: hex }}
                               />
                             ))}
@@ -376,32 +387,32 @@ export const ClarifyingQuestionsCard = memo(function ClarifyingQuestionsCard({
                   <div className="space-y-1.5">
                     <span className="text-[11px] text-muted-foreground block">Visual Style</span>
                     <div className="flex flex-wrap gap-1.5">
-                      {(["minimal", "saas", "editorial", "playful", "brutalist"] as const).map(
-                        (mood) => (
-                          <Button
-                            key={mood}
-                            type="button"
-                            size="xs"
-                            variant={clarifyDesign.styleMood === mood ? "secondary" : "outline"}
-                            onClick={() => onChangeDesign((prev) => ({ ...prev, styleMood: mood }))}
-                            className={`capitalize text-[11px] ${
-                              clarifyDesign.styleMood === mood
-                                ? "border-primary bg-primary/15 text-primary"
-                                : "text-muted-foreground"
-                            }`}
-                          >
-                            {mood}
-                          </Button>
-                        ),
-                      )}
+                      {STYLE_MOODS.map((mood) => (
+                        <Button
+                          key={mood.id}
+                          type="button"
+                          size="xs"
+                          variant={clarifyDesign.styleMood === mood.id ? "secondary" : "outline"}
+                          onClick={() =>
+                            onChangeDesign((prev) => ({ ...prev, styleMood: mood.id }))
+                          }
+                          className={`text-[11px] px-2.5 ${
+                            clarifyDesign.styleMood === mood.id
+                              ? "border-primary bg-primary/15 text-primary"
+                              : "text-muted-foreground"
+                          }`}
+                        >
+                          {mood.label}
+                        </Button>
+                      ))}
                     </div>
                   </div>
                 </div>
               )}
 
               {q.type === "asset" && (
-                <div className="space-y-2 rounded-lg border border-border bg-background p-3">
-                  <div className="grid grid-cols-2 gap-1.5">
+                <div className="space-y-2 rounded-xl border border-border bg-background p-3">
+                  <div className="grid grid-cols-2 gap-2">
                     <Button
                       type="button"
                       size="sm"
@@ -410,10 +421,10 @@ export const ClarifyingQuestionsCard = memo(function ClarifyingQuestionsCard({
                         onChangeLogoMode("auto");
                         onChangeAnswer(q.id, "auto-generate-svg");
                       }}
-                      className={`text-[11px] ${
+                      className={`h-9 text-xs ${
                         logoMode === "auto"
                           ? "border-primary bg-primary/15 text-primary hover:text-primary"
-                          : "text-neutral-300"
+                          : "bg-card text-neutral-300"
                       }`}
                     >
                       <Sparkles className="w-3.5 h-3.5" />
@@ -421,10 +432,10 @@ export const ClarifyingQuestionsCard = memo(function ClarifyingQuestionsCard({
                     </Button>
 
                     <label
-                      className={`h-7 px-2.5 rounded-lg border text-[11px] font-medium flex items-center justify-center gap-1.5 cursor-pointer transition ${
+                      className={`h-9 px-3 rounded-lg border text-xs font-medium flex items-center justify-center gap-1.5 cursor-pointer transition ${
                         logoMode === "upload"
                           ? "border-primary bg-primary/15 text-primary"
-                          : "border-border bg-input/30 text-neutral-300 hover:bg-input/50"
+                          : "border-border bg-card text-neutral-300 hover:bg-input/50"
                       }`}
                     >
                       <ImagePlus className="w-3.5 h-3.5" />
@@ -439,8 +450,15 @@ export const ClarifyingQuestionsCard = memo(function ClarifyingQuestionsCard({
                   </div>
 
                   {logoMode === "upload" && clarifyAssets[0] && (
-                    <div className="flex items-center justify-between gap-2 text-[11px] text-neutral-300 bg-card px-2.5 py-1.5 rounded border border-border">
-                      <span className="truncate">{clarifyAssets[0].filename} ready</span>
+                    <div className="flex items-center justify-between gap-2 text-xs text-neutral-200 bg-card px-2.5 py-2 rounded-lg border border-border">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <img
+                          src={`data:${clarifyAssets[0].mimeType};base64,${clarifyAssets[0].base64}`}
+                          alt={clarifyAssets[0].filename}
+                          className="w-6 h-6 rounded object-contain bg-background border border-border shrink-0"
+                        />
+                        <span className="truncate">{clarifyAssets[0].filename}</span>
+                      </div>
                       <Button
                         type="button"
                         variant="ghost"

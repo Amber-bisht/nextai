@@ -26,7 +26,6 @@ import {
 } from "@/components/WorkspacePhase4Panels";
 import { DbSetupController } from "@/components/workspace/DbSetupController";
 import { FollowUpComposer, latestAskAnswer } from "@/components/workspace/FollowUpComposer";
-import { lastPipelinePhase, PhaseStepper } from "@/components/workspace/PhaseStepper";
 import { RunEventLog } from "@/components/workspace/RunEventLog";
 import { useRunConnection } from "@/components/workspace/useRunConnection";
 import { useWorkspaceInspector } from "@/components/workspace/useWorkspaceInspector";
@@ -632,7 +631,6 @@ export default function WorkspacePage() {
   const isActiveBuild = ACTIVE_RUN_PHASES.has(currentPhase);
   const turns = runState?.conversationTurns ?? NO_TURNS;
   const askTurn = useMemo(() => latestAskAnswer(turns), [turns]);
-  const stepPhase = useMemo(() => lastPipelinePhase(currentPhase, events), [currentPhase, events]);
 
   const hasWorkspaceSource = Boolean(
     previewUrl || runState?.sandboxState === "RUNNING" || runState?.snapshot,
@@ -690,11 +688,13 @@ export default function WorkspacePage() {
       {/* Main Split Body */}
       <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 min-h-0">
         <aside className="lg:col-span-4 border-r border-[#1B1E24] flex flex-col min-h-0 bg-[#08090B]">
-          <PhaseStepper currentPhase={currentPhase} stepPhase={stepPhase} />
-
           <ConversationMemoryCard turns={turns} />
 
-          {(streamStatus === "reconnecting" || streamStatus === "polling") && (
+          {(streamStatus === "reconnecting" || streamStatus === "polling") &&
+            !currentPhase.startsWith("AWAITING_") &&
+            currentPhase !== "READY" &&
+            currentPhase !== "FAILED" &&
+            currentPhase !== "CANCELLED" && (
             <Alert role="status" className="mx-4 mt-3 w-auto py-1.5 px-2.5 bg-card border-border">
               {streamStatus === "reconnecting" ? (
                 <Loader2 className="w-3 h-3 animate-spin text-primary" />

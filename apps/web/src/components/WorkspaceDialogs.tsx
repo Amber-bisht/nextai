@@ -3,10 +3,13 @@
 import { memo } from "react";
 import {
   AlertCircle,
-  Database,
+  ArrowLeft,
+  ArrowRight,
+  Check,
   Eye,
   EyeOff,
   Github,
+  Globe,
   Loader2,
   RefreshCw,
   RotateCcw,
@@ -14,6 +17,7 @@ import {
   Wand2,
 } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -32,8 +36,11 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { SupabaseLogoIcon } from "@/components/BrandLogo";
 import type { GitCheckpointItem } from "@/components/WorkspacePhase4Panels";
 import { apiUrl } from "@/lib/api";
+
+export type DbWizardStep = "connect" | "choose" | "password";
 
 export interface SupabaseProjectOption {
   id: string;
@@ -46,24 +53,32 @@ export interface SupabaseOrgOption {
   name: string;
 }
 
+const STEP_LABELS: Array<{ id: DbWizardStep; num: number; label: string }> = [
+  { id: "connect", num: 1, label: "Connect" },
+  { id: "choose", num: 2, label: "Project" },
+  { id: "password", num: 3, label: "Password" },
+];
+
 export const DbSetupDialog = memo(function DbSetupDialog({
   open,
   projectId,
+  step,
   supabaseConnected,
+  loadingSupabase,
   supaProjects,
   supaOrgs,
   dbMode,
   selectedSupaId,
+  selectedSupaProject,
   selectedOrgId,
   newSupaName,
   dbPassword,
   showDbPassword,
-  customDatabaseUrl,
-  customDirectUrl,
   submittingDb,
   dbError,
   createdProjectNote,
   onMinimize,
+  onSetStep,
   onSetDbMode,
   onSetSelectedSupaId,
   onSetSelectedOrgId,
@@ -71,39 +86,47 @@ export const DbSetupDialog = memo(function DbSetupDialog({
   onSetDbPassword,
   onToggleShowDbPassword,
   onGeneratePassword,
-  onSetCustomDatabaseUrl,
-  onSetCustomDirectUrl,
+  onNextToPassword,
   onSubmit,
 }: {
   open: boolean;
   projectId: string;
+  step: DbWizardStep;
   supabaseConnected: boolean;
+  loadingSupabase: boolean;
   supaProjects: SupabaseProjectOption[];
   supaOrgs: SupabaseOrgOption[];
-  dbMode: "existing" | "new" | "custom";
+  dbMode: "existing" | "new";
   selectedSupaId: string;
+  selectedSupaProject: SupabaseProjectOption | null;
   selectedOrgId: string;
   newSupaName: string;
   dbPassword: string;
   showDbPassword: boolean;
-  customDatabaseUrl: string;
-  customDirectUrl: string;
   submittingDb: boolean;
   dbError: string | null;
   /** Shown when a Supabase project was already created by an earlier attempt and will be reused. */
   createdProjectNote?: string | null;
   onMinimize: () => void;
-  onSetDbMode: (mode: "existing" | "new" | "custom") => void;
+  onSetStep: (step: DbWizardStep) => void;
+  onSetDbMode: (mode: "existing" | "new") => void;
   onSetSelectedSupaId: (id: string) => void;
   onSetSelectedOrgId: (id: string) => void;
   onSetNewSupaName: (name: string) => void;
   onSetDbPassword: (val: string) => void;
   onToggleShowDbPassword: () => void;
   onGeneratePassword: () => void;
-  onSetCustomDatabaseUrl: (val: string) => void;
-  onSetCustomDirectUrl: (val: string) => void;
+  onNextToPassword: () => void;
   onSubmit: () => void;
 }) {
+  const oauthUrl = apiUrl(
+    `/api/auth/supabase?projectId=${encodeURIComponent(projectId)}&returnTo=${encodeURIComponent(`/workspace/${projectId}`)}`,
+  );
+  const currentStepIdx = step === "connect" ? 0 : step === "choose" ? 1 : 2;
+  const linkedRef = selectedSupaProject?.id || (dbMode === "existing" ? selectedSupaId : "");
+  const linkedName =
+    selectedSupaProject?.name || (dbMode === "new" ? newSupaName.trim() : selectedSupaId);
+
   return (
     <Dialog
       open={open}
@@ -111,113 +134,252 @@ export const DbSetupDialog = memo(function DbSetupDialog({
         if (!nextOpen) onMinimize();
       }}
     >
-      <DialogContent className="sm:max-w-[38rem] border-border bg-card p-6 gap-5">
+      <DialogContent className="sm:max-w-[34rem] border-border bg-card p-6 gap-5">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-base">
-            <Database className="w-4 h-4 text-primary" />
-            Database Setup
+            <SupabaseLogoIcon size={18} />
+            Supabase Setup
           </DialogTitle>
           <DialogDescription className="text-xs leading-relaxed">
-            Your app keeps all database queries server-side via Prisma 7 + Supabase Postgres
-            (encrypted with AES-256-GCM). App-specific env vars are declared dynamically after AI
-            planning.
+            {step === "connect" &&
+              "Step 1: Connect a Supabase account to link a database, auth, and storage to this project."}
+            {step === "choose" &&
+              "Step 2: Pick an existing Supabase project or create a new one."}
+            {step === "password" &&
+              "Step 3: Your Supabase project is linked — enter the database password to finish."}
           </DialogDescription>
         </DialogHeader>
 
-        {!supabaseConnected ? (
-          <div className="rounded-xl border border-primary/35 bg-background p-3.5 flex flex-wrap items-center justify-between gap-3">
-            <div className="text-xs space-y-0.5">
-              <p className="font-medium text-foreground">Connect Supabase for this project</p>
-              <p className="text-muted-foreground">
-                Required to link a Supabase database, Auth, and Storage to this project.
+        {/* Clean 3-Step Indicator */}
+        <div className="flex items-center gap-2 text-[11px]">
+          {STEP_LABELS.map((s, idx) => {
+            const done = supabaseConnected && (idx === 0 || currentStepIdx > idx);
+            const active = currentStepIdx === idx;
+            return (
+              <div key={s.id} className="flex items-center gap-2 flex-1 min-w-0">
+                <div
+                  className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border w-full transition ${
+                    active
+                      ? "border-primary/50 bg-primary/10 text-primary font-medium"
+                      : done
+                        ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                        : "border-border bg-background text-muted-foreground"
+                  }`}
+                >
+                  <span className="w-4 h-4 rounded-full border border-current/30 flex items-center justify-center text-[10px] shrink-0">
+                    {done && !active ? <Check className="w-2.5 h-2.5" /> : s.num}
+                  </span>
+                  <span className="truncate">{s.label}</span>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        {/* STEP 1: Connect Supabase */}
+        {step === "connect" && (
+          <div className="rounded-xl border border-emerald-500/30 bg-background p-5 text-center space-y-4">
+            <div className="w-11 h-11 rounded-full bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-center mx-auto">
+              <SupabaseLogoIcon size={24} />
+            </div>
+            <div className="space-y-1">
+              <p className="text-sm font-semibold text-foreground">Connect Supabase</p>
+              <p className="text-xs text-muted-foreground max-w-sm mx-auto leading-relaxed">
+                Required for Postgres, Auth, and Storage (logos &amp; file uploads). Connect
+                your Supabase account to pick an existing project or create a new one.
               </p>
             </div>
-            <Button size="sm" asChild>
-              <a
-                href={apiUrl(
-                  `/api/auth/supabase?projectId=${encodeURIComponent(projectId)}&returnTo=${encodeURIComponent(`/workspace/${projectId}`)}`,
-                )}
-              >
-                <Database className="w-3.5 h-3.5" />
+            <Button size="lg" className="w-full" asChild>
+              <a href={oauthUrl}>
+                <SupabaseLogoIcon size={16} />
                 Connect Supabase
+                <ArrowRight className="w-4 h-4" />
               </a>
             </Button>
           </div>
-        ) : (
-          <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/[0.06] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-            <span className="text-emerald-200 font-medium inline-flex items-center gap-1.5">
-              <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-              Supabase connected for this project
-            </span>
-            <a
-              href={apiUrl(
-                `/api/auth/supabase?projectId=${encodeURIComponent(projectId)}&returnTo=${encodeURIComponent(`/workspace/${projectId}`)}`,
-              )}
-              className="text-[11px] text-neutral-300 hover:text-primary underline"
-            >
-              Switch account
-            </a>
-          </div>
         )}
 
-        <Tabs
-          value={dbMode}
-          onValueChange={(v) => onSetDbMode(v as "existing" | "new" | "custom")}
-        >
-          <TabsList className="grid w-full grid-cols-3 h-9 bg-background border border-border">
-            <TabsTrigger value="existing" className="text-xs data-active:bg-primary/15 data-active:text-primary">
-              Existing Supabase
-            </TabsTrigger>
-            <TabsTrigger value="new" className="text-xs data-active:bg-primary/15 data-active:text-primary">
-              Create New Project
-            </TabsTrigger>
-            <TabsTrigger value="custom" className="text-xs data-active:bg-primary/15 data-active:text-primary">
-              Custom Postgres URL
-            </TabsTrigger>
-          </TabsList>
-        </Tabs>
+        {/* STEP 2: Choose Existing or Create New Supabase Project */}
+        {step === "choose" && (
+          <div className="space-y-4 text-xs">
+            <div className="flex items-center justify-between rounded-lg border border-emerald-500/25 bg-emerald-500/[0.06] px-3 py-2">
+              <span className="text-emerald-200 font-medium inline-flex items-center gap-1.5">
+                <SupabaseLogoIcon size={14} />
+                Supabase connected
+              </span>
+              <a href={oauthUrl} className="text-[11px] text-neutral-300 hover:text-primary underline">
+                Switch account
+              </a>
+            </div>
 
-        {dbMode === "existing" && (
-          <div className="space-y-3 text-xs">
-            {supaProjects.length === 0 ? (
-              <div className="rounded-lg border border-border bg-background p-3 text-muted-foreground">
-                {supabaseConnected
-                  ? "No existing Supabase projects found. Switch to Create New Project or Custom Postgres URL."
-                  : "Connect Supabase above or switch to Custom Postgres URL."}
-              </div>
-            ) : (
-              <div className="space-y-1.5">
-                <label htmlFor="existing-supa-select" className="block text-neutral-300 font-medium">
-                  Supabase Project
-                </label>
-                <Select value={selectedSupaId} onValueChange={onSetSelectedSupaId}>
-                  <SelectTrigger id="existing-supa-select" className="w-full h-10 bg-background">
-                    <SelectValue placeholder="Choose a Supabase project" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {supaProjects.map((sp) => (
-                      <SelectItem key={sp.id} value={sp.id}>
-                        {sp.name} ({sp.region})
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+            <Tabs
+              value={dbMode}
+              onValueChange={(v) => onSetDbMode(v as "existing" | "new")}
+            >
+              <TabsList className="grid w-full grid-cols-2 h-9 bg-background border border-border">
+                <TabsTrigger
+                  value="existing"
+                  className="text-xs data-active:bg-primary/15 data-active:text-primary"
+                >
+                  Existing Project ({supaProjects.length})
+                </TabsTrigger>
+                <TabsTrigger
+                  value="new"
+                  className="text-xs data-active:bg-primary/15 data-active:text-primary"
+                >
+                  Create New Project
+                </TabsTrigger>
+              </TabsList>
+            </Tabs>
+
+            {dbMode === "existing" && (
+              <div className="space-y-2">
+                {loadingSupabase ? (
+                  <div className="rounded-lg border border-border bg-background p-4 flex items-center gap-2 text-muted-foreground">
+                    <Loader2 className="w-4 h-4 animate-spin text-primary" />
+                    Loading your Supabase projects...
+                  </div>
+                ) : supaProjects.length === 0 ? (
+                  <div className="rounded-lg border border-border bg-background p-3.5 text-muted-foreground">
+                    No existing Supabase projects found on this account. Switch to{" "}
+                    <button
+                      type="button"
+                      onClick={() => onSetDbMode("new")}
+                      className="text-primary underline"
+                    >
+                      Create New Project
+                    </button>
+                    .
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    <label htmlFor="existing-supa-select" className="block text-neutral-300 font-medium">
+                      Choose Supabase Project
+                    </label>
+                    <Select value={selectedSupaId} onValueChange={onSetSelectedSupaId}>
+                      <SelectTrigger id="existing-supa-select" className="w-full h-10 bg-background">
+                        <SelectValue placeholder="Choose a Supabase project" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {supaProjects.map((sp) => (
+                          <SelectItem key={sp.id} value={sp.id}>
+                            {sp.name} ({sp.region})
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                    {selectedSupaId && (
+                      <p className="text-[11px] font-mono text-muted-foreground flex items-center gap-1.5 pt-1">
+                        <Globe className="w-3 h-3 text-primary" />
+                        https://{selectedSupaId}.supabase.co
+                      </p>
+                    )}
+                  </div>
+                )}
               </div>
             )}
 
+            {dbMode === "new" && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1.5">
+                  <label htmlFor="new-supa-org" className="block text-neutral-300 font-medium">
+                    Organization
+                  </label>
+                  <Select
+                    value={selectedOrgId}
+                    onValueChange={onSetSelectedOrgId}
+                    disabled={supaOrgs.length === 0}
+                  >
+                    <SelectTrigger id="new-supa-org" className="w-full h-10 bg-background text-xs">
+                      <SelectValue placeholder="Select organization" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {supaOrgs.map((org) => (
+                        <SelectItem key={org.id} value={org.id}>
+                          {org.name}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="space-y-1.5">
+                  <label htmlFor="new-supa-name" className="block text-neutral-300 font-medium">
+                    New Project Name
+                  </label>
+                  <Input
+                    id="new-supa-name"
+                    type="text"
+                    autoFocus
+                    value={newSupaName}
+                    onChange={(e) => onSetNewSupaName(e.target.value)}
+                    placeholder="e.g. my-app-db"
+                    className="h-10 bg-background text-xs"
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* STEP 3: App URL Linked -> Final Database Password */}
+        {step === "password" && (
+          <div className="space-y-4 text-xs">
+            <div className="rounded-xl border border-border bg-background p-3.5 space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-foreground truncate">{linkedName}</span>
+                <Badge variant="outline" className="text-[10px] border-emerald-500/35 bg-emerald-500/10 text-emerald-300">
+                  {dbMode === "new" ? "New Project" : "Linked"}
+                </Badge>
+              </div>
+              {linkedRef ? (
+                <p className="text-[11px] font-mono text-primary flex items-center gap-1.5">
+                  <Globe className="w-3.5 h-3.5 shrink-0" />
+                  https://{linkedRef}.supabase.co
+                </p>
+              ) : (
+                <p className="text-[11px] text-muted-foreground">
+                  Supabase URL will be generated automatically once provisioned.
+                </p>
+              )}
+            </div>
+
+            {createdProjectNote && (
+              <p className="rounded-lg border border-border bg-background p-2.5 text-neutral-300">
+                {createdProjectNote}
+              </p>
+            )}
+
             <div className="space-y-1.5">
-              <label htmlFor="existing-db-password" className="block text-neutral-300 font-medium">
-                Database Password
-              </label>
+              <div className="flex items-center justify-between">
+                <label htmlFor="final-db-password" className="text-neutral-300 font-medium">
+                  Database Password
+                </label>
+                {dbMode === "new" && (
+                  <Button
+                    type="button"
+                    variant="link"
+                    size="xs"
+                    onClick={onGeneratePassword}
+                    className="h-auto p-0 text-[11px]"
+                  >
+                    <Wand2 className="w-3 h-3" />
+                    Generate Strong Password
+                  </Button>
+                )}
+              </div>
               <div className="relative flex items-center">
                 <Input
-                  id="existing-db-password"
+                  id="final-db-password"
                   type={showDbPassword ? "text" : "password"}
                   autoFocus
                   autoComplete="new-password"
                   value={dbPassword}
                   onChange={(e) => onSetDbPassword(e.target.value)}
-                  placeholder="Paste your Supabase database password"
+                  placeholder={
+                    dbMode === "new"
+                      ? "Enter password (or click Generate)"
+                      : "Paste your Supabase database password"
+                  }
                   className="h-10 pr-10 bg-background font-mono text-sm"
                 />
                 <Button
@@ -234,129 +396,8 @@ export const DbSetupDialog = memo(function DbSetupDialog({
               </div>
               <p className="text-[11px] text-muted-foreground flex items-center gap-1">
                 <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-                Verified live against your Supabase pooler before continuing and stored encrypted.
+                Password is saved in encrypted form.
               </p>
-            </div>
-          </div>
-        )}
-
-        {dbMode === "new" && (
-          <div className="space-y-3 text-xs">
-            {createdProjectNote && (
-              <p className="rounded-lg border border-border bg-background p-2.5 text-neutral-300">
-                {createdProjectNote}
-              </p>
-            )}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div className="space-y-1.5">
-                <label htmlFor="new-supa-org" className="block text-neutral-300 font-medium">
-                  Supabase Organization
-                </label>
-                <Select
-                  value={selectedOrgId}
-                  onValueChange={onSetSelectedOrgId}
-                  disabled={supaOrgs.length === 0}
-                >
-                  <SelectTrigger id="new-supa-org" className="w-full h-10 bg-background text-xs">
-                    <SelectValue placeholder="Connect Supabase first" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {supaOrgs.map((org) => (
-                      <SelectItem key={org.id} value={org.id}>
-                        {org.name}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-              <div className="space-y-1.5">
-                <label htmlFor="new-supa-name" className="block text-neutral-300 font-medium">
-                  New Project Name
-                </label>
-                <Input
-                  id="new-supa-name"
-                  type="text"
-                  autoFocus
-                  value={newSupaName}
-                  onChange={(e) => onSetNewSupaName(e.target.value)}
-                  placeholder="e.g. acme-app-db"
-                  className="h-10 bg-background text-xs"
-                />
-              </div>
-            </div>
-
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between">
-                <label htmlFor="new-db-password" className="text-neutral-300 font-medium">
-                  Database Password
-                </label>
-                <Button
-                  type="button"
-                  variant="link"
-                  size="xs"
-                  onClick={onGeneratePassword}
-                  className="h-auto p-0 text-[11px]"
-                >
-                  <Wand2 className="w-3 h-3" />
-                  Generate Strong Password
-                </Button>
-              </div>
-              <div className="relative flex items-center">
-                <Input
-                  id="new-db-password"
-                  type={showDbPassword ? "text" : "password"}
-                  autoComplete="new-password"
-                  value={dbPassword}
-                  onChange={(e) => onSetDbPassword(e.target.value)}
-                  placeholder="Enter password (or auto-generate)"
-                  className="h-10 pr-10 bg-background font-mono text-sm"
-                />
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-sm"
-                  aria-pressed={showDbPassword}
-                  aria-label={showDbPassword ? "Hide password" : "Show password"}
-                  onClick={onToggleShowDbPassword}
-                  className="absolute right-1.5 text-muted-foreground hover:text-foreground"
-                >
-                  {showDbPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                </Button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {dbMode === "custom" && (
-          <div className="space-y-3 text-xs">
-            <div className="space-y-1.5">
-              <label htmlFor="custom-db-url" className="block text-neutral-300 font-medium">
-                DATABASE_URL (Pooled / Direct PostgreSQL)
-              </label>
-              <Input
-                id="custom-db-url"
-                type={showDbPassword ? "text" : "password"}
-                autoFocus
-                autoComplete="off"
-                value={customDatabaseUrl}
-                onChange={(e) => onSetCustomDatabaseUrl(e.target.value)}
-                placeholder="postgresql://postgres.ref:[PASSWORD]@...pooler.supabase.com:6543/postgres?pgbouncer=true"
-                className="h-10 bg-background font-mono text-xs"
-              />
-            </div>
-            <div className="space-y-1.5">
-              <label htmlFor="custom-direct-url" className="block text-neutral-300 font-medium">
-                DIRECT_URL (Optional — Session Mode for Prisma Migrations)
-              </label>
-              <Input
-                id="custom-direct-url"
-                type={showDbPassword ? "text" : "password"}
-                autoComplete="off"
-                value={customDirectUrl}
-                onChange={(e) => onSetCustomDirectUrl(e.target.value)}
-                placeholder="postgresql://postgres.ref:[PASSWORD]@...pooler.supabase.com:5432/postgres"
-                className="h-10 bg-background font-mono text-xs"
-              />
             </div>
           </div>
         )}
@@ -368,16 +409,42 @@ export const DbSetupDialog = memo(function DbSetupDialog({
           </Alert>
         )}
 
-        <DialogFooter className="bg-transparent border-t-0 p-0 sm:justify-between items-center">
-          <span className="text-[11px] text-muted-foreground">
-            A database connection is required for every project.
-          </span>
+        {step !== "connect" && (
+          <DialogFooter
+            className={`bg-transparent border-t-0 p-0 items-center ${
+              step === "password" ? "sm:justify-between" : "sm:justify-end"
+            }`}
+          >
+            {step === "password" && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={submittingDb}
+                onClick={() => onSetStep("choose")}
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                Back
+              </Button>
+            )}
 
-          <Button type="button" disabled={submittingDb} onClick={onSubmit}>
-            {submittingDb && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
-            {submittingDb ? "Verifying Postgres..." : "Save Encrypted & Continue →"}
-          </Button>
-        </DialogFooter>
+            {step === "choose" ? (
+              <Button
+                type="button"
+                disabled={loadingSupabase}
+                onClick={onNextToPassword}
+              >
+                Next: Password
+                <ArrowRight className="w-3.5 h-3.5" />
+              </Button>
+            ) : (
+              <Button type="button" disabled={submittingDb} onClick={onSubmit}>
+                {submittingDb && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
+                {submittingDb ? "Verifying Postgres..." : "Verify & Continue →"}
+              </Button>
+            )}
+          </DialogFooter>
+        )}
       </DialogContent>
     </Dialog>
   );
