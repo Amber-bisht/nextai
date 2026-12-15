@@ -16,6 +16,7 @@ export interface ProjectRecord {
   assets?: string[];
   supabaseProjectId?: string;
   supabaseProjectName?: string;
+  supabaseConnected?: boolean;
   githubRepoName?: string;
   githubVisibility?: "public" | "private";
   repoUrl?: string;

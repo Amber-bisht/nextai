@@ -6,7 +6,12 @@ import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes } f
  *    via HKDF-SHA256 from SESSION_SECRET. The purpose is also bound as AAD.
  *  - legacy: `<iv b64>.<ciphertext+tag b64>`, AES-256-GCM keyed with SHA-256(secret). Read-only.
  */
-export type CryptoPurpose = "session-cookie" | "session-data" | "run-secrets" | "data";
+export type CryptoPurpose =
+  | "session-cookie"
+  | "session-data"
+  | "run-secrets"
+  | "project-supabase-auth"
+  | "data";
 
 const MIN_SECRET_LENGTH = 32;
 const HKDF_SALT = "nextai/crypto/v2";

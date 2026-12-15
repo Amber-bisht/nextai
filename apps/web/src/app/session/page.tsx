@@ -10,9 +10,8 @@ import {
   Cpu,
   RefreshCw,
   Search,
-  Sparkles,
 } from "lucide-react";
-import { BrandLogoMark } from "@/components/BrandLogo";
+import { BrandLogoMark, CreditsCoinIcon } from "@/components/BrandLogo";
 import { formatMs, PhasePill } from "@/components/SessionInspectorPanels";
 import { apiFetch, fetchAuthStatus } from "@/lib/api";
 
@@ -419,8 +418,10 @@ export default function SessionsIndexPage() {
                           {s.totalTokens.toLocaleString()}
                         </td>
                         <td className="px-3.5 py-3 font-mono text-[#FFC900] whitespace-nowrap">
-                          <Sparkles className="w-3 h-3 inline mr-1" />
-                          {s.creditsUsed.toFixed(3)}
+                          <span className="inline-flex items-center gap-1.5">
+                            <CreditsCoinIcon size={14} />
+                            {s.creditsUsed.toFixed(3)}
+                          </span>
                         </td>
                         <td className="px-3.5 py-3 font-mono text-neutral-300 whitespace-nowrap">
                           <div>{formatMs(wallMs)}</div>

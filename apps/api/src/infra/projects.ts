@@ -1,7 +1,11 @@
 import type { DesignPreferences } from "../harness/preflight";
 import { Prisma } from "../generated/prisma/client";
 import { MAX_PROJECTS_PER_ACCOUNT } from "./credits";
-import { getPrisma } from "./db";
+import { decryptJson, encryptJson } from "./crypto";
+import { getPrisma, isDatabaseConfigured } from "./db";
+import { refreshSupabaseOAuthToken, type SupabaseOAuthTokens } from "./supabase";
+
+const PROJECT_SUPABASE_PURPOSE = "project-supabase-auth";
 
 export interface ProjectRecord {
   id: string;
@@ -14,6 +18,7 @@ export interface ProjectRecord {
   assets?: string[];
   supabaseProjectId?: string;
   supabaseProjectName?: string;
+  supabaseConnected?: boolean;
   githubRepoName?: string;
   githubVisibility?: "public" | "private";
   repoUrl?: string;
@@ -40,6 +45,7 @@ function mapRow(row: {
   assets: string[];
   supabaseProjectId: string | null;
   supabaseProjectName: string | null;
+  encryptedSupabaseAuth: string | null;
   githubRepoName: string | null;
   githubVisibility: string;
   repoUrl: string | null;
@@ -60,6 +66,7 @@ function mapRow(row: {
     assets: row.assets,
     supabaseProjectId: row.supabaseProjectId ?? undefined,
     supabaseProjectName: row.supabaseProjectName ?? undefined,
+    supabaseConnected: Boolean(row.encryptedSupabaseAuth),
     githubRepoName: row.githubRepoName ?? undefined,
     githubVisibility: row.githubVisibility === "public" ? "public" : "private",
     repoUrl: row.repoUrl ?? undefined,
@@ -203,4 +210,98 @@ export async function deleteProjectForUser(id: string, ownerEmail: string): Prom
   if (!existing || existing.ownerEmail !== ownerEmail) return null;
   await getPrisma().project.delete({ where: { id } });
   return mapRow(existing);
+}
+
+/**
+ * Encrypts and stores Supabase OAuth tokens directly on the target project row.
+ */
+export async function saveProjectSupabaseAuth(
+  projectId: string,
+  ownerEmail: string,
+  tokens: SupabaseOAuthTokens,
+): Promise<boolean> {
+  if (!tokens.supabaseToken) return false;
+  const existing = await getPrisma().project.findUnique({
+    where: { id: projectId },
+    select: { ownerEmail: true, encryptedSupabaseAuth: true },
+  });
+  if (!existing || existing.ownerEmail !== ownerEmail) return false;
+
+  const prev = existing.encryptedSupabaseAuth
+    ? await decryptJson<SupabaseOAuthTokens>(
+        existing.encryptedSupabaseAuth,
+        PROJECT_SUPABASE_PURPOSE,
+      ).catch(() => null)
+    : null;
+  const merged: SupabaseOAuthTokens = {
+    supabaseToken: tokens.supabaseToken,
+    supabaseRefreshToken: tokens.supabaseRefreshToken ?? prev?.supabaseRefreshToken,
+    supabaseExpiresAt: tokens.supabaseExpiresAt,
+  };
+  const encrypted = await encryptJson(merged, PROJECT_SUPABASE_PURPOSE);
+  await getPrisma().project.update({
+    where: { id: projectId },
+    data: { encryptedSupabaseAuth: encrypted },
+  });
+  return true;
+}
+
+async function resolveProjectSupabaseToken(row: {
+  id: string;
+  encryptedSupabaseAuth: string | null;
+} | null): Promise<string | undefined> {
+  if (!row?.encryptedSupabaseAuth) return undefined;
+  const tokens = await decryptJson<SupabaseOAuthTokens>(
+    row.encryptedSupabaseAuth,
+    PROJECT_SUPABASE_PURPOSE,
+  ).catch(() => null);
+  if (!tokens?.supabaseToken) return undefined;
+
+  const refreshed = await refreshSupabaseOAuthToken(tokens);
+  if (!refreshed?.supabaseToken) return tokens.supabaseToken;
+
+  try {
+    const encrypted = await encryptJson(refreshed, PROJECT_SUPABASE_PURPOSE);
+    await getPrisma().project.update({
+      where: { id: row.id },
+      data: { encryptedSupabaseAuth: encrypted },
+    });
+    return refreshed.supabaseToken;
+  } catch {
+    return tokens.supabaseToken;
+  }
+}
+
+export async function getValidProjectSupabaseToken(
+  projectId: string,
+  ownerEmail?: string,
+): Promise<string | undefined> {
+  const row = await getPrisma().project.findUnique({
+    where: { id: projectId },
+    select: { id: true, ownerEmail: true, encryptedSupabaseAuth: true },
+  });
+  if (!row || (ownerEmail && row.ownerEmail !== ownerEmail)) return undefined;
+  return resolveProjectSupabaseToken(row);
+}
+
+export async function resolveProjectSupabaseTokenForRun(
+  runId: string,
+  ownerEmail?: string,
+): Promise<{ hasProject: boolean; token?: string }> {
+  if (!isDatabaseConfigured()) return { hasProject: false };
+  const row = await getPrisma().project.findUnique({
+    where: { runId },
+    select: { id: true, ownerEmail: true, encryptedSupabaseAuth: true },
+  });
+  if (!row) return { hasProject: false };
+  if (ownerEmail && row.ownerEmail !== ownerEmail) return { hasProject: true };
+  return { hasProject: true, token: await resolveProjectSupabaseToken(row) };
+}
+
+export async function getValidProjectSupabaseTokenByRunId(
+  runId: string,
+  ownerEmail?: string,
+): Promise<string | undefined> {
+  const res = await resolveProjectSupabaseTokenForRun(runId, ownerEmail);
+  return res.token;
 }

@@ -341,3 +341,58 @@ export async function ensureSupabaseStorageBucket(
   if (body.toLowerCase().includes("already exists")) return;
   throw new Error(`Supabase Storage bucket "${safeBucket}" failed (${res.status}): ${body.slice(0, 200)}`);
 }
+
+export interface SupabaseOAuthTokens {
+  supabaseToken?: string;
+  supabaseRefreshToken?: string;
+  supabaseExpiresAt?: number;
+}
+
+/**
+ * Refreshes an expiring Supabase Management API OAuth token.
+ * Returns updated tokens when refreshed, or null when refresh is unneeded or fails.
+ */
+export async function refreshSupabaseOAuthToken(
+  tokens: SupabaseOAuthTokens,
+): Promise<SupabaseOAuthTokens | null> {
+  if (!tokens.supabaseToken || !tokens.supabaseRefreshToken) return null;
+  const nearExpiry =
+    tokens.supabaseExpiresAt !== undefined && Date.now() >= tokens.supabaseExpiresAt - 60_000;
+  if (!nearExpiry) return null;
+
+  const clientId = process.env.SUPABASE_CLIENT_ID;
+  const clientSecret = process.env.SUPABASE_CLIENT_SECRET;
+  if (!clientId || !clientSecret) return null;
+
+  try {
+    const basic = btoa(`${clientId}:${clientSecret}`);
+    const res = await fetch("https://api.supabase.com/v1/oauth/token", {
+      method: "POST",
+      headers: {
+        Authorization: `Basic ${basic}`,
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: tokens.supabaseRefreshToken,
+      }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!res.ok) return null;
+
+    const json = (await res.json()) as {
+      access_token?: string;
+      refresh_token?: string;
+      expires_in?: number;
+    };
+    if (!json.access_token) return null;
+
+    return {
+      supabaseToken: json.access_token,
+      supabaseRefreshToken: json.refresh_token ?? tokens.supabaseRefreshToken,
+      supabaseExpiresAt: json.expires_in ? Date.now() + json.expires_in * 1000 : undefined,
+    };
+  } catch {
+    return null;
+  }
+}

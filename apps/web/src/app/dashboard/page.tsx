@@ -8,7 +8,6 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
-  Database,
   ExternalLink,
   FolderGit2,
   Github,
@@ -22,7 +21,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { BrandLogo } from "@/components/BrandLogo";
+import { BrandLogo, CreditsCoinIcon } from "@/components/BrandLogo";
 import { apiFetch, apiUrl, fetchAuthStatus, type AuthStatus } from "@/lib/api";
 import { readFileAsBase64, useModalDialog } from "@/lib/hooks";
 import { MIN_PROJECT_PROMPT_CHARS, type ProjectRecord } from "@/lib/types";
@@ -48,29 +47,6 @@ interface AssetUpload {
   base64: string;
   mimeType: string;
 }
-
-const PROMPT_TEMPLATES = [
-  {
-    label: "Clinic Portal + RBAC",
-    prompt:
-      "Build a clinic appointment and patient records portal with doctor/patient RBAC roles, bookings calendar, and prescription PDF/file uploads.",
-  },
-  {
-    label: "SaaS Analytics + Stripe",
-    prompt:
-      "Build a subscription analytics SaaS with Stripe Pro/Team plans, team workspaces, CSV export, and real-time KPI charts.",
-  },
-  {
-    label: "Creator Storefront + S3",
-    prompt:
-      "Build a digital design assets marketplace with creator storefronts, image uploads stored in S3/Supabase Storage, and order history.",
-  },
-  {
-    label: "Internal Issue Tracker",
-    prompt:
-      "Build a sprint and bug tracker with Kanban boards, priority filters, team assignments, and activity audit logs.",
-  },
-] as const;
 
 const PALETTE_COLOR_MAP: Record<string, { bg: string; surface: string; accent: string; dark: boolean }> = {
   "modern-slate": { bg: "#F8FAFC", surface: "#FFFFFF", accent: "#2563EB", dark: false },
@@ -174,7 +150,6 @@ export default function DashboardPage() {
   // Hero composer state
   const [prompt, setPrompt] = useState("");
   const [requirePlanApproval, setRequirePlanApproval] = useState(true);
-  const [requireDbSetup, setRequireDbSetup] = useState(true);
   const [githubVisibility, setGithubVisibility] = useState<"public" | "private">("private");
   const [optionalName, setOptionalName] = useState("");
   const [assets, setAssets] = useState<AssetUpload[]>([]);
@@ -187,6 +162,7 @@ export default function DashboardPage() {
   // Popovers & native dialogs
   const [showPlusMenu, setShowPlusMenu] = useState(false);
   const [showModeMenu, setShowModeMenu] = useState(false);
+  const [showAccountMenu, setShowAccountMenu] = useState(false);
   const [showConnectModal, setShowConnectModal] = useState(false);
   const [showPreConfigModal, setShowPreConfigModal] = useState(false);
 
@@ -197,8 +173,10 @@ export default function DashboardPage() {
   const connectDialogRef = useRef<HTMLDialogElement>(null);
   const preConfigDialogRef = useRef<HTMLDialogElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const heroPromptRef = useRef<HTMLTextAreaElement>(null);
   const plusMenuRef = useRef<HTMLDivElement>(null);
   const modeMenuRef = useRef<HTMLDivElement>(null);
+  const accountMenuRef = useRef<HTMLDivElement>(null);
 
   async function loadProjects(signal?: AbortSignal) {
     setRefreshing(true);
@@ -266,11 +244,15 @@ export default function DashboardPage() {
       if (showModeMenu && modeMenuRef.current && !modeMenuRef.current.contains(target)) {
         setShowModeMenu(false);
       }
+      if (showAccountMenu && accountMenuRef.current && !accountMenuRef.current.contains(target)) {
+        setShowAccountMenu(false);
+      }
     }
     function handleEsc(e: KeyboardEvent) {
       if (e.key === "Escape") {
         setShowPlusMenu(false);
         setShowModeMenu(false);
+        setShowAccountMenu(false);
       }
     }
     document.addEventListener("mousedown", handleOutside);
@@ -279,7 +261,7 @@ export default function DashboardPage() {
       document.removeEventListener("mousedown", handleOutside);
       document.removeEventListener("keydown", handleEsc);
     };
-  }, [showPlusMenu, showModeMenu]);
+  }, [showPlusMenu, showModeMenu, showAccountMenu]);
 
   async function handleLogout() {
     await apiFetch("/api/auth/logout", { method: "POST" });
@@ -333,7 +315,7 @@ export default function DashboardPage() {
           prompt: trimmedPrompt,
           assets: assets.length > 0 ? assets : undefined,
           requirePlanApproval,
-          requireDbSetup,
+          requireDbSetup: true,
           githubVisibility,
         },
         fallbackError: "Could not create project. Check inputs.",
@@ -380,11 +362,11 @@ export default function DashboardPage() {
   return (
     <div className="min-h-screen bg-[#08090B] text-[#F5F3EF] flex flex-col">
       {/* Ambient Hero + Top Navigation */}
-      <div className="relative overflow-hidden border-b border-[#1B1E24]">
+      <div className="relative border-b border-[#1B1E24]">
         {/* Atmospheric cobalt-to-magenta radial mesh fading into #08090B */}
         <div
           aria-hidden="true"
-          className="pointer-events-none absolute inset-0"
+          className="pointer-events-none absolute inset-0 overflow-hidden"
           style={{
             background:
               "radial-gradient(ellipse 68% 58% at 15% 42%, rgba(37, 99, 235, 0.56), transparent 65%), radial-gradient(ellipse 65% 58% at 86% 42%, rgba(56, 114, 240, 0.48), transparent 65%), radial-gradient(ellipse 80% 62% at 50% 96%, rgba(236, 72, 153, 0.52), transparent 66%), linear-gradient(180deg, #08090B 0%, rgba(12, 14, 22, 0.72) 55%, #08090B 100%)",
@@ -392,72 +374,149 @@ export default function DashboardPage() {
         />
 
         {/* Header Bar */}
-        <header className="relative z-10 px-6 py-4">
-          <div className="max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-4">
-            <Link href="/dashboard" className="flex items-center group">
-              <BrandLogo size="sm" />
-            </Link>
+        <header className="sticky top-0 z-30 border-b border-white/[0.08] bg-[#08090B]/65 backdrop-blur-xl">
+          <div
+            aria-hidden="true"
+            className="h-px w-full bg-gradient-to-r from-transparent via-[#FFC900]/45 to-transparent"
+          />
+          <div className="max-w-6xl mx-auto px-6 h-16 flex items-center justify-between gap-6">
+            {/* Left: Brand */}
+            <div className="flex items-center gap-4 min-w-0">
+              <Link
+                href="/dashboard"
+                className="flex items-center shrink-0 rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-[#FFC900]/60 transition hover:opacity-90"
+              >
+                <BrandLogo size="sm" />
+              </Link>
+            </div>
 
-            <div className="flex items-center gap-2.5">
+            {/* Right: Credits + Connection Status + Account Dropdown */}
+            <div className="flex items-center gap-2.5 shrink-0">
               {auth.isAdmin && (
                 <Link
                   href="/session"
                   title="View all sessions, prompts, models, latency & code diffs"
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-white/10 bg-[#0F1115]/80 text-xs text-neutral-200 hover:border-[#FFC900]/50 hover:text-[#FFC900] transition"
+                  className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg border border-white/10 bg-white/[0.04] text-xs font-medium text-neutral-300 hover:border-[#FFC900]/50 hover:text-[#FFC900] transition"
                 >
                   <Terminal className="w-3.5 h-3.5 text-[#FFC900]" />
-                  <span>Sessions</span>
+                  <span className="hidden sm:inline">Sessions</span>
                 </Link>
               )}
-              <div
-                title="Usage credits consumed across all runs (informational only)"
-                className="hidden md:flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-white/10 bg-[#0F1115]/80 text-xs text-neutral-300"
-              >
-                <Sparkles className="w-3.5 h-3.5 text-[#FFC900]" />
-                <span>{(usage?.totalCreditsUsed ?? 0).toFixed(2)} credits used</span>
-              </div>
 
               <div
-                title="Maximum 5 active projects per account"
-                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs ${
-                  quota.used >= quota.max
-                    ? "border-rose-500/40 bg-rose-950/60 text-rose-200"
-                    : "border-white/10 bg-[#0F1115]/80 text-neutral-300"
-                }`}
+                title={`${(usage?.totalCreditsUsed ?? 0).toFixed(2)} credits used (${(usage?.totalTokensUsed ?? 0).toLocaleString()} tokens across all runs)`}
+                className="h-9 inline-flex items-center gap-2 px-2 text-xs"
               >
-                <span>
-                  {quota.used} / {quota.max} projects
-                </span>
+                <CreditsCoinIcon size={18} />
+                <div className="flex items-baseline gap-1 leading-none">
+                  <span className="tabular-nums font-semibold text-[#F5F3EF]">
+                    {(usage?.totalCreditsUsed ?? 0).toFixed(2)}
+                  </span>
+                  <span className="text-[11px] text-neutral-400">credits</span>
+                </div>
+                {(usage?.totalTokensUsed ?? 0) > 0 && (
+                  <>
+                    <span className="h-3 w-px bg-white/10 hidden sm:inline-block" />
+                    <span className="hidden sm:inline text-[11px] tabular-nums text-neutral-400">
+                      {usage!.totalTokensUsed >= 1000
+                        ? `${(usage!.totalTokensUsed / 1000).toFixed(1)}k tok`
+                        : `${usage!.totalTokensUsed} tok`}
+                    </span>
+                  </>
+                )}
               </div>
 
-              <button
-                type="button"
-                onClick={() => setShowConnectModal(true)}
-                className="text-xs flex items-center gap-2 px-3 py-1.5 rounded-full border border-white/15 bg-[#0F1115]/80 backdrop-blur-md hover:border-white/30 transition"
-              >
-                <Github className="w-3.5 h-3.5" />
-                <span>{auth.githubConnected ? `@${auth.githubUser}` : "GitHub"}</span>
-                <span className="text-neutral-600">·</span>
-                <Database className="w-3.5 h-3.5 text-[#FFC900]" />
-                <span>{auth.supabaseConnected ? "Supabase OK" : "Connect Supabase"}</span>
-              </button>
+              {auth.githubConnected ? (
+                <button
+                  type="button"
+                  onClick={() => setShowConnectModal(true)}
+                  title={`GitHub connected as @${auth.githubUser} — click to manage`}
+                  className="h-9 inline-flex items-center gap-2 px-3 rounded-lg border border-emerald-500/25 bg-emerald-500/[0.07] text-xs font-medium text-emerald-200 hover:border-emerald-500/40 hover:bg-emerald-500/[0.12] transition"
+                >
+                  <Github className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline max-w-[96px] truncate">
+                    @{auth.githubUser}
+                  </span>
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                </button>
+              ) : (
+                <a
+                  href={apiUrl("/api/auth/github?returnTo=/dashboard")}
+                  title="Connect your GitHub account"
+                  className="h-9 inline-flex items-center gap-2 px-3 rounded-lg border border-white/12 bg-white/[0.04] text-xs font-medium text-neutral-200 hover:border-white/25 hover:bg-white/[0.08] hover:text-white transition"
+                >
+                  <Github className="w-3.5 h-3.5 text-neutral-300" />
+                  <span className="hidden sm:inline">GitHub</span>
+                </a>
+              )}
 
-              <div className="hidden sm:flex items-center gap-2 px-2.5 py-1 rounded-full bg-[#0F1115]/75 border border-white/10 text-xs text-neutral-300">
-                <span className="w-5 h-5 rounded-full bg-orange-600 text-white text-[10px] font-semibold flex items-center justify-center">
-                  {userInitial}
-                </span>
-                <span className="max-w-[120px] truncate">{firstName}</span>
+              {/* Account Dropdown */}
+              <div ref={accountMenuRef} className="relative">
+                <button
+                  type="button"
+                  onClick={() => setShowAccountMenu((v) => !v)}
+                  aria-expanded={showAccountMenu}
+                  aria-haspopup="menu"
+                  className="h-9 inline-flex items-center gap-2 pl-1.5 pr-2.5 rounded-lg border border-white/12 bg-white/[0.04] hover:bg-white/[0.08] hover:border-white/25 text-xs text-[#F5F3EF] transition"
+                >
+                  <span className="w-6 h-6 rounded-md bg-gradient-to-br from-[#FF9900] to-[#EA580C] text-white text-[11px] font-semibold flex items-center justify-center shadow-sm">
+                    {userInitial}
+                  </span>
+                  <span className="hidden sm:inline max-w-[110px] truncate font-medium">
+                    {firstName}
+                  </span>
+                  <ChevronDown
+                    className={`w-3.5 h-3.5 text-neutral-400 transition-transform ${
+                      showAccountMenu ? "rotate-180" : ""
+                    }`}
+                  />
+                </button>
+
+                {showAccountMenu && (
+                  <div
+                    role="menu"
+                    className="absolute right-0 mt-2 w-64 rounded-2xl border border-white/15 bg-[#0F1115]/95 backdrop-blur-xl shadow-[0_20px_60px_rgba(0,0,0,0.75)] p-2 text-xs z-40"
+                  >
+                    <div className="px-2.5 py-2 border-b border-white/[0.08]">
+                      <div className="font-semibold text-[#F5F3EF] truncate">
+                        {auth.user?.name || firstName}
+                      </div>
+                      {auth.user?.email && (
+                        <div className="text-[11px] text-neutral-400 truncate mt-0.5">
+                          {auth.user.email}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="pt-1.5 space-y-0.5">
+                      {auth.isAdmin && (
+                        <Link
+                          href="/session"
+                          role="menuitem"
+                          onClick={() => setShowAccountMenu(false)}
+                          className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-neutral-300 hover:text-[#FFC900] hover:bg-white/[0.06] transition"
+                        >
+                          <Terminal className="w-3.5 h-3.5 text-[#FFC900]" />
+                          <span>Session Inspector</span>
+                        </Link>
+                      )}
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setShowAccountMenu(false);
+                          void handleLogout();
+                        }}
+                        className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-rose-300 hover:text-rose-200 hover:bg-rose-500/10 transition"
+                      >
+                        <LogOut className="w-3.5 h-3.5" />
+                        <span>Sign out</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
-
-              <button
-                type="button"
-                onClick={handleLogout}
-                title="Sign out"
-                aria-label="Sign out"
-                className="p-2 rounded-full border border-white/10 bg-[#0F1115]/75 text-neutral-300 hover:text-white hover:border-white/25 transition"
-              >
-                <LogOut className="w-3.5 h-3.5" />
-              </button>
             </div>
           </div>
         </header>
@@ -481,6 +540,7 @@ export default function DashboardPage() {
                   Describe the full-stack Next.js app you want to build
                 </label>
                 <textarea
+                  ref={heroPromptRef}
                   id="hero-prompt"
                   rows={3}
                   value={prompt}
@@ -499,7 +559,7 @@ export default function DashboardPage() {
                 />
 
                 {/* Optional attachment summary pills */}
-                {(assets.length > 0 || optionalName.trim() || !requireDbSetup) && (
+                {(assets.length > 0 || optionalName.trim()) && (
                   <div className="flex flex-wrap items-center gap-1.5 pb-3">
                     {optionalName.trim() && (
                       <span className="inline-flex items-center gap-1.5 text-[11px] px-2.5 py-1 rounded-full bg-white/5 border border-white/10 text-neutral-200">
@@ -533,16 +593,6 @@ export default function DashboardPage() {
                         </button>
                       </span>
                     ))}
-                    {!requireDbSetup && (
-                      <button
-                        type="button"
-                        onClick={() => setRequireDbSetup(true)}
-                        className="inline-flex items-center gap-1 text-[11px] px-2.5 py-1 rounded-full bg-white/5 border border-white/10 text-neutral-300 hover:border-white/25"
-                      >
-                        DB popup skipped
-                        <X className="w-3 h-3" />
-                      </button>
-                    )}
                   </div>
                 )}
 
@@ -595,19 +645,6 @@ export default function DashboardPage() {
                             <span>Set Optional Site Name</span>
                           </button>
                           <hr className="border-[#1B1E24] my-1" />
-                          <button
-                            type="button"
-                            role="menuitemcheckbox"
-                            aria-checked={requireDbSetup}
-                            onClick={() => setRequireDbSetup((v) => !v)}
-                            className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-left text-neutral-200 hover:bg-white/5"
-                          >
-                            <span className="flex items-center gap-2">
-                              <Database className="w-3.5 h-3.5 text-neutral-400" />
-                              <span>Ask DB &amp; Password on open</span>
-                            </span>
-                            {requireDbSetup && <Check className="w-3.5 h-3.5 text-[#FFC900]" />}
-                          </button>
                           <button
                             type="button"
                             role="menuitemcheckbox"
@@ -737,29 +774,12 @@ export default function DashboardPage() {
                 </p>
               )}
             </form>
-
-            {/* Starter Prompt Suggestions */}
-            <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-              {PROMPT_TEMPLATES.map((tpl) => (
-                <button
-                  key={tpl.label}
-                  type="button"
-                  onClick={() => {
-                    setPrompt(tpl.prompt);
-                    setComposerError(null);
-                  }}
-                  className="text-xs px-3 py-1.5 rounded-full border border-white/15 bg-[#0F1115]/70 text-neutral-200 hover:border-[#FFC900]/50 hover:text-white transition"
-                >
-                  {tpl.label}
-                </button>
-              ))}
-            </div>
           </div>
         </section>
       </div>
 
       {/* Sleek Dark Projects Grid */}
-      <main className="flex-1 bg-[#08090B] px-6 py-10">
+      <main id="your-projects" className="flex-1 bg-[#08090B] px-6 py-10 scroll-mt-16">
         <div className="max-w-6xl mx-auto space-y-6">
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div className="flex items-center gap-3">
@@ -1015,7 +1035,7 @@ export default function DashboardPage() {
         </div>
       </main>
 
-      {/* Native Connect GitHub & Supabase Dialog */}
+      {/* Native Connect GitHub Dialog */}
       <dialog
         ref={connectDialogRef}
         aria-labelledby="connect-accounts-title"
@@ -1024,12 +1044,12 @@ export default function DashboardPage() {
         <div className="w-[min(92vw,28rem)] rounded-2xl border border-[#1B1E24] bg-[#0F1115] p-6 space-y-5 shadow-2xl">
           <div className="flex items-center justify-between">
             <h1 id="connect-accounts-title" className="text-base font-semibold text-[#F5F3EF]">
-              Connect Your Accounts
+              GitHub Account
             </h1>
             <button
               type="button"
               onClick={() => setShowConnectModal(false)}
-              aria-label="Close connect accounts modal"
+              aria-label="Close GitHub modal"
               className="text-neutral-500 hover:text-[#F5F3EF] p-1"
             >
               <X className="w-4 h-4" />
@@ -1037,9 +1057,9 @@ export default function DashboardPage() {
           </div>
 
           <p className="text-xs text-neutral-400 leading-relaxed">
-            nextai deploys directly to <strong className="text-[#F5F3EF]">your</strong> GitHub
-            and provisions Prisma + Postgres inside <strong className="text-[#F5F3EF]">your</strong>{" "}
-            Supabase account. Secrets stay encrypted on the server.
+            nextai pushes generated repositories directly to <strong className="text-[#F5F3EF]">your</strong>{" "}
+            GitHub account. Database &amp; Supabase credentials are configured per project inside each
+            workspace.
           </p>
 
           <div className="space-y-3">
@@ -1052,21 +1072,6 @@ export default function DashboardPage() {
                 {auth.githubConnected ? `GitHub (@${auth.githubUser})` : "Connect GitHub"}
               </span>
               {auth.githubConnected ? (
-                <CheckCircle2 className="w-4 h-4 text-[#FFC900]" />
-              ) : (
-                <ExternalLink className="w-3.5 h-3.5 text-neutral-400" />
-              )}
-            </a>
-
-            <a
-              href={apiUrl("/api/auth/supabase?returnTo=/dashboard")}
-              className="w-full flex items-center justify-between px-4 py-3 rounded-xl border border-[#1B1E24] bg-[#08090B] hover:border-neutral-600 transition"
-            >
-              <span className="flex items-center gap-2.5 text-sm font-medium text-[#F5F3EF]">
-                <Database className="w-4 h-4 text-[#FFC900]" />
-                {auth.supabaseConnected ? "Supabase Connected" : "Connect Supabase"}
-              </span>
-              {auth.supabaseConnected ? (
                 <CheckCircle2 className="w-4 h-4 text-[#FFC900]" />
               ) : (
                 <ExternalLink className="w-3.5 h-3.5 text-neutral-400" />

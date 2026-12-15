@@ -71,7 +71,8 @@ export const DbSetupController = memo(function DbSetupController({
       return;
     }
     const controller = new AbortController();
-    void apiFetch<{ projects?: SupabaseProjectOption[] }>("/api/supabase/projects", {
+    const qs = `projectId=${encodeURIComponent(projectId)}`;
+    void apiFetch<{ projects?: SupabaseProjectOption[] }>(`/api/supabase/projects?${qs}`, {
       signal: controller.signal,
     }).then((res) => {
       if (!res.ok) return;
@@ -84,7 +85,7 @@ export const DbSetupController = memo(function DbSetupController({
         setDbMode("new");
       }
     });
-    void apiFetch<{ orgs?: SupabaseOrgOption[] }>("/api/supabase/orgs", {
+    void apiFetch<{ orgs?: SupabaseOrgOption[] }>(`/api/supabase/orgs?${qs}`, {
       signal: controller.signal,
     }).then((res) => {
       if (!res.ok) return;
@@ -93,9 +94,9 @@ export const DbSetupController = memo(function DbSetupController({
       if (list[0]) setSelectedOrgId((prev) => prev || list[0]!.id);
     });
     return () => controller.abort();
-  }, [authKnown, supabaseConnected]);
+  }, [authKnown, projectId, supabaseConnected]);
 
-  const handleSubmit = useStableCallback(async (skipDb: boolean) => {
+  const handleSubmit = useStableCallback(async () => {
     if (!runId || submittingDb) return;
     setDbError(null);
     setSubmittingDb(true);
@@ -103,7 +104,7 @@ export const DbSetupController = memo(function DbSetupController({
       let finalSupaId: string | undefined;
       let finalSupaName: string | undefined;
       let effectivePassword = dbPassword.trim();
-      const effectiveMode: DbMode | "none" = skipDb ? "none" : dbMode;
+      const effectiveMode: DbMode = dbMode;
 
       if (effectiveMode === "new") {
         if (createdProject) {
@@ -111,7 +112,7 @@ export const DbSetupController = memo(function DbSetupController({
           finalSupaName = createdProject.name;
         } else {
           if (!supabaseConnected) {
-            setDbError("Connect Supabase first or switch to Custom Postgres URL / Skip DB.");
+            setDbError("Connect Supabase for this project first or switch to Custom Postgres URL.");
             return;
           }
           if (!newSupaName.trim() || !selectedOrgId) {
@@ -126,6 +127,7 @@ export const DbSetupController = memo(function DbSetupController({
             "/api/supabase/projects",
             {
               json: {
+                projectId,
                 name: newSupaName.trim(),
                 organization_id: selectedOrgId,
                 db_pass: effectivePassword,
@@ -222,7 +224,7 @@ export const DbSetupController = memo(function DbSetupController({
         if (dbError) setDbError(null);
       }}
       onSetCustomDirectUrl={setCustomDirectUrl}
-      onSubmit={(skipDb) => void handleSubmit(skipDb)}
+      onSubmit={() => void handleSubmit()}
     />
   );
 });

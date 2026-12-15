@@ -10,7 +10,7 @@ import {
   listProjectsForUser,
   ProjectQuotaExceededError,
 } from "../infra/projects";
-import { getSession, getValidSupabaseToken } from "../infra/session";
+import { getSession } from "../infra/session";
 import { creditCapResponse, zodErrorResponse } from "./http";
 import {
   cancelAndDestroyRun,
@@ -102,10 +102,10 @@ projectsRoute.post("/", async (c) => {
   const explicitName = parsed.data.name?.trim();
   const siteNameProvided = Boolean(explicitName);
   const projectName = explicitName || suggestSiteName(parsed.data.prompt);
-  const dbSetupCompleted = Boolean(
-    !parsed.data.requireDbSetup || parsed.data.supabaseProjectId,
-  );
-  const supabaseToken = await getValidSupabaseToken(c);
+  // DB / Supabase setup is mandatory per project inside the workspace.
+  const requireDbSetup = true;
+  const dbSetupCompleted = Boolean(parsed.data.supabaseProjectId);
+  const supabaseToken = undefined;
 
   const runId = await startHarnessRun({
     ownerEmail: session.googleUser.email,
@@ -114,7 +114,7 @@ projectsRoute.post("/", async (c) => {
     envVars: {},
     assets,
     requirePlanApproval: parsed.data.requirePlanApproval,
-    requireDbSetup: parsed.data.requireDbSetup,
+    requireDbSetup,
     dbSetupCompleted,
     siteNameProvided,
     supabaseProjectId: parsed.data.supabaseProjectId,
@@ -137,9 +137,10 @@ projectsRoute.post("/", async (c) => {
     assets: (assets ?? []).map((a) => a.filename),
     supabaseProjectId: parsed.data.supabaseProjectId,
     supabaseProjectName: parsed.data.supabaseProjectName,
+    supabaseConnected: false,
     githubRepoName: parsed.data.githubRepoName,
     githubVisibility: parsed.data.githubVisibility,
-    status: parsed.data.requireDbSetup && !dbSetupCompleted ? "AWAITING_DB_SETUP" : "QUEUED",
+    status: !dbSetupCompleted ? "AWAITING_DB_SETUP" : "QUEUED",
     creditsUsed: 0,
     createdAt: new Date().toISOString(),
   };
@@ -163,7 +164,7 @@ projectsRoute.post("/", async (c) => {
     envVars: {},
     assets,
     requirePlanApproval: parsed.data.requirePlanApproval,
-    requireDbSetup: parsed.data.requireDbSetup,
+    requireDbSetup,
     dbSetupCompleted,
     siteNameProvided,
     supabaseProjectId: parsed.data.supabaseProjectId,

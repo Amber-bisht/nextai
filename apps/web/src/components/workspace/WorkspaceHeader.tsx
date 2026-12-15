@@ -10,10 +10,9 @@ import {
   Github,
   Loader2,
   Rocket,
-  Sparkles,
   UploadCloud,
 } from "lucide-react";
-import { BrandLogoMark } from "@/components/BrandLogo";
+import { BrandLogoMark, CreditsCoinIcon } from "@/components/BrandLogo";
 import type { ProjectRecord } from "@/lib/types";
 
 export const WorkspaceHeader = memo(function WorkspaceHeader({
@@ -74,9 +73,9 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
       <div className="flex flex-wrap items-center gap-2">
         <span
           title="Usage credits consumed on this run (informational only)"
-          className="text-xs px-2.5 py-1 rounded-md border border-[#1B1E24] bg-[#0F1115] text-neutral-300 flex items-center gap-1"
+          className="text-xs px-2.5 py-1 rounded-md border border-[#1B1E24] bg-[#0F1115] text-neutral-300 flex items-center gap-1.5"
         >
-          <Sparkles className="w-3 h-3 text-[#FFC900]" />
+          <CreditsCoinIcon size={15} />
           {displayCredits.toFixed(2)} cr
         </span>
 

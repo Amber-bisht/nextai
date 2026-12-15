@@ -1,6 +1,7 @@
 import { Hono, type Context } from "hono";
 import { getAccountUsageSummary } from "../infra/credits";
 import { logStructured } from "../infra/observability";
+import { getProjectById, saveProjectSupabaseAuth } from "../infra/projects";
 import {
   clearSession,
   consumeOAuthState,
@@ -41,6 +42,7 @@ const AUTH_ERROR_MESSAGES: Record<string, string> = {
   supabase_config: "Supabase is not configured on this server.",
   supabase_token: "Supabase did not return an access token. Please try again.",
   supabase_failed: "Connecting Supabase failed. Please try again.",
+  supabase_project: "Connect Supabase from inside a valid project workspace.",
   session_unavailable: "Signed in, but the session could not be saved (database unavailable). Please try again shortly.",
 };
 
@@ -78,7 +80,7 @@ async function authStatusHandler(c: Context) {
     isAdmin: isAdminEmail(session.googleUser?.email),
     githubConnected: Boolean(session.githubToken),
     githubUser: session.githubUser ?? null,
-    supabaseConnected: Boolean(session.supabaseToken),
+    supabaseConnected: false,
     googleConfigured: Boolean(process.env.GOOGLE_CLIENT_ID),
     usage,
   });
@@ -277,14 +279,25 @@ authRoute.get("/github/callback", async (c) => {
   return c.redirect(`${webOrigin()}${stateCheck.returnTo ?? "/dashboard"}`);
 });
 
-// Supabase OAuth (Management API)
-authRoute.get("/supabase", (c) => {
+// Supabase OAuth (Management API — scoped per project)
+authRoute.get("/supabase", async (c) => {
   const clientId = process.env.SUPABASE_CLIENT_ID;
   if (!clientId) {
     return c.json({ error: "SUPABASE_CLIENT_ID not configured" }, 500);
   }
+  const session = await getSession(c);
+  const projectId = c.req.query("projectId")?.trim();
+  if (!session.googleUser || !projectId) {
+    return authErrorRedirect(c, "/dashboard", "supabase_project");
+  }
+  const project = await getProjectById(projectId);
+  if (!project || project.ownerEmail !== session.googleUser.email) {
+    return authErrorRedirect(c, "/dashboard", "supabase_project");
+  }
+
   const redirectUri = `${apiOrigin()}/api/auth/supabase/callback`;
-  const state = setOAuthState(c, "supabase", c.req.query("returnTo"));
+  const returnTo = c.req.query("returnTo") ?? `/workspace/${projectId}`;
+  const state = setOAuthState(c, "supabase", returnTo, projectId);
   const url = new URL("https://api.supabase.com/v1/oauth/authorize");
   url.searchParams.set("client_id", clientId);
   url.searchParams.set("redirect_uri", redirectUri);
@@ -297,13 +310,15 @@ authRoute.get("/supabase/callback", async (c) => {
   const code = c.req.query("code");
   const state = c.req.query("state");
   const stateCheck = consumeOAuthState(c, "supabase", state);
-  if (!stateCheck.valid) {
-    return authErrorRedirect(c, "/dashboard", "supabase_state");
+  const projectId = stateCheck.projectId;
+  const fallbackPath = projectId ? `/workspace/${projectId}` : "/dashboard";
+  if (!stateCheck.valid || !projectId) {
+    return authErrorRedirect(c, fallbackPath, "supabase_state");
   }
   const clientId = process.env.SUPABASE_CLIENT_ID;
   const clientSecret = process.env.SUPABASE_CLIENT_SECRET;
   if (!code || !clientId || !clientSecret) {
-    return authErrorRedirect(c, "/dashboard", "supabase_config");
+    return authErrorRedirect(c, fallbackPath, "supabase_config");
   }
 
   let tokenJson: { access_token?: string; refresh_token?: string; expires_in?: number };
@@ -326,27 +341,34 @@ authRoute.get("/supabase/callback", async (c) => {
     tokenJson = (await tokenRes.json()) as typeof tokenJson;
   } catch (err) {
     logStructured("warn", "auth.supabase_failed", { error: err instanceof Error ? err.message : String(err) });
-    return authErrorRedirect(c, "/dashboard", "supabase_failed");
+    return authErrorRedirect(c, fallbackPath, "supabase_failed");
   }
   if (!tokenJson.access_token) {
-    return authErrorRedirect(c, "/dashboard", "supabase_token");
+    return authErrorRedirect(c, fallbackPath, "supabase_token");
   }
 
   const current = await getSession(c);
-  const saved = await trySaveSession(
-    c,
-    {
-      ...current,
+  if (!current.googleUser) {
+    return authErrorRedirect(c, "/dashboard", "supabase_state");
+  }
+  let saved = false;
+  try {
+    saved = await saveProjectSupabaseAuth(projectId, current.googleUser.email, {
       supabaseToken: tokenJson.access_token,
-      supabaseRefreshToken: tokenJson.refresh_token ?? current.supabaseRefreshToken,
+      supabaseRefreshToken: tokenJson.refresh_token,
       supabaseExpiresAt: tokenJson.expires_in
         ? Date.now() + tokenJson.expires_in * 1000
         : undefined,
-    },
-    "supabase",
-  );
-  if (!saved) {
-    return authErrorRedirect(c, "/dashboard", "session_unavailable");
+    });
+  } catch (err) {
+    logStructured("error", "auth.project_supabase_save_failed", {
+      projectId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return authErrorRedirect(c, fallbackPath, "session_unavailable");
   }
-  return c.redirect(`${webOrigin()}${stateCheck.returnTo ?? "/dashboard"}`);
+  if (!saved) {
+    return authErrorRedirect(c, "/dashboard", "supabase_project");
+  }
+  return c.redirect(`${webOrigin()}${stateCheck.returnTo ?? `/workspace/${projectId}`}`);
 });

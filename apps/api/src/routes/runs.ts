@@ -64,6 +64,7 @@ import {
   type SandboxProvider,
 } from "../infra/sandbox";
 import { getSession, getValidSupabaseToken, type SessionData } from "../infra/session";
+import { resolveProjectSupabaseTokenForRun } from "../infra/projects";
 import {
   captureSandboxSnapshot,
   isSnapshotPathAllowed,
@@ -1064,6 +1065,15 @@ export function startRunMaintenance(): () => void {
 
 export const runsRoute = new Hono();
 
+async function resolveRunSupabaseToken(
+  c: Context,
+  runId: string,
+  ownerEmail: string,
+): Promise<string | undefined> {
+  const projectToken = await resolveProjectSupabaseTokenForRun(runId, ownerEmail);
+  return projectToken.hasProject ? projectToken.token : await getValidSupabaseToken(c);
+}
+
 function sandboxErrorResponse(c: Context, err: unknown) {
   const message = redactConnectionSecrets(err instanceof Error ? err.message : String(err));
   if (err instanceof SandboxUnavailableError) {
@@ -1254,6 +1264,13 @@ runsRoute.post("/:id/db-config", async (c) => {
     return zodErrorResponse(c, parsed.error);
   }
 
+  if (parsed.data.mode === "none") {
+    return c.json(
+      { error: "Database connection is mandatory for every project. Connect Supabase or enter a Postgres URL." },
+      400,
+    );
+  }
+
   const submittedDbPass = parsed.data.dbPassword?.trim();
 
   const prevSecrets = await loadEncryptedRunSecrets(id);
@@ -1265,18 +1282,9 @@ runsRoute.post("/:id/db-config", async (c) => {
   let finalDbPass: string | undefined =
     submittedDbPass || prevSecrets?.dbPassword || entry.pendingDbPassword;
 
-  const supabaseToken = await getValidSupabaseToken(c);
+  const supabaseToken = await resolveRunSupabaseToken(c, id, session.googleUser.email);
 
-  if (parsed.data.mode === "none") {
-    finalDbPass = undefined;
-    delete mergedEnv.DATABASE_URL;
-    delete mergedEnv.DIRECT_URL;
-    removedKeys.add("DATABASE_URL");
-    removedKeys.add("DIRECT_URL");
-    entry.state.supabaseProjectId = undefined;
-    entry.state.supabaseProjectName = undefined;
-    entry.state.requireDbSetup = false;
-  } else if (parsed.data.mode === "custom" || parsed.data.customDatabaseUrl?.trim()) {
+  if (parsed.data.mode === "custom" || parsed.data.customDatabaseUrl?.trim()) {
     const dbUrl = parsed.data.customDatabaseUrl?.trim();
     if (!dbUrl) {
       return c.json({ error: "Enter a PostgreSQL DATABASE_URL connection string." }, 400);
@@ -1307,7 +1315,7 @@ runsRoute.post("/:id/db-config", async (c) => {
     const projectId = parsed.data.supabaseProjectId?.trim() || entry.state.supabaseProjectId;
     if (!projectId) {
       return c.json(
-        { error: "Select or create a Supabase project, paste a custom Postgres URL, or choose Skip DB." },
+        { error: "Select or create a Supabase project, or paste a custom Postgres URL." },
         400,
       );
     }
@@ -1516,7 +1524,7 @@ runsRoute.post("/:id/confirm", async (c) => {
   entry.state.phase = "PLAN";
   await savePersistedRunState(entry.state);
 
-  const supabaseToken = await getValidSupabaseToken(c);
+  const supabaseToken = await resolveRunSupabaseToken(c, entry.state.id, session.googleUser.email);
   const followUp = entry.state.pendingFollowUpPrompt || entry.pendingFollowUpPrompt;
   if (followUp) {
     try {
@@ -1679,7 +1687,7 @@ runsRoute.post("/:id/resume", async (c) => {
   });
   entry.projectPhase = "PLAN";
 
-  const supabaseToken = await getValidSupabaseToken(c);
+  const supabaseToken = await resolveRunSupabaseToken(c, entry.state.id, session.googleUser.email);
 
   if (entry.state.pendingFollowUpMode && entry.state.pendingFollowUpPrompt) {
     try {
@@ -1838,7 +1846,7 @@ runsRoute.post("/:id/approve-plan", async (c) => {
   }
 
   entry.transitionBusy = true;
-  const supabaseToken = await getValidSupabaseToken(c);
+  const supabaseToken = await resolveRunSupabaseToken(c, entry.state.id, session.googleUser.email);
 
   if (entry.state.pendingFollowUpMode && entry.state.pendingFollowUpPrompt) {
     try {
@@ -1988,7 +1996,7 @@ runsRoute.post("/:id/iterate", async (c) => {
   if (capped) return capped;
 
   entry.transitionBusy = true;
-  const supabaseToken = await getValidSupabaseToken(c);
+  const supabaseToken = await resolveRunSupabaseToken(c, entry.state.id, session.googleUser.email);
 
   // Reuse a live sandbox, or restore the snapshot into a new one (with the Supabase runtime env).
   let rehydrated = false;
@@ -2060,7 +2068,7 @@ runsRoute.post("/:id/migrate", async (c) => {
 
   entry.transitionBusy = true;
   try {
-    const supabaseToken = await getValidSupabaseToken(c);
+    const supabaseToken = await resolveRunSupabaseToken(c, entry.state.id, session.googleUser.email);
     try {
       await ensureLiveSandbox(entry, { supabaseToken });
     } catch (err) {

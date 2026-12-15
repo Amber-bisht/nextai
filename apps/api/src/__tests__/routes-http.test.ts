@@ -3,6 +3,7 @@ import { z } from "zod";
 import { createApp, DEFAULT_MAX_REQUEST_BODY_BYTES, getMaxRequestBodyBytes } from "../app";
 import { resetCreditStateForTests } from "../infra/credits";
 import { setPrismaClientForTests } from "../infra/db";
+import { getValidProjectSupabaseToken, saveProjectSupabaseAuth } from "../infra/projects";
 import { checkGoogleProfile, getGithubOAuthScopes } from "../routes/auth";
 import { formatZodError } from "../routes/http";
 import { CreateProjectSchema, newProjectId } from "../routes/projects";
@@ -19,6 +20,7 @@ const ENV_KEYS = [
   "ADMIN_EMAILS",
   "GITHUB_OAUTH_SCOPES",
   "GITHUB_CLIENT_ID",
+  "SUPABASE_CLIENT_ID",
   "GOOGLE_CLIENT_ID",
   "GOOGLE_CLIENT_SECRET",
   "SILENT_STRUCTURED_LOGS",
@@ -368,5 +370,87 @@ describe("auth", () => {
     expect(res.status).toBe(302);
     expect(res.headers.get("location")).toBe("http://localhost:3000/dashboard");
     expect(res.headers.get("set-cookie") ?? "").toContain("nextai_session=");
+  });
+});
+
+describe("Per-project Supabase & mandatory DB setup", () => {
+  test("GET /api/auth/supabase requires a valid owned projectId", async () => {
+    process.env.SUPABASE_CLIENT_ID = "supa-client";
+    const { app } = createApp();
+    const cookie = await loginCookie("owner@example.com");
+    const res = await app.request("/api/auth/supabase", {
+      headers: { Cookie: cookie },
+    });
+    expect(res.status).toBe(302);
+    const loc = new URL(res.headers.get("location")!);
+    expect(loc.searchParams.get("auth_error")).toBe("supabase_project");
+  });
+
+  test("GET /api/supabase/projects requires projectId query param", async () => {
+    const { app } = createApp();
+    const cookie = await loginCookie("owner@example.com");
+    const res = await app.request("/api/supabase/projects", {
+      headers: { Cookie: cookie },
+    });
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as { error?: string };
+    expect(body.error).toContain("projectId");
+  });
+
+  test("POST /api/runs/:id/db-config rejects mode=none because DB setup is mandatory", async () => {
+    const { app } = createApp();
+    const cookie = await loginCookie("owner@example.com");
+    const runId = await startHarnessRun({
+      ownerEmail: "owner@example.com",
+      prompt: "Build a CRM portal with auth",
+      requireDbSetup: true,
+      dbSetupCompleted: false,
+      deferExecution: true,
+    });
+    const res = await app.request(
+      `/api/runs/${runId}/db-config`,
+      jsonRequest("POST", cookie, { mode: "none" }),
+    );
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as { error?: string };
+    expect(body.error).toContain("mandatory");
+  });
+
+  test("saveProjectSupabaseAuth & getValidProjectSupabaseToken isolate tokens per project", async () => {
+    const store = new Map<string, { id: string; ownerEmail: string; encryptedSupabaseAuth: string | null }>();
+    store.set("proj-a", { id: "proj-a", ownerEmail: "owner@example.com", encryptedSupabaseAuth: null });
+    store.set("proj-b", { id: "proj-b", ownerEmail: "owner@example.com", encryptedSupabaseAuth: null });
+
+    setPrismaClientForTests({
+      project: {
+        findUnique: async ({ where }: { where: { id: string } }) => store.get(where.id) ?? null,
+        update: async ({
+          where,
+          data,
+        }: {
+          where: { id: string };
+          data: { encryptedSupabaseAuth: string };
+        }) => {
+          const row = store.get(where.id);
+          if (!row) throw new Error("not found");
+          row.encryptedSupabaseAuth = data.encryptedSupabaseAuth;
+          return row;
+        },
+      },
+    });
+
+    try {
+      const savedA = await saveProjectSupabaseAuth("proj-a", "owner@example.com", {
+        supabaseToken: "sbp_token_project_a",
+      });
+      expect(savedA).toBe(true);
+      expect(await getValidProjectSupabaseToken("proj-a", "owner@example.com")).toBe(
+        "sbp_token_project_a",
+      );
+      expect(await getValidProjectSupabaseToken("proj-b", "owner@example.com")).toBeUndefined();
+      expect(await getValidProjectSupabaseToken("proj-a", "other@example.com")).toBeUndefined();
+    } finally {
+      setPrismaClientForTests(undefined);
+    }
   });
 });

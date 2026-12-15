@@ -2,6 +2,7 @@ import type { Context } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { decryptJson, encryptJson } from "./crypto";
 import { getPrisma, isDatabaseConfigured } from "./db";
+import { refreshSupabaseOAuthToken } from "./supabase";
 
 export interface GoogleUser {
   id: string;
@@ -29,6 +30,7 @@ interface OAuthStatePayload {
   provider: string;
   nonce: string;
   returnTo?: string;
+  projectId?: string;
 }
 
 const COOKIE_NAME = "nextai_session";
@@ -190,45 +192,14 @@ export async function getValidSupabaseToken(c: Context): Promise<string | undefi
   const session = await getSession(c);
   if (!session.supabaseToken) return undefined;
 
-  const nearExpiry =
-    session.supabaseExpiresAt !== undefined && Date.now() >= session.supabaseExpiresAt - 60_000;
-  if (!nearExpiry || !session.supabaseRefreshToken) {
-    return session.supabaseToken;
-  }
+  const refreshed = await refreshSupabaseOAuthToken(session);
+  if (!refreshed?.supabaseToken) return session.supabaseToken;
 
-  const clientId = process.env.SUPABASE_CLIENT_ID;
-  const clientSecret = process.env.SUPABASE_CLIENT_SECRET;
-  if (!clientId || !clientSecret) return session.supabaseToken;
-
+  const updated: SessionData = {
+    ...session,
+    ...refreshed,
+  };
   try {
-    const basic = btoa(`${clientId}:${clientSecret}`);
-    const res = await fetch("https://api.supabase.com/v1/oauth/token", {
-      method: "POST",
-      headers: {
-        Authorization: `Basic ${basic}`,
-        "Content-Type": "application/x-www-form-urlencoded",
-      },
-      body: new URLSearchParams({
-        grant_type: "refresh_token",
-        refresh_token: session.supabaseRefreshToken,
-      }),
-      signal: AbortSignal.timeout(15_000),
-    });
-    if (!res.ok) return session.supabaseToken;
-
-    const json = (await res.json()) as {
-      access_token?: string;
-      refresh_token?: string;
-      expires_in?: number;
-    };
-    if (!json.access_token) return session.supabaseToken;
-
-    const updated: SessionData = {
-      ...session,
-      supabaseToken: json.access_token,
-      supabaseRefreshToken: json.refresh_token ?? session.supabaseRefreshToken,
-      supabaseExpiresAt: json.expires_in ? Date.now() + json.expires_in * 1000 : undefined,
-    };
     await saveSession(c, updated);
     return updated.supabaseToken;
   } catch {
@@ -250,12 +221,18 @@ export function sanitizeReturnTo(raw?: string): string | undefined {
   return trimmed;
 }
 
-export function setOAuthState(c: Context, provider: string, returnTo?: string): string {
+export function setOAuthState(
+  c: Context,
+  provider: string,
+  returnTo?: string,
+  projectId?: string,
+): string {
   const nonce = `${provider}:${crypto.randomUUID()}`;
   const payload: OAuthStatePayload = {
     provider,
     nonce,
     returnTo: sanitizeReturnTo(returnTo),
+    ...(projectId ? { projectId } : {}),
   };
   const { sameSite, secure } = getCookieSecurity();
   setCookie(c, OAUTH_STATE_COOKIE, JSON.stringify(payload), {
@@ -272,7 +249,7 @@ export function consumeOAuthState(
   c: Context,
   provider: string,
   state?: string,
-): { valid: boolean; returnTo?: string } {
+): { valid: boolean; returnTo?: string; projectId?: string } {
   const cookieVal = getCookie(c, OAUTH_STATE_COOKIE);
   const { sameSite, secure } = getCookieSecurity();
   deleteCookie(c, OAUTH_STATE_COOKIE, { path: "/", sameSite, secure });
@@ -284,7 +261,11 @@ export function consumeOAuthState(
       parsed.nonce === state &&
       state.startsWith(`${provider}:`)
     ) {
-      return { valid: true, returnTo: sanitizeReturnTo(parsed.returnTo) };
+      return {
+        valid: true,
+        returnTo: sanitizeReturnTo(parsed.returnTo),
+        projectId: typeof parsed.projectId === "string" && parsed.projectId ? parsed.projectId : undefined,
+      };
     }
     return { valid: false };
   } catch {

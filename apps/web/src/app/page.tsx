@@ -20,26 +20,41 @@ export default function LandingPage() {
   return (
     <div className="min-h-screen bg-[#08090B] text-[#F5F3EF] flex flex-col">
       {/* Top Nav */}
-      <header className="max-w-6xl w-full mx-auto px-6 py-6 flex items-center justify-between">
-        <Link href="/" aria-label="nextai home">
-          <BrandLogo size="md" />
-        </Link>
+      <header className="sticky top-0 z-20 border-b border-white/[0.08] bg-[#08090B]/70 backdrop-blur-xl">
+        <div
+          aria-hidden="true"
+          className="h-px w-full bg-gradient-to-r from-transparent via-[#FFC900]/45 to-transparent"
+        />
+        <div className="max-w-6xl w-full mx-auto px-6 h-16 flex items-center justify-between gap-6">
+          <div className="flex items-center gap-6">
+            <Link href="/" aria-label="nextai home" className="transition hover:opacity-90">
+              <BrandLogo size="md" />
+            </Link>
+            <span aria-hidden="true" className="hidden sm:block h-5 w-px bg-white/10" />
+            <span className="hidden sm:inline-flex items-center gap-1.5 text-xs text-neutral-400">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+              Next.js 16 · Prisma 7 · Supabase
+            </span>
+          </div>
 
-        {authenticated ? (
-          <Link
-            href="/dashboard"
-            className="text-xs font-medium px-4 py-2 rounded-lg bg-[#FFC900] text-[#08090B] hover:brightness-105 transition"
-          >
-            Open Dashboard
-          </Link>
-        ) : (
-          <a
-            href={apiUrl("/api/auth/google")}
-            className="text-xs font-medium px-4 py-2 rounded-lg border border-[#1B1E24] text-[#F5F3EF] hover:border-[#FFC900]/60 transition"
-          >
-            Sign in
-          </a>
-        )}
+          {authenticated ? (
+            <Link
+              href="/dashboard"
+              className="inline-flex items-center gap-1.5 h-9 text-xs font-semibold px-4 rounded-lg bg-[#FFC900] text-[#08090B] hover:brightness-105 transition shadow-[0_0_24px_rgba(255,201,0,0.2)]"
+            >
+              <span>Open Studio</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </Link>
+          ) : (
+            <a
+              href={apiUrl("/api/auth/google")}
+              className="inline-flex items-center gap-1.5 h-9 text-xs font-semibold px-4 rounded-lg bg-[#FFC900] text-[#08090B] hover:brightness-105 transition shadow-[0_0_24px_rgba(255,201,0,0.18)]"
+            >
+              <span>Sign in</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </a>
+          )}
+        </div>
       </header>
 
       {/* Hero */}

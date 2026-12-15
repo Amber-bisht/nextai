@@ -99,6 +99,7 @@ model Project {
   assets              String[] @default([])
   supabaseProjectId   String?
   supabaseProjectName String?
+  encryptedSupabaseAuth String?
   githubRepoName      String?
   githubVisibility    String   @default("public")
   repoUrl             String?

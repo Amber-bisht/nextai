@@ -928,8 +928,8 @@ export default function WorkspacePage() {
         open={showDbModal}
         runId={runId}
         projectId={params.projectId}
-        supabaseConnected={Boolean(auth?.supabaseConnected)}
-        authKnown={auth !== null}
+        supabaseConnected={Boolean(project?.supabaseConnected)}
+        authKnown={project !== null}
         onMinimize={minimizeDbPopup}
         onConfigured={handleDbConfigured}
       />

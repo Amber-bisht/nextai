@@ -84,7 +84,7 @@ export const DbSetupDialog = memo(function DbSetupDialog({
   onGeneratePassword: () => void;
   onSetCustomDatabaseUrl: (val: string) => void;
   onSetCustomDirectUrl: (val: string) => void;
-  onSubmit: (skipDb: boolean) => void;
+  onSubmit: () => void;
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
 
@@ -124,20 +124,37 @@ export const DbSetupDialog = memo(function DbSetupDialog({
           </button>
         </div>
 
-        {!supabaseConnected && (
+        {!supabaseConnected ? (
           <div className="rounded-xl border border-[#FFC900]/35 bg-[#08090B] p-3.5 flex flex-wrap items-center justify-between gap-3">
             <div className="text-xs space-y-0.5">
-              <p className="font-medium text-[#F5F3EF]">Connect Supabase for 1-click DB setup</p>
+              <p className="font-medium text-[#F5F3EF]">Connect Supabase for this project</p>
               <p className="text-neutral-400">
-                Authorizes Auth, Storage buckets, and returns right back to this workspace.
+                Required to link a Supabase database, Auth, and Storage to this project.
               </p>
             </div>
             <a
-              href={apiUrl(`/api/auth/supabase?returnTo=/workspace/${projectId}`)}
+              href={apiUrl(
+                `/api/auth/supabase?projectId=${encodeURIComponent(projectId)}&returnTo=${encodeURIComponent(`/workspace/${projectId}`)}`,
+              )}
               className="px-3 py-2 rounded-lg bg-[#FFC900] text-[#08090B] text-xs font-semibold hover:brightness-110 inline-flex items-center gap-1.5"
             >
               <Database className="w-3.5 h-3.5" />
               Connect Supabase
+            </a>
+          </div>
+        ) : (
+          <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/[0.06] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="text-emerald-200 font-medium inline-flex items-center gap-1.5">
+              <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+              Supabase connected for this project
+            </span>
+            <a
+              href={apiUrl(
+                `/api/auth/supabase?projectId=${encodeURIComponent(projectId)}&returnTo=${encodeURIComponent(`/workspace/${projectId}`)}`,
+              )}
+              className="text-[11px] text-neutral-300 hover:text-[#FFC900] underline"
+            >
+              Switch account
             </a>
           </div>
         )}
@@ -353,19 +370,14 @@ export const DbSetupDialog = memo(function DbSetupDialog({
         )}
 
         <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-          <button
-            type="button"
-            disabled={submittingDb}
-            onClick={() => onSubmit(true)}
-            className="px-3.5 py-2.5 rounded-lg border border-[#1B1E24] bg-[#08090B] text-xs text-neutral-300 hover:text-white hover:border-neutral-600 transition"
-          >
-            Skip DB (No Database)
-          </button>
+          <span className="text-[11px] text-neutral-400">
+            A database connection is required for every project.
+          </span>
 
           <button
             type="button"
             disabled={submittingDb}
-            onClick={() => onSubmit(false)}
+            onClick={() => onSubmit()}
             className="px-5 py-2.5 rounded-lg bg-[#FFC900] text-[#08090B] text-xs font-semibold hover:brightness-110 disabled:opacity-50 flex items-center gap-2 transition"
           >
             {submittingDb && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
