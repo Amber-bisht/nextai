@@ -1,8 +1,9 @@
 "use client";
 
-import { memo, useState, type FormEvent } from "react";
+import { memo, type FormEvent } from "react";
 import {
   AlertTriangle,
+  ArrowRight,
   Check,
   Eye,
   EyeOff,
@@ -14,11 +15,11 @@ import {
   X,
 } from "lucide-react";
 import { SupabaseLogoIcon } from "@/components/BrandLogo";
+import { getVariantPreviewColors, paletteLabel } from "@/components/ThemeStyleDialog";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
-import { ColorPicker } from "@/components/ui/color-picker";
 import { Input } from "@/components/ui/input";
 import {
   Select,
@@ -28,22 +29,33 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
-import { Textarea } from "@/components/ui/textarea";
 import { MIN_REPLAN_FEEDBACK_CHARS } from "@/lib/types";
 
+export type PalettePresetId =
+  | "modern-slate"
+  | "midnight-amber"
+  | "ocean-blue"
+  | "emerald-forest"
+  | "rose-editorial"
+  | "custom";
+
+export interface HitlThemeVariant {
+  palettePreset: PalettePresetId;
+  primaryColor?: string;
+  accentColor?: string;
+  backgroundColor?: string;
+}
+
 export interface HitlDesignPreferences {
+  multiTheme?: boolean;
   themeMode?: "light" | "dark" | "system";
-  palettePreset?:
-    | "modern-slate"
-    | "midnight-amber"
-    | "ocean-blue"
-    | "emerald-forest"
-    | "rose-editorial"
-    | "custom";
+  palettePreset?: PalettePresetId;
   styleMood?: "minimal" | "saas" | "editorial" | "playful" | "brutalist";
   primaryColor?: string;
   accentColor?: string;
   backgroundColor?: string;
+  lightTheme?: HitlThemeVariant;
+  darkTheme?: HitlThemeVariant;
 }
 
 export interface HitlAssetUpload {
@@ -95,30 +107,6 @@ export interface HitlAppSpec {
   packages: string[];
   implementationPlan: string[];
 }
-
-function splitList(text: string, sep: string): string[] {
-  return text
-    .split(sep)
-    .map((s) => s.trim())
-    .filter(Boolean);
-}
-
-const PALETTE_PRESETS = [
-  { id: "modern-slate", label: "Modern Slate", swatches: ["#FFFFFF", "#0F172A", "#2563EB"] },
-  { id: "midnight-amber", label: "Midnight Amber", swatches: ["#08090B", "#0F1115", "#FFC900"] },
-  { id: "ocean-blue", label: "Ocean Blue", swatches: ["#F8FBFF", "#0284C7", "#0EA5E9"] },
-  { id: "emerald-forest", label: "Emerald", swatches: ["#F9FCFA", "#059669", "#10B981"] },
-  { id: "rose-editorial", label: "Rose Editorial", swatches: ["#FFF9FA", "#E11D48", "#FB7185"] },
-  { id: "custom", label: "Custom Hex", swatches: ["#111827", "#6366F1", "#EC4899"] },
-] as const;
-
-const STYLE_MOODS = [
-  { id: "minimal", label: "Minimal" },
-  { id: "saas", label: "SaaS" },
-  { id: "editorial", label: "Editorial" },
-  { id: "playful", label: "Playful" },
-  { id: "brutalist", label: "Brutalist" },
-] as const;
 
 export const DbSetupBannerCard = memo(function DbSetupBannerCard({
   onOpenPopup,
@@ -233,7 +221,7 @@ export const ClarifyingQuestionsCard = memo(function ClarifyingQuestionsCard({
   onSubmit,
   onChangeAnswer,
   onChangeSiteName,
-  onChangeDesign,
+  onOpenDesignModal,
   onChangeLogoMode,
   onLogoUpload,
   onClearAssets,
@@ -253,13 +241,32 @@ export const ClarifyingQuestionsCard = memo(function ClarifyingQuestionsCard({
   onSubmit: (e: FormEvent) => void;
   onChangeAnswer: (qId: string, val: string) => void;
   onChangeSiteName: (val: string) => void;
-  onChangeDesign: (updater: (prev: HitlDesignPreferences) => HitlDesignPreferences) => void;
+  onOpenDesignModal: () => void;
   onChangeLogoMode: (mode: "auto" | "upload") => void;
   onLogoUpload: (files: FileList | null) => void;
   onClearAssets: () => void;
   onChangeEnvVar: (envKey: string, val: string) => void;
   onToggleRevealSecret: (envKey: string) => void;
 }) {
+  const isMultiTheme = Boolean(clarifyDesign.multiTheme ?? clarifyDesign.themeMode === "system");
+  const singleMode: "light" | "dark" = clarifyDesign.themeMode === "dark" ? "dark" : "light";
+  const singleVariant: HitlThemeVariant = {
+    palettePreset: clarifyDesign.palettePreset ?? "modern-slate",
+    primaryColor: clarifyDesign.primaryColor,
+    accentColor: clarifyDesign.accentColor,
+    backgroundColor: clarifyDesign.backgroundColor,
+  };
+  const lightVariant: HitlThemeVariant = clarifyDesign.lightTheme ?? singleVariant;
+  const darkVariant: HitlThemeVariant = clarifyDesign.darkTheme ?? {
+    palettePreset:
+      clarifyDesign.palettePreset && clarifyDesign.palettePreset !== "custom"
+        ? clarifyDesign.palettePreset
+        : "midnight-amber",
+  };
+  const singleColors = getVariantPreviewColors(singleVariant, singleMode);
+  const lightColors = getVariantPreviewColors(lightVariant, "light");
+  const darkColors = getVariantPreviewColors(darkVariant, "dark");
+
   return (
     <Card size="sm" className="border-primary/45 ring-primary/25 bg-card font-sans">
       <form onSubmit={onSubmit}>
@@ -299,109 +306,80 @@ export const ClarifyingQuestionsCard = memo(function ClarifyingQuestionsCard({
               )}
 
               {q.type === "design" && (
-                <div className="space-y-3 rounded-xl border border-border bg-background p-3">
+                <div className="rounded-xl border border-border bg-background p-3 space-y-3">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] text-muted-foreground flex items-center gap-1.5">
+                    <span className="text-[11px] font-medium text-foreground inline-flex items-center gap-1.5">
                       <Palette className="w-3.5 h-3.5 text-primary" />
-                      Theme Mode
+                      {isMultiTheme
+                        ? "Multi-Theme (Light + Dark)"
+                        : `Single Theme (${singleMode === "dark" ? "Dark" : "Light"})`}
                     </span>
-                    <div className="flex gap-1">
-                      {(["system", "light", "dark"] as const).map((m) => (
-                        <Button
-                          key={m}
-                          type="button"
-                          size="xs"
-                          variant={clarifyDesign.themeMode === m ? "secondary" : "outline"}
-                          onClick={() => onChangeDesign((prev) => ({ ...prev, themeMode: m }))}
-                          className={`capitalize text-[11px] px-2.5 ${
-                            clarifyDesign.themeMode === m
-                              ? "border-primary bg-primary/15 text-primary"
-                              : "text-muted-foreground"
-                          }`}
-                        >
-                          {m}
-                        </Button>
-                      ))}
-                    </div>
+                    <Badge variant="outline" className="text-[10px] capitalize">
+                      {clarifyDesign.styleMood === "saas"
+                        ? "SaaS"
+                        : clarifyDesign.styleMood ?? "minimal"}
+                    </Badge>
                   </div>
 
-                  <div className="space-y-1.5">
-                    <span className="text-[11px] text-muted-foreground block">Color Palette</span>
-                    <div className="grid grid-cols-2 gap-1.5">
-                      {PALETTE_PRESETS.map((preset) => (
-                        <Button
-                          key={preset.id}
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          onClick={() =>
-                            onChangeDesign((prev) => ({ ...prev, palettePreset: preset.id }))
-                          }
-                          className={`justify-start px-2.5 h-8 text-[11px] ${
-                            clarifyDesign.palettePreset === preset.id
-                              ? "border-primary bg-primary/10 text-foreground"
-                              : "bg-card text-neutral-300"
-                          }`}
-                        >
-                          <span className="flex -space-x-1 shrink-0">
-                            {preset.swatches.map((hex) => (
-                              <span
-                                key={hex}
-                                className="w-3 h-3 rounded-full border border-white/20 ring-1 ring-black/50"
-                                style={{ backgroundColor: hex }}
-                              />
-                            ))}
-                          </span>
-                          <span className="truncate">{preset.label}</span>
-                        </Button>
-                      ))}
+                  {isMultiTheme ? (
+                    <div className="grid grid-cols-2 gap-2 text-[11px]">
+                      <div className="flex items-center gap-2 rounded-lg border border-border bg-card px-2.5 py-1.5">
+                        <span className="flex -space-x-1 shrink-0">
+                          {[lightColors.bg, lightColors.primary, lightColors.accent].map((hex) => (
+                            <span
+                              key={hex}
+                              className="w-2.5 h-2.5 rounded-full border border-white/25"
+                              style={{ backgroundColor: hex }}
+                            />
+                          ))}
+                        </span>
+                        <span className="truncate text-neutral-300">
+                          Light: {paletteLabel(lightVariant.palettePreset)}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2 rounded-lg border border-border bg-card px-2.5 py-1.5">
+                        <span className="flex -space-x-1 shrink-0">
+                          {[darkColors.bg, darkColors.primary, darkColors.accent].map((hex) => (
+                            <span
+                              key={hex}
+                              className="w-2.5 h-2.5 rounded-full border border-white/25"
+                              style={{ backgroundColor: hex }}
+                            />
+                          ))}
+                        </span>
+                        <span className="truncate text-neutral-300">
+                          Dark: {paletteLabel(darkVariant.palettePreset)}
+                        </span>
+                      </div>
                     </div>
-                  </div>
-
-                  {clarifyDesign.palettePreset === "custom" && (
-                    <div className="grid grid-cols-1 gap-2 pt-1">
-                      {(
-                        [
-                          { label: "Primary", key: "primaryColor", fallback: "#2563EB" },
-                          { label: "Accent", key: "accentColor", fallback: "#FFC900" },
-                          { label: "Background", key: "backgroundColor", fallback: "#08090B" },
-                        ] as const
-                      ).map((c) => (
-                        <ColorPicker
-                          key={c.key}
-                          label={c.label}
-                          value={clarifyDesign[c.key] ?? c.fallback}
-                          onChange={(hex) =>
-                            onChangeDesign((prev) => ({ ...prev, [c.key]: hex }))
-                          }
-                        />
-                      ))}
+                  ) : (
+                    <div className="flex items-center gap-2 rounded-lg border border-border bg-card px-2.5 py-1.5 text-[11px]">
+                      <span className="flex -space-x-1 shrink-0">
+                        {[singleColors.bg, singleColors.primary, singleColors.accent].map((hex) => (
+                          <span
+                            key={hex}
+                            className="w-3 h-3 rounded-full border border-white/25 ring-1 ring-black/40"
+                            style={{ backgroundColor: hex }}
+                          />
+                        ))}
+                      </span>
+                      <span className="truncate text-neutral-200 font-medium">
+                        {paletteLabel(singleVariant.palettePreset)}
+                      </span>
                     </div>
                   )}
 
-                  <div className="space-y-1.5">
-                    <span className="text-[11px] text-muted-foreground block">Visual Style</span>
-                    <div className="flex flex-wrap gap-1.5">
-                      {STYLE_MOODS.map((mood) => (
-                        <Button
-                          key={mood.id}
-                          type="button"
-                          size="xs"
-                          variant={clarifyDesign.styleMood === mood.id ? "secondary" : "outline"}
-                          onClick={() =>
-                            onChangeDesign((prev) => ({ ...prev, styleMood: mood.id }))
-                          }
-                          className={`text-[11px] px-2.5 ${
-                            clarifyDesign.styleMood === mood.id
-                              ? "border-primary bg-primary/15 text-primary"
-                              : "text-muted-foreground"
-                          }`}
-                        >
-                          {mood.label}
-                        </Button>
-                      ))}
-                    </div>
-                  </div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={onOpenDesignModal}
+                    className="w-full h-8 text-xs border-primary/40 bg-primary/10 text-primary hover:bg-primary/20 hover:text-primary"
+                  >
+                    <Palette className="w-3.5 h-3.5" />
+                    Choose Theme, Colors &amp; Style
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </Button>
                 </div>
               )}
 
@@ -418,7 +396,7 @@ export const ClarifyingQuestionsCard = memo(function ClarifyingQuestionsCard({
                       }}
                       className={`h-9 text-xs ${
                         logoMode === "auto"
-                          ? "border-primary bg-primary/15 text-primary hover:text-primary"
+                          ? "border-primary dark:border-primary bg-primary/15 dark:bg-primary/15 text-primary hover:text-primary ring-1 ring-primary/40"
                           : "bg-card text-neutral-300"
                       }`}
                     >
@@ -479,7 +457,7 @@ export const ClarifyingQuestionsCard = memo(function ClarifyingQuestionsCard({
                       onClick={() => onChangeAnswer(q.id, opt)}
                       className={`w-full justify-between px-3 py-2 h-auto text-xs ${
                         answers[q.id] === opt
-                          ? "border-primary bg-primary/15 text-primary hover:text-primary"
+                          ? "border-primary dark:border-primary bg-primary/15 dark:bg-primary/15 text-primary hover:text-primary ring-1 ring-primary/40"
                           : "bg-background text-neutral-300"
                       }`}
                     >
@@ -560,7 +538,6 @@ export const PlanApprovalCard = memo(function PlanApprovalCard({
   planFeedback,
   replanning,
   submittingPlan,
-  onChangePlan,
   onChangePlanEnvVar,
   onToggleRevealPlanSecret,
   onChangeFeedback,
@@ -576,7 +553,6 @@ export const PlanApprovalCard = memo(function PlanApprovalCard({
   planFeedback: string;
   replanning: boolean;
   submittingPlan: boolean;
-  onChangePlan: (updater: (prev: HitlAppSpec | null) => HitlAppSpec | null) => void;
   onChangePlanEnvVar: (name: string, value: string) => void;
   onToggleRevealPlanSecret: (name: string) => void;
   onChangeFeedback: (val: string) => void;
@@ -585,10 +561,9 @@ export const PlanApprovalCard = memo(function PlanApprovalCard({
 }) {
   const configuredSet = new Set(configuredEnvKeys);
   const envSpecs = editedPlan.envSpecs ?? [];
-  const [showSteps] = useState(editedPlan.implementationPlan.length > 0);
-  const [stepsText, setStepsText] = useState(editedPlan.implementationPlan.join("\n"));
-  const [routesText, setRoutesText] = useState(editedPlan.routes.join(", "));
-  const [tablesText, setTablesText] = useState(editedPlan.dbTables.join(", "));
+  const steps = editedPlan.implementationPlan ?? [];
+  const routes = editedPlan.routes ?? [];
+  const dbTables = editedPlan.dbTables ?? [];
   const feedbackTooShort = planFeedback.trim().length < MIN_REPLAN_FEEDBACK_CHARS;
 
   return (
@@ -597,14 +572,12 @@ export const PlanApprovalCard = memo(function PlanApprovalCard({
         <div className="flex items-start justify-between gap-2">
           <div>
             <CardTitle className="text-xs text-primary">
-              {pendingFollowUpMode
-                ? "Plan Mode: Review Change Plan"
-                : "Plan Mode: Review Architecture Plan"}
+              {pendingFollowUpMode ? "Review Change Plan" : "Review Architecture Plan"}
             </CardTitle>
             <CardDescription className="text-[11px] mt-0.5">
               {pendingFollowUpPrompt
                 ? `Request: "${pendingFollowUpPrompt}"`
-                : "Inspect routes, Prisma models, and steps before code generation."}
+                : "Review the planned steps below, or ask for changes before building."}
             </CardDescription>
           </div>
           <Badge variant="outline" className="text-[10px] bg-primary/15 text-primary border-primary/30 shrink-0">
@@ -616,70 +589,70 @@ export const PlanApprovalCard = memo(function PlanApprovalCard({
       <CardContent className="space-y-3">
         <p className="text-xs text-neutral-200 leading-relaxed">{editedPlan.summary}</p>
 
-        {showSteps && (
-          <div className="space-y-1">
-            <span className="text-[11px] font-medium text-muted-foreground">
-              Implementation Steps (one per line)
+        {steps.length > 0 && (
+          <div className="rounded-lg border border-border bg-background p-3 space-y-2">
+            <span className="text-[11px] font-medium text-muted-foreground block">
+              Build Steps
             </span>
-            <Textarea
-              rows={Math.min(7, Math.max(3, stepsText.split("\n").length))}
-              value={stepsText}
-              onChange={(e) => {
-                const text = e.target.value;
-                setStepsText(text);
-                onChangePlan((prev) =>
-                  prev ? { ...prev, implementationPlan: splitList(text, "\n") } : prev,
-                );
-              }}
-              className="bg-background text-[11px] leading-relaxed"
-            />
+            <ol className="space-y-1.5">
+              {steps.map((stepText, idx) => (
+                <li key={`${idx}-${stepText.slice(0, 24)}`} className="flex items-start gap-2 text-[11px] text-neutral-200 leading-relaxed">
+                  <span className="w-4 h-4 rounded-full bg-card border border-border text-[10px] text-muted-foreground flex items-center justify-center shrink-0 mt-0.5 tabular-nums">
+                    {idx + 1}
+                  </span>
+                  <span>{stepText}</span>
+                </li>
+              ))}
+            </ol>
           </div>
         )}
 
-        <div className="grid grid-cols-2 gap-2 text-[11px]">
-          <div className="space-y-1">
-            <span className="text-muted-foreground">Pages / Routes</span>
-            <Input
-              type="text"
-              aria-label="Pages / Routes (comma separated)"
-              value={routesText}
-              onChange={(e) => {
-                const text = e.target.value;
-                setRoutesText(text);
-                onChangePlan((prev) => (prev ? { ...prev, routes: splitList(text, ",") } : prev));
-              }}
-              className="h-8 bg-background text-[11px] font-mono"
-            />
+        {(routes.length > 0 || dbTables.length > 0) && (
+          <div className="rounded-lg border border-border bg-background p-3 space-y-2.5 text-[11px]">
+            {routes.length > 0 && (
+              <div className="space-y-1.5">
+                <span className="text-muted-foreground block">Pages</span>
+                <div className="flex flex-wrap gap-1.5">
+                  {routes.map((route) => (
+                    <Badge
+                      key={route}
+                      variant="outline"
+                      className="h-5 px-2 text-[10px] font-mono bg-card text-neutral-200"
+                    >
+                      {route}
+                    </Badge>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {dbTables.length > 0 && (
+              <div className="space-y-1.5">
+                <span className="text-muted-foreground block">Database Models</span>
+                <div className="flex flex-wrap gap-1.5">
+                  {dbTables.map((table) => (
+                    <Badge
+                      key={table}
+                      variant="outline"
+                      className="h-5 px-2 text-[10px] font-mono bg-card text-emerald-300 border-emerald-500/30"
+                    >
+                      {table}
+                    </Badge>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
-          <div className="space-y-1">
-            <span className="text-muted-foreground">DB Models</span>
-            <Input
-              type="text"
-              aria-label="DB Models (comma separated)"
-              value={tablesText}
-              onChange={(e) => {
-                const text = e.target.value;
-                setTablesText(text);
-                onChangePlan((prev) => (prev ? { ...prev, dbTables: splitList(text, ",") } : prev));
-              }}
-              className="h-8 bg-background text-[11px] font-mono"
-            />
-          </div>
-        </div>
+        )}
 
         {editedPlan.prismaSchema.trim() && (
-          <details className="rounded-lg border border-border bg-background p-2">
+          <details className="rounded-lg border border-border bg-background p-2.5">
             <summary className="text-[11px] text-neutral-300 cursor-pointer select-none">
-              Edit Prisma 7 Schema
+              View Database Schema
             </summary>
-            <Textarea
-              rows={8}
-              value={editedPlan.prismaSchema}
-              onChange={(e) =>
-                onChangePlan((prev) => (prev ? { ...prev, prismaSchema: e.target.value } : prev))
-              }
-              className="mt-2 bg-card text-[11px] font-mono"
-            />
+            <pre className="mt-2 max-h-48 overflow-y-auto rounded bg-card p-2.5 text-[11px] font-mono text-neutral-300 whitespace-pre-wrap break-words border border-border">
+              {editedPlan.prismaSchema}
+            </pre>
           </details>
         )}
 

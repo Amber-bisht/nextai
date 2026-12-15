@@ -161,6 +161,19 @@ function roundCredits(n: number): number {
   return Math.round(n * 1000) / 1000;
 }
 
+function formatClarificationAnswersForPrompt(answers?: Record<string, string>): string {
+  if (!answers) return "";
+  // site_design and site_logo are already translated into designSummary and assetsBlock;
+  // passing raw strings like "light theme, midnight-amber palette" causes the coder to leak them into UI copy.
+  const filtered: Record<string, string> = {};
+  for (const [k, v] of Object.entries(answers)) {
+    if (k === "site_design" || k === "site_logo") continue;
+    filtered[k] = v;
+  }
+  if (Object.keys(filtered).length === 0) return "";
+  return `\nUser Clarification Answers:\n${JSON.stringify(filtered, null, 2)}`;
+}
+
 const DEFAULT_SPEC_ROUTES = ["/"];
 
 interface PhaseTracker {
@@ -698,9 +711,7 @@ export class HarnessRunner {
           state.envKeys.includes("DATABASE_URL") ||
           state.envKeys.includes("NEXT_PUBLIC_SUPABASE_URL"),
       );
-      const answersBlock = state.clarificationAnswers
-        ? `\nUser Clarification Answers:\n${JSON.stringify(state.clarificationAnswers, null, 2)}`
-        : "";
+      const answersBlock = formatClarificationAnswersForPrompt(state.clarificationAnswers);
       const assetsBlock = buildAssetsPromptBlock(state.assets);
 
       let appSpec: AppSpec;
@@ -1634,9 +1645,7 @@ export class HarnessRunner {
         state.envKeys.includes("DATABASE_URL") ||
         state.envKeys.includes("NEXT_PUBLIC_SUPABASE_URL"),
     );
-    const answersBlock = params.clarificationAnswers
-      ? `\nUser Clarification Answers:\n${JSON.stringify(params.clarificationAnswers, null, 2)}`
-      : "";
+    const answersBlock = formatClarificationAnswersForPrompt(params.clarificationAnswers);
 
     if (!(params.planApproved && state.appSpec)) {
       emit("PREFLIGHT", "Analyzing follow-up request safety & clarifying questions...");

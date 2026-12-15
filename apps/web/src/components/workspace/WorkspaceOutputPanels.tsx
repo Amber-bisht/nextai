@@ -19,6 +19,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { DinoRunnerGame } from "@/components/workspace/DinoRunnerGame";
 import { apiOrigin } from "@/lib/api";
 
 export type WorkspaceTabId = "preview" | "code" | "diff" | "traces";
@@ -192,36 +193,45 @@ export const PreviewPanel = memo(function PreviewPanel({
           sandbox={sandboxAttr}
           className="w-full h-full border-0 bg-white"
         />
+      ) : !isWaitingHuman && !destroyedWithSnapshot && currentPhase !== "FAILED" ? (
+        <div className="h-full flex flex-col items-center justify-center p-6 sm:p-8 space-y-5">
+          <div className="flex flex-col items-center text-center space-y-1.5">
+            <div className="inline-flex items-center gap-2 rounded-full border border-border bg-[#0F1115] px-3.5 py-1.5 text-xs font-medium text-foreground">
+              <Loader2 className="w-3.5 h-3.5 text-primary animate-spin shrink-0" />
+              <span>Building your app...</span>
+            </div>
+            <p className="text-xs text-muted-foreground">
+              Your live preview will appear here automatically as soon as it is ready.
+            </p>
+          </div>
+          <DinoRunnerGame />
+        </div>
       ) : (
         <div className="h-full flex flex-col items-center justify-center text-center p-8 space-y-3">
           {currentPhase === "FAILED" ? (
             <XCircle className="w-8 h-8 text-rose-400" />
           ) : isWaitingHuman ? (
             <HelpCircle className="w-8 h-8 text-primary" />
-          ) : sandboxState === "DESTROYED" ? (
-            <CheckCircle2 className="w-8 h-8 text-emerald-400" />
           ) : (
-            <Loader2 className="w-8 h-8 text-primary animate-spin" />
+            <CheckCircle2 className="w-8 h-8 text-emerald-400" />
           )}
           <p className="text-sm font-medium text-foreground">
             {currentPhase === "AWAITING_DB_SETUP"
-              ? "Waiting for Database & Secrets setup in popup..."
+              ? "Connect Supabase to get started..."
               : currentPhase === "AWAITING_PLAN_APPROVAL"
-                ? "Review and approve your architecture plan on the left..."
+                ? "Review and approve your plan on the left..."
                 : currentPhase === "AWAITING_CLARIFICATION"
-                  ? "Answer brand and domain questions on the left..."
+                  ? "Answer the quick questions on the left..."
                   : currentPhase === "AWAITING_CONFIRMATION"
-                    ? "Confirm destructive operation on the left..."
+                    ? "Confirm the action on the left to continue..."
                     : destroyedWithSnapshot
-                      ? "Idle sandbox destroyed after saving snapshot & pushing backup."
-                      : currentPhase === "FAILED"
-                        ? "Run failed — check harness logs on the left"
-                        : "Building and verifying your Next.js 16 + Prisma + Supabase app..."}
+                      ? "Preview paused after inactivity (your files are saved)."
+                      : "Build stopped — check the error details on the left."}
           </p>
           <p className="text-xs text-muted-foreground max-w-md">
             {destroyedWithSnapshot
-              ? "Inspect files in the Code tab, export to GitHub, or send a follow-up prompt below to rehydrate a fresh 2 GB microVM."
-              : "Every app uses server-side Prisma + Postgres queries plus TypeScript, Next.js build, and Gate 2 runtime verification."}
+              ? "Browse files in Generated Code, export to GitHub, or send a follow-up message to restart the preview."
+              : "Complete the step on the left and your app build will resume automatically."}
           </p>
         </div>
       )}

@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { XCircle } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { ThemeStyleDialog } from "@/components/ThemeStyleDialog";
 import { ExportGithubDialog, RollbackConfirmDialog } from "@/components/WorkspaceDialogs";
 import {
   ClarifyingQuestionsCard,
@@ -53,12 +54,12 @@ const WAITING_PHASES = new Set([
 ]);
 
 const DEFAULT_DESIGN: HitlDesignPreferences = {
-  themeMode: "system",
-  palettePreset: "modern-slate",
+  multiTheme: false,
+  themeMode: "dark",
+  palettePreset: "midnight-amber",
   styleMood: "minimal",
-  primaryColor: "#0F172A",
-  accentColor: "#2563EB",
-  backgroundColor: "#FFFFFF",
+  lightTheme: { palettePreset: "modern-slate" },
+  darkTheme: { palettePreset: "midnight-amber" },
 };
 
 export default function WorkspacePage() {
@@ -73,9 +74,10 @@ export default function WorkspacePage() {
   const [actionError, setActionError] = useState<string | null>(null);
   const [previewReloadKey, setPreviewReloadKey] = useState(0);
 
-  // DB setup popup (the form itself lives in DbSetupController)
+  // DB & Design setup popups
   const [showDbModal, setShowDbModal] = useState(false);
   const [dbModalDismissed, setDbModalDismissed] = useState(false);
+  const [showDesignModal, setShowDesignModal] = useState(false);
 
   // Destructive confirmation + clarifier HITL state
   const [confirmPhrase, setConfirmPhrase] = useState("");
@@ -376,9 +378,13 @@ export default function WorkspacePage() {
         finalAnswers.site_name = clarifySiteName.trim();
       }
       if (hasDesignQuestion) {
-        finalAnswers.site_design = `${clarifyDesign.themeMode ?? "system"} theme, ${
-          clarifyDesign.palettePreset ?? "modern-slate"
-        } palette, ${clarifyDesign.styleMood ?? "minimal"} style`;
+        finalAnswers.site_design = clarifyDesign.multiTheme
+          ? `multi-theme (light: ${clarifyDesign.lightTheme?.palettePreset ?? "modern-slate"}, dark: ${
+              clarifyDesign.darkTheme?.palettePreset ?? "midnight-amber"
+            }), ${clarifyDesign.styleMood ?? "minimal"} style`
+          : `${clarifyDesign.themeMode ?? "dark"} theme, ${
+              clarifyDesign.palettePreset ?? "midnight-amber"
+            } palette, ${clarifyDesign.styleMood ?? "minimal"} style`;
       }
       if (hasAssetQuestion && logoMode === "auto") finalAnswers.site_logo = "auto-generate-svg";
 
@@ -725,7 +731,7 @@ export default function WorkspacePage() {
                     onSubmit={onClarifySubmit}
                     onChangeAnswer={changeAnswer}
                     onChangeSiteName={setClarifySiteName}
-                    onChangeDesign={setClarifyDesign}
+                    onOpenDesignModal={() => setShowDesignModal(true)}
                     onChangeLogoMode={setLogoMode}
                     onLogoUpload={onLogoUpload}
                     onClearAssets={clearAssets}
@@ -746,7 +752,6 @@ export default function WorkspacePage() {
                     planFeedback={planFeedback}
                     replanning={replanning}
                     submittingPlan={submittingPlan}
-                    onChangePlan={setEditedPlan}
                     onChangePlanEnvVar={changePlanEnvVar}
                     onToggleRevealPlanSecret={toggleRevealPlanSecret}
                     onChangeFeedback={setPlanFeedback}
@@ -862,6 +867,16 @@ export default function WorkspacePage() {
         authKnown={project !== null}
         onMinimize={minimizeDbPopup}
         onConfigured={handleDbConfigured}
+      />
+
+      <ThemeStyleDialog
+        open={showDesignModal}
+        value={clarifyDesign}
+        onClose={() => setShowDesignModal(false)}
+        onSave={(next) => {
+          setClarifyDesign(next);
+          setShowDesignModal(false);
+        }}
       />
 
       <ExportGithubDialog

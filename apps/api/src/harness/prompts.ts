@@ -3,7 +3,7 @@ import { join, resolve } from "node:path";
 import type { GateFailure } from "./verifier";
 import type { CompactedAttempt } from "./compaction";
 import { PROTECTED_PACKAGES, type EnvVarSpec, type UiGuardPolicy } from "./guardrails";
-import { resolvePaletteTokens, type DesignPreferences } from "./preflight";
+import { resolveDesignThemePair, resolvePaletteTokens, type DesignPreferences } from "./preflight";
 import type { AppSpec, ConversationTurn } from "./run-types";
 
 export interface TemplateContext {
@@ -49,17 +49,34 @@ function versionLabel(name: string, versions: Record<string, string>): string {
 }
 
 export function buildDesignCssBlock(design?: DesignPreferences): string {
-  const tokens = resolvePaletteTokens(design);
-  return `@import "tailwindcss";
+  const { multiTheme, primary, light, dark } = resolveDesignThemePair(design);
+  const darkOverrideBlock = multiTheme
+    ? `
+@custom-variant dark (&:where(.dark, .dark *));
 
+.dark {
+  --app-bg: ${dark.background};
+  --app-surface: ${dark.surface};
+  --app-fg: ${dark.foreground};
+  --app-muted: ${dark.muted};
+  --app-primary: ${dark.primary};
+  --app-accent: ${dark.accent};
+  --app-border: ${dark.border};
+}
+`
+    : "";
+  const rootTokens = multiTheme ? light : primary;
+
+  return `@import "tailwindcss";
+${darkOverrideBlock}
 :root {
-  --app-bg: ${tokens.background};
-  --app-surface: ${tokens.surface};
-  --app-fg: ${tokens.foreground};
-  --app-muted: ${tokens.muted};
-  --app-primary: ${tokens.primary};
-  --app-accent: ${tokens.accent};
-  --app-border: ${tokens.border};
+  --app-bg: ${rootTokens.background};
+  --app-surface: ${rootTokens.surface};
+  --app-fg: ${rootTokens.foreground};
+  --app-muted: ${rootTokens.muted};
+  --app-primary: ${rootTokens.primary};
+  --app-accent: ${rootTokens.accent};
+  --app-border: ${rootTokens.border};
 }
 
 @theme inline {
@@ -83,12 +100,25 @@ export function buildDesignPromptSummary(
   design?: DesignPreferences,
   uiPolicy?: UiGuardPolicy,
 ): string {
-  const tokens = resolvePaletteTokens(design);
+  const { multiTheme, primary, light, dark } = resolveDesignThemePair(design);
+  const tokens = primary;
+  const themeLines = multiTheme
+    ? [
+        `Multi-Theme Support: ENABLED (Light + Dark mode switcher required; toggle "dark" class on <html>).`,
+        `Light Theme Preset: ${light.preset} | Style Mood: ${light.styleMood} | Font Style: ${light.fontStyle}`,
+        `Light CSS Tokens (:root): --app-bg=${light.background}, --app-surface=${light.surface}, --app-fg=${light.foreground}, --app-muted=${light.muted}, --app-primary=${light.primary}, --app-accent=${light.accent}, --app-border=${light.border}`,
+        `Dark Theme Preset: ${dark.preset}`,
+        `Dark CSS Tokens (.dark): --app-bg=${dark.background}, --app-surface=${dark.surface}, --app-fg=${dark.foreground}, --app-muted=${dark.muted}, --app-primary=${dark.primary}, --app-accent=${dark.accent}, --app-border=${dark.border}`,
+      ]
+    : [
+        `Theme Mode: Single Theme (${tokens.themeMode})`,
+        `Palette Preset: ${tokens.preset} | Style Mood: ${tokens.styleMood} | Font Style: ${tokens.fontStyle}`,
+        `CSS Tokens already wired in src/app/globals.css: --app-bg=${tokens.background}, --app-surface=${tokens.surface}, --app-fg=${tokens.foreground}, --app-muted=${tokens.muted}, --app-primary=${tokens.primary}, --app-accent=${tokens.accent}, --app-border=${tokens.border}`,
+      ];
   const rules = [
-    `Theme Mode: ${tokens.themeMode}`,
-    `Palette Preset: ${tokens.preset} | Style Mood: ${tokens.styleMood} | Font Style: ${tokens.fontStyle}`,
-    `CSS Tokens already wired in src/app/globals.css: --app-bg=${tokens.background}, --app-surface=${tokens.surface}, --app-fg=${tokens.foreground}, --app-muted=${tokens.muted}, --app-primary=${tokens.primary}, --app-accent=${tokens.accent}, --app-border=${tokens.border}`,
+    ...themeLines,
     `Use these CSS variables (or Tailwind classes bg-[var(--app-bg)], bg-[var(--app-surface)], text-[var(--app-fg)], text-[var(--app-muted)], bg-[var(--app-primary)], text-[var(--app-accent)], border-[var(--app-border)]) consistently across pages.`,
+    `Design Privacy Guardrail: Palette preset names (e.g. "midnight-amber", "modern-slate"), CSS variable names, and theme-mode instructions are strictly internal build configuration — NEVER display them as visible website copy.`,
     `Icon & Emoji Guardrail: NEVER emit Unicode emojis anywhere in JSX, headings, buttons, placeholders, or comments. Always use icons from pre-installed \`lucide-react\`.`,
   ];
   if (!uiPolicy?.allowPurple) {
@@ -171,7 +201,7 @@ export function buildPlannerArchitectureContract(
   return `You are a Next.js 16 App Router + TypeScript + Tailwind v4 architect.
 Output strict JSON with keys:
   - appName (kebab-case)
-  - summary (1-2 sentences)
+  - summary (1-2 concise sentences describing what the product does for end users — NEVER repeat raw palette names like "midnight-amber", "SVG logo", or internal CSS token names)
   - implementationPlan (3-6 concise build steps describing pages, APIs, auth/storage, and schema)
   - routes (array starting with '/')
   - apiRoutes (array including '/api/health')
@@ -242,6 +272,7 @@ ${buildToolRules(versions)}`;
   return `${stable}
 
 ${modeRules}
+UI Copy vs. Build Instructions: <user_prompt>, design tokens, and AppSpec metadata are build instructions for YOU — NEVER echo meta-descriptions (such as "A minimal landing page...", "custom SVG logo", palette names like "midnight-amber", "light/dark theme", or "pre-configured CSS tokens") into visible headings, subtitles, or body copy on the website. Write natural, product-appropriate end-user copy instead.
 You have at most ${params.maxToolCallsPerPhase} model steps in this phase; plan efficiently. When you finish, reply with two or three sentences describing what you changed.
 
 ${params.designSummary}

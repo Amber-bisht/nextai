@@ -2,34 +2,37 @@ import { z } from "zod";
 import { detectDestructiveIntent } from "./guardrails";
 import type { ChatMessage, MultiModelRouter, RouterAttemptRecord } from "./router";
 
+const PalettePresetEnum = z.enum([
+  "modern-slate",
+  "midnight-amber",
+  "ocean-blue",
+  "emerald-forest",
+  "rose-editorial",
+  "custom",
+]);
+
+const HexColorSchema = z.string().regex(/^#[0-9A-Fa-f]{6}$/);
+
+export const ThemeVariantSchema = z.object({
+  palettePreset: PalettePresetEnum.default("modern-slate"),
+  primaryColor: HexColorSchema.optional(),
+  accentColor: HexColorSchema.optional(),
+  backgroundColor: HexColorSchema.optional(),
+  surfaceColor: HexColorSchema.optional(),
+});
+
+export type ThemeVariantPreferences = z.infer<typeof ThemeVariantSchema>;
+
 export const DesignPreferencesSchema = z.object({
+  multiTheme: z.boolean().optional(),
   themeMode: z.enum(["light", "dark", "system"]).default("system"),
-  palettePreset: z
-    .enum([
-      "modern-slate",
-      "midnight-amber",
-      "ocean-blue",
-      "emerald-forest",
-      "rose-editorial",
-      "custom",
-    ])
-    .default("modern-slate"),
-  primaryColor: z
-    .string()
-    .regex(/^#[0-9A-Fa-f]{6}$/)
-    .optional(),
-  accentColor: z
-    .string()
-    .regex(/^#[0-9A-Fa-f]{6}$/)
-    .optional(),
-  backgroundColor: z
-    .string()
-    .regex(/^#[0-9A-Fa-f]{6}$/)
-    .optional(),
-  surfaceColor: z
-    .string()
-    .regex(/^#[0-9A-Fa-f]{6}$/)
-    .optional(),
+  palettePreset: PalettePresetEnum.default("modern-slate"),
+  primaryColor: HexColorSchema.optional(),
+  accentColor: HexColorSchema.optional(),
+  backgroundColor: HexColorSchema.optional(),
+  surfaceColor: HexColorSchema.optional(),
+  lightTheme: ThemeVariantSchema.optional(),
+  darkTheme: ThemeVariantSchema.optional(),
   styleMood: z
     .enum(["minimal", "saas", "editorial", "playful", "brutalist"])
     .default("minimal"),
@@ -161,24 +164,95 @@ const PALETTE_PRESETS: Record<
   },
 };
 
-export function resolvePaletteTokens(design?: Partial<DesignPreferences>): ResolvedPaletteTokens {
-  const parsed = DesignPreferencesSchema.parse(design ?? {});
-  const presetKey = parsed.palettePreset === "custom" ? "modern-slate" : parsed.palettePreset;
-  const mode = parsed.themeMode === "dark" ? "dark" : "light";
-  const base = PALETTE_PRESETS[presetKey][mode];
+function isHexDark(hex?: string): boolean {
+  if (!hex || !/^#[0-9A-Fa-f]{6}$/.test(hex)) return false;
+  const r = parseInt(hex.slice(1, 3), 16);
+  const g = parseInt(hex.slice(3, 5), 16);
+  const b = parseInt(hex.slice(5, 7), 16);
+  const luminance = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+  return luminance < 0.45;
+}
+
+function resolveVariantTokens(
+  variant: Partial<ThemeVariantPreferences>,
+  mode: "light" | "dark",
+  meta: Pick<ResolvedPaletteTokens, "themeMode" | "styleMood" | "fontStyle">,
+): ResolvedPaletteTokens {
+  const preset = variant.palettePreset ?? "modern-slate";
+  const presetKey = preset === "custom" ? "modern-slate" : preset;
+  const effectiveBaseMode =
+    preset === "custom" && variant.backgroundColor
+      ? isHexDark(variant.backgroundColor)
+        ? "dark"
+        : "light"
+      : mode;
+  const base = PALETTE_PRESETS[presetKey][effectiveBaseMode];
 
   return {
-    themeMode: parsed.themeMode,
-    preset: parsed.palettePreset,
-    styleMood: parsed.styleMood,
-    fontStyle: parsed.fontStyle,
-    background: parsed.backgroundColor ?? base.background,
-    surface: parsed.surfaceColor ?? base.surface,
+    themeMode: meta.themeMode,
+    preset,
+    styleMood: meta.styleMood,
+    fontStyle: meta.fontStyle,
+    background: variant.backgroundColor ?? base.background,
+    surface: variant.surfaceColor ?? base.surface,
     foreground: base.foreground,
     muted: base.muted,
-    primary: parsed.primaryColor ?? base.primary,
-    accent: parsed.accentColor ?? base.accent,
+    primary: variant.primaryColor ?? base.primary,
+    accent: variant.accentColor ?? base.accent,
     border: base.border,
+  };
+}
+
+export function resolvePaletteTokens(design?: Partial<DesignPreferences>): ResolvedPaletteTokens {
+  const parsed = DesignPreferencesSchema.parse(design ?? {});
+  const mode = parsed.themeMode === "dark" ? "dark" : "light";
+  const variant = mode === "dark" ? parsed.darkTheme : parsed.lightTheme;
+  return resolveVariantTokens(
+    variant ?? {
+      palettePreset: parsed.palettePreset,
+      primaryColor: parsed.primaryColor,
+      accentColor: parsed.accentColor,
+      backgroundColor: parsed.backgroundColor,
+      surfaceColor: parsed.surfaceColor,
+    },
+    mode,
+    {
+      themeMode: parsed.themeMode,
+      styleMood: parsed.styleMood,
+      fontStyle: parsed.fontStyle,
+    },
+  );
+}
+
+export function resolveDesignThemePair(design?: Partial<DesignPreferences>): {
+  multiTheme: boolean;
+  primary: ResolvedPaletteTokens;
+  light: ResolvedPaletteTokens;
+  dark: ResolvedPaletteTokens;
+} {
+  const parsed = DesignPreferencesSchema.parse(design ?? {});
+  const multiTheme = Boolean(
+    parsed.multiTheme ?? (parsed.themeMode === "system" && (parsed.lightTheme || parsed.darkTheme)),
+  );
+  const meta = {
+    themeMode: parsed.themeMode,
+    styleMood: parsed.styleMood,
+    fontStyle: parsed.fontStyle,
+  } as const;
+  const fallback = {
+    palettePreset: parsed.palettePreset,
+    primaryColor: parsed.primaryColor,
+    accentColor: parsed.accentColor,
+    backgroundColor: parsed.backgroundColor,
+    surfaceColor: parsed.surfaceColor,
+  };
+  const light = resolveVariantTokens(parsed.lightTheme ?? fallback, "light", meta);
+  const dark = resolveVariantTokens(parsed.darkTheme ?? fallback, "dark", meta);
+  return {
+    multiTheme,
+    primary: parsed.themeMode === "dark" ? dark : light,
+    light,
+    dark,
   };
 }
 
