@@ -4,7 +4,7 @@ import { memo, useEffect, useRef, useState } from "react";
 import { RotateCcw, Trophy } from "lucide-react";
 import { Button } from "@/components/ui/button";
 
-const CANVAS_W = 640;
+const CANVAS_W = 860;
 const CANVAS_H = 220;
 const GROUND_Y = 182;
 const HIGH_SCORE_KEY = "nextai_dino_high_score";
@@ -153,22 +153,21 @@ export const DinoRunnerGame = memo(function DinoRunnerGame() {
     const g = gameRef.current;
 
     const drawFrame = () => {
-      // Background
-      ctx.fillStyle = "#0B0D11";
-      ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
+      // Transparent background so the game sits directly on the preview surface.
+      ctx.clearRect(0, 0, CANVAS_W, CANVAS_H);
 
       // Subtle stars
       ctx.fillStyle = "rgba(245, 243, 239, 0.14)";
-      for (let i = 0; i < 12; i++) {
+      for (let i = 0; i < 16; i++) {
         const sx = ((i * 97 - g.groundOffset * 0.15) % CANVAS_W + CANVAS_W) % CANVAS_W;
         const sy = 22 + ((i * 43) % 75);
         ctx.fillRect(sx, sy, 2, 2);
       }
 
-      // Ground horizon + pebbles
-      ctx.fillStyle = "#2A2F3A";
-      ctx.fillRect(0, GROUND_Y, CANVAS_W, 2);
-      ctx.fillStyle = "#3B4252";
+      // Edge-to-edge horizon line + pebbles
+      ctx.fillStyle = "#333333";
+      ctx.fillRect(0, GROUND_Y, CANVAS_W, 1.5);
+      ctx.fillStyle = "#454545";
       for (let i = 0; i < 18; i++) {
         const px = ((i * 54 - g.groundOffset) % CANVAS_W + CANVAS_W) % CANVAS_W;
         ctx.fillRect(px, GROUND_Y + 7 + (i % 3) * 4, (i % 2) + 3, 2);
@@ -385,21 +384,21 @@ export const DinoRunnerGame = memo(function DinoRunnerGame() {
   };
 
   return (
-    <div className="w-full max-w-[660px] rounded-2xl border border-border bg-[#0F1115] p-4 shadow-lg space-y-3">
-      <div className="flex items-center justify-between gap-2 font-mono text-xs">
-        <div className="flex items-center gap-2 text-muted-foreground">
-          <span className="inline-block w-2 h-2 rounded-full bg-primary" />
-          <span>Dino Runner</span>
-          <span className="hidden sm:inline text-[11px] text-neutral-500">
+    <div className="w-full space-y-2 select-none">
+      <div className="px-6 flex items-center justify-between gap-2 font-mono text-xs">
+        <div className="flex items-center gap-2 text-[#858585]">
+          <span className="inline-block w-1.5 h-1.5 rounded-full bg-primary" />
+          <span className="text-[#CCCCCC]">Dino Runner</span>
+          <span className="hidden sm:inline text-[11px] text-[#6E7681]">
             · Space / ↑ Jump · ↓ Duck
           </span>
         </div>
         <div className="flex items-center gap-4 tabular-nums">
-          <span className="inline-flex items-center gap-1 text-neutral-400">
+          <span className="inline-flex items-center gap-1 text-[#858585]">
             <Trophy className="w-3.5 h-3.5 text-primary" />
             HI {String(highScore).padStart(5, "0")}
           </span>
-          <span className="font-semibold text-foreground">
+          <span className="font-semibold text-[#F5F3EF]">
             {String(score).padStart(5, "0")}
           </span>
         </div>
@@ -409,16 +408,16 @@ export const DinoRunnerGame = memo(function DinoRunnerGame() {
         ref={canvasRef}
         width={CANVAS_W}
         height={CANVAS_H}
-        className="w-full h-auto rounded-xl border border-border bg-[#0B0D11] cursor-pointer select-none block touch-manipulation"
+        className="w-full h-auto cursor-pointer select-none block touch-manipulation bg-transparent"
       />
 
-      <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+      <div className="px-6 flex items-center justify-between gap-2 text-[11px] text-[#858585]">
         <span>
           {status === "gameover"
             ? "Hit an obstacle — jump again whenever you're ready."
             : status === "playing"
               ? "Dodge cacti and flying drones while your preview spins up."
-              : "Click the game or press Space to start playing."}
+              : "Click anywhere on the track or press Space to start playing."}
         </span>
         {status === "gameover" && (
           <Button type="button" size="xs" variant="outline" onClick={handleRestartClick}>

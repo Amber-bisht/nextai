@@ -48,7 +48,7 @@ export const WorkspaceTabBar = memo(function WorkspaceTabBar({
   onSelectTab: (id: WorkspaceTabId) => void;
 }) {
   return (
-    <div className="shrink-0 border-b border-border px-4 py-2 flex items-center justify-between gap-3 bg-card/50">
+    <div className="shrink-0 border-b border-[#252526] px-4 py-2 flex items-center justify-between gap-3 bg-[#1F1F1F]">
       <Tabs
         value={tab}
         onValueChange={(v) => onSelectTab(v as WorkspaceTabId)}
@@ -57,7 +57,7 @@ export const WorkspaceTabBar = memo(function WorkspaceTabBar({
         <TabsList
           aria-label="Workspace Output Views"
           variant="line"
-          className="h-auto bg-transparent p-0 gap-1 overflow-x-auto flex-nowrap"
+          className="h-auto bg-transparent p-0 gap-1 overflow-x-auto no-scrollbar flex-nowrap"
         >
           {WORKSPACE_TABS.map((t) => {
             const count =
@@ -73,7 +73,7 @@ export const WorkspaceTabBar = memo(function WorkspaceTabBar({
                 key={t.id}
                 id={`ws-tab-${t.id}`}
                 value={t.id}
-                className="shrink-0 text-xs px-3 py-1.5 rounded-md gap-1.5 text-muted-foreground data-active:bg-secondary data-active:text-foreground after:bg-primary"
+                className="shrink-0 text-xs px-3 py-1.5 rounded-md gap-1.5 text-[#858585] hover:text-[#CCCCCC] data-active:bg-[#2D2D30] data-active:text-white after:bg-primary"
               >
                 {t.id === "preview" && <Eye className="w-3.5 h-3.5" />}
                 {t.id === "code" && <Code2 className="w-3.5 h-3.5" />}
@@ -83,7 +83,7 @@ export const WorkspaceTabBar = memo(function WorkspaceTabBar({
                 {count !== null && (
                   <Badge
                     variant="secondary"
-                    className="h-4 px-1.5 text-[10px] tabular-nums bg-background/70 text-muted-foreground"
+                    className="h-4 px-1.5 text-[10px] tabular-nums bg-[#252526] text-[#CCCCCC]"
                   >
                     {count}
                   </Badge>
@@ -185,7 +185,7 @@ export const PreviewPanel = memo(function PreviewPanel({
   const destroyedWithSnapshot = sandboxState === "DESTROYED" && hasSnapshot;
 
   return (
-    <div className="flex-1 bg-black relative min-h-[420px] lg:min-h-0">
+    <div className="flex-1 bg-[#181818] relative min-h-[420px] lg:min-h-0">
       {previewUrl ? (
         <iframe
           key={`${previewUrl}#${reloadKey}`}
@@ -195,9 +195,9 @@ export const PreviewPanel = memo(function PreviewPanel({
           className="w-full h-full border-0 bg-white"
         />
       ) : !isWaitingHuman && !destroyedWithSnapshot && currentPhase !== "FAILED" ? (
-        <div className="h-full flex flex-col items-center justify-center p-6 sm:p-8 space-y-5">
-          <div className="flex flex-col items-center text-center space-y-1.5">
-            <div className="inline-flex items-center gap-2 rounded-full border border-border bg-[#0F1115] px-3.5 py-1.5 text-xs font-medium text-foreground">
+        <div className="h-full flex flex-col items-center justify-center py-8 space-y-6">
+          <div className="px-6 flex flex-col items-center text-center space-y-1.5">
+            <div className="inline-flex items-center gap-2 rounded-full border border-[#2D2D30] bg-[#1F1F1F] px-3.5 py-1.5 text-xs font-medium text-[#F5F3EF]">
               <Loader2 className="w-3.5 h-3.5 text-primary animate-spin shrink-0" />
               <span>Building your app...</span>
             </div>

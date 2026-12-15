@@ -9,6 +9,7 @@ import {
   FileSearch,
   Loader2,
   Package,
+  RotateCcw,
   Search,
   ShieldCheck,
   Sparkles,
@@ -33,6 +34,7 @@ type StepKind =
   | "db"
   | "sandbox"
   | "repair"
+  | "rollback"
   | "ready"
   | "failed"
   | "info";
@@ -72,7 +74,8 @@ function classifyToolMessage(msg: string): { kind: StepKind; groupTag: string; s
   }
 }
 
-function classifyPhaseKind(phase: string): StepKind {
+function classifyPhaseKind(phase: string, message: string): StepKind {
+  if (/rolling back|rollback/i.test(message)) return "rollback";
   switch (phase) {
     case "PREFLIGHT":
     case "PLAN":
@@ -121,7 +124,7 @@ function groupEvents(events: RunEvent[]): GroupedStep[] {
       out.push({
         key,
         phase: evt.phase,
-        kind: classifyPhaseKind(evt.phase),
+        kind: classifyPhaseKind(evt.phase, evt.message),
         label: evt.message,
         count: 1,
         timestamp: evt.timestamp,
@@ -132,34 +135,36 @@ function groupEvents(events: RunEvent[]): GroupedStep[] {
 }
 
 function StepIcon({ kind, active }: { kind: StepKind; active: boolean }) {
-  if (active) return <Loader2 className="w-3.5 h-3.5 animate-spin text-primary shrink-0" />;
+  if (active) return <Loader2 className="w-3 h-3 animate-spin text-primary shrink-0" />;
   switch (kind) {
     case "read":
-      return <FileSearch className="w-3.5 h-3.5 text-sky-400 shrink-0" />;
+      return <FileSearch className="w-3 h-3 text-sky-400 shrink-0" />;
     case "write":
-      return <FileCode2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />;
+      return <FileCode2 className="w-3 h-3 text-emerald-400 shrink-0" />;
     case "search":
-      return <Search className="w-3.5 h-3.5 text-neutral-400 shrink-0" />;
+      return <Search className="w-3 h-3 text-neutral-400 shrink-0" />;
     case "check":
-      return <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />;
+      return <ShieldCheck className="w-3 h-3 text-emerald-400 shrink-0" />;
     case "install":
-      return <Package className="w-3.5 h-3.5 text-amber-300 shrink-0" />;
+      return <Package className="w-3 h-3 text-amber-300 shrink-0" />;
     case "delete":
-      return <Trash2 className="w-3.5 h-3.5 text-rose-400 shrink-0" />;
+      return <Trash2 className="w-3 h-3 text-rose-400 shrink-0" />;
     case "plan":
-      return <Sparkles className="w-3.5 h-3.5 text-primary shrink-0" />;
+      return <Sparkles className="w-3 h-3 text-primary shrink-0" />;
     case "db":
-      return <Database className="w-3.5 h-3.5 text-emerald-400 shrink-0" />;
+      return <Database className="w-3 h-3 text-emerald-400 shrink-0" />;
     case "sandbox":
-      return <Cpu className="w-3.5 h-3.5 text-sky-400 shrink-0" />;
+      return <Cpu className="w-3 h-3 text-sky-400 shrink-0" />;
     case "repair":
-      return <Wrench className="w-3.5 h-3.5 text-amber-300 shrink-0" />;
+      return <Wrench className="w-3 h-3 text-amber-300 shrink-0" />;
+    case "rollback":
+      return <RotateCcw className="w-3 h-3 text-amber-400 shrink-0" />;
     case "ready":
-      return <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />;
+      return <CheckCircle2 className="w-3 h-3 text-emerald-400 shrink-0" />;
     case "failed":
-      return <XCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />;
+      return <XCircle className="w-3 h-3 text-rose-400 shrink-0" />;
     default:
-      return <Terminal className="w-3.5 h-3.5 text-neutral-400 shrink-0" />;
+      return <Terminal className="w-3 h-3 text-neutral-400 shrink-0" />;
   }
 }
 
@@ -179,12 +184,12 @@ export const RunEventLog = memo(function RunEventLog({
   if (visible.length === 0) return null;
 
   return (
-    <div className="space-y-2 font-sans">
+    <div className="space-y-2.5 font-sans">
       {hiddenCount > 0 && (
         <button
           type="button"
           onClick={() => setShowAll(true)}
-          className="text-[11px] text-muted-foreground hover:text-foreground underline underline-offset-4 transition cursor-pointer"
+          className="inline-flex items-center gap-1 rounded-md border border-[#2D2D30] bg-[#1F1F1F] px-2 py-1 text-[11px] text-[#9E9E9E] hover:text-white hover:border-[#3C3C3C] transition cursor-pointer"
         >
           Show {hiddenCount} earlier {hiddenCount === 1 ? "step" : "steps"}
         </button>
@@ -194,28 +199,28 @@ export const RunEventLog = memo(function RunEventLog({
         <button
           type="button"
           onClick={() => setShowAll(false)}
-          className="text-[11px] text-muted-foreground hover:text-foreground underline underline-offset-4 transition cursor-pointer"
+          className="inline-flex items-center gap-1 rounded-md border border-[#2D2D30] bg-[#1F1F1F] px-2 py-1 text-[11px] text-[#9E9E9E] hover:text-white hover:border-[#3C3C3C] transition cursor-pointer"
         >
           Show latest {DEFAULT_VISIBLE} steps
         </button>
       )}
 
-      <div className="relative pl-4 space-y-2 before:content-[''] before:absolute before:left-[6px] before:top-2 before:bottom-2 before:w-px before:bg-border">
+      <div className="relative pl-7 space-y-2.5 before:content-[''] before:absolute before:left-[9px] before:top-2.5 before:bottom-2.5 before:w-px before:bg-[#2D2D30]">
         {visible.map((step, idx) => {
           const isCurrentActive = isBuilding && idx === visible.length - 1;
           return (
-            <div key={step.key} className="relative flex items-start justify-between gap-2 text-xs">
-              <span className="absolute -left-4 top-0.5 bg-card p-0.5 rounded-full">
+            <div key={step.key} className="relative flex items-start justify-between gap-3 text-[11.5px] leading-[18px]">
+              <span className="absolute -left-7 top-0 w-[19px] h-[19px] flex items-center justify-center rounded-full bg-[#181818] border border-[#2D2D30]">
                 <StepIcon kind={step.kind} active={isCurrentActive} />
               </span>
-              <div className="min-w-0 flex items-center gap-1.5 flex-wrap">
+              <div className="min-w-0 flex items-center gap-1.5 flex-wrap pt-px">
                 <span
-                  className={`leading-snug [overflow-wrap:anywhere] ${
+                  className={`[overflow-wrap:anywhere] ${
                     step.kind === "failed"
                       ? "text-rose-300"
                       : isCurrentActive
-                        ? "text-foreground font-medium"
-                        : "text-neutral-300"
+                        ? "text-[#F5F3EF] font-medium"
+                        : "text-[#CCCCCC]"
                   }`}
                 >
                   {step.label}
@@ -223,13 +228,13 @@ export const RunEventLog = memo(function RunEventLog({
                 {step.count > 1 && (
                   <Badge
                     variant="secondary"
-                    className="h-4 px-1.5 text-[10px] font-normal text-muted-foreground tabular-nums"
+                    className="h-4 px-1.5 text-[10px] font-normal bg-[#252526] text-[#9E9E9E] tabular-nums"
                   >
                     ×{step.count}
                   </Badge>
                 )}
               </div>
-              <span className="text-[10px] text-neutral-500 tabular-nums shrink-0 pt-0.5">
+              <span className="text-[10px] text-[#6E7681] tabular-nums shrink-0 pt-0.5">
                 {new Date(step.timestamp).toLocaleTimeString([], {
                   hour: "2-digit",
                   minute: "2-digit",

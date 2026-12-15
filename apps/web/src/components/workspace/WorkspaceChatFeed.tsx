@@ -264,7 +264,7 @@ export const WorkspaceChatFeed = memo(function WorkspaceChatFeed({
                   </ReasoningTrigger>
                   <ReasoningContent
                     className="mt-2"
-                    contentClassName="rounded-xl border border-border bg-card/70 p-3 space-y-3 overflow-x-hidden"
+                    contentClassName="rounded-xl border border-[#252526] bg-[#181818] p-3 space-y-3 overflow-x-hidden"
                   >
                     <LiveTokenStreamContainer
                       bus={tokenBus}
