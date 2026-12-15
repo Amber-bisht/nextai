@@ -554,7 +554,7 @@ export default function WorkspacePage() {
         {
           json: {
             repoName: exportRepoName.trim() || project.githubRepoName,
-            visibility: project.githubVisibility ?? "private",
+            visibility: "private",
           },
           fallbackError: "GitHub export failed.",
         },

@@ -18,7 +18,7 @@ export interface ProjectRecord {
   supabaseProjectName?: string;
   supabaseConnected?: boolean;
   githubRepoName?: string;
-  githubVisibility?: "public" | "private";
+  githubVisibility?: "private";
   repoUrl?: string;
   vercelDeployUrl?: string;
   creditsUsed?: number;

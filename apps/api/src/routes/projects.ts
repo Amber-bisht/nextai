@@ -41,7 +41,7 @@ export const CreateProjectSchema = z.object({
   supabaseProjectName: z.string().max(100).optional(),
   supabaseDbPassword: z.string().max(128).optional(),
   githubRepoName: GithubRepoNameSchema.optional(),
-  githubVisibility: z.enum(["public", "private"]).default("private"),
+  githubVisibility: z.literal("private").default("private"),
 });
 
 /** `proj-<uuid v4>` (S12). */
@@ -139,7 +139,7 @@ projectsRoute.post("/", async (c) => {
     supabaseProjectName: parsed.data.supabaseProjectName,
     supabaseConnected: false,
     githubRepoName: parsed.data.githubRepoName,
-    githubVisibility: parsed.data.githubVisibility,
+    githubVisibility: "private" as const,
     status: !dbSetupCompleted ? "AWAITING_DB_SETUP" : "QUEUED",
     creditsUsed: 0,
     createdAt: new Date().toISOString(),

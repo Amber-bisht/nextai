@@ -462,8 +462,9 @@ export const ExportGithubDialog = memo(function ExportGithubDialog({
         ) : (
           <div className="space-y-4 text-xs">
             <p className="text-neutral-400 leading-relaxed">
-              Connected as <strong className="text-[#F5F3EF]">@{githubUser}</strong>.
-              Guardrails scan all source files to guarantee zero secrets leak into the repository.
+              Connected as <strong className="text-[#F5F3EF]">@{githubUser}</strong>. Creates a{" "}
+              <strong className="text-[#F5F3EF]">private</strong> repository and scans all source
+              files so zero secrets leak.
             </p>
 
             <div className="space-y-1.5">

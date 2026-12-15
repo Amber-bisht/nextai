@@ -249,9 +249,12 @@ describe("ids (S12)", () => {
     ).rejects.toThrow("another owner");
   });
 
-  test("project creation defaults to a private GitHub repo", () => {
+  test("project creation defaults to a private GitHub repo and rejects public", () => {
     const parsed = CreateProjectSchema.parse({ prompt: "Build a todo app" });
     expect(parsed.githubVisibility).toBe("private");
+    expect(
+      CreateProjectSchema.safeParse({ prompt: "Build a todo app", githubVisibility: "public" }).success,
+    ).toBe(false);
     expect("confirmDestructive" in CreateProjectSchema.parse({ prompt: "Build a todo app", confirmDestructive: true })).toBe(
       false,
     );
@@ -417,6 +420,7 @@ describe("Per-project Supabase & mandatory DB setup", () => {
   });
 
   test("saveProjectSupabaseAuth & getValidProjectSupabaseToken isolate tokens per project", async () => {
+    process.env.DATABASE_URL = "postgresql://fake:fake@127.0.0.1:1/fake";
     const store = new Map<string, { id: string; ownerEmail: string; encryptedSupabaseAuth: string | null }>();
     store.set("proj-a", { id: "proj-a", ownerEmail: "owner@example.com", encryptedSupabaseAuth: null });
     store.set("proj-b", { id: "proj-b", ownerEmail: "owner@example.com", encryptedSupabaseAuth: null });
@@ -451,6 +455,7 @@ describe("Per-project Supabase & mandatory DB setup", () => {
       expect(await getValidProjectSupabaseToken("proj-a", "other@example.com")).toBeUndefined();
     } finally {
       setPrismaClientForTests(undefined);
+      delete process.env.DATABASE_URL;
     }
   });
 });

@@ -150,7 +150,6 @@ export default function DashboardPage() {
   // Hero composer state
   const [prompt, setPrompt] = useState("");
   const [requirePlanApproval, setRequirePlanApproval] = useState(true);
-  const [githubVisibility, setGithubVisibility] = useState<"public" | "private">("private");
   const [optionalName, setOptionalName] = useState("");
   const [assets, setAssets] = useState<AssetUpload[]>([]);
   const [creating, setCreating] = useState(false);
@@ -316,7 +315,7 @@ export default function DashboardPage() {
           assets: assets.length > 0 ? assets : undefined,
           requirePlanApproval,
           requireDbSetup: true,
-          githubVisibility,
+          githubVisibility: "private",
         },
         fallbackError: "Could not create project. Check inputs.",
       });
@@ -643,24 +642,6 @@ export default function DashboardPage() {
                           >
                             <Sparkles className="w-3.5 h-3.5 text-[#FFC900]" />
                             <span>Set Optional Site Name</span>
-                          </button>
-                          <hr className="border-[#1B1E24] my-1" />
-                          <button
-                            type="button"
-                            role="menuitemcheckbox"
-                            aria-checked={githubVisibility === "private"}
-                            onClick={() =>
-                              setGithubVisibility((v) => (v === "private" ? "public" : "private"))
-                            }
-                            className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-left text-neutral-200 hover:bg-white/5"
-                          >
-                            <span className="flex items-center gap-2">
-                              <Github className="w-3.5 h-3.5 text-neutral-400" />
-                              <span>Private GitHub Repo</span>
-                            </span>
-                            {githubVisibility === "private" && (
-                              <Check className="w-3.5 h-3.5 text-[#FFC900]" />
-                            )}
                           </button>
                         </div>
                       )}

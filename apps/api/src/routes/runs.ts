@@ -188,7 +188,7 @@ const MigrateSchema = z.object({
 
 const PublishSchema = z.object({
   repoName: GithubRepoNameSchema.optional(),
-  visibility: z.enum(["public", "private"]).optional(),
+  visibility: z.literal("private").optional(),
 });
 
 const PreDestroyBackupSchema = z.object({
@@ -2617,8 +2617,7 @@ runsRoute.post("/:id/publish", async (c) => {
     parsed.data.repoName ||
     project?.githubRepoName ||
     `${(entry.state.appSpec?.appName ?? "nextai-app").replace(/[^A-Za-z0-9._-]+/g, "-")}-${id.slice(-4)}`;
-  // New repositories are private unless the user asked for public (S4).
-  const isPrivate = (parsed.data.visibility ?? project?.githubVisibility ?? "private") === "private";
+  // All generated repositories are private-only.
 
   let files: RepoFilePayload[] = [];
   let textFilesForScan: Array<{ path: string; content: string }> = [];
@@ -2669,7 +2668,6 @@ runsRoute.post("/:id/publish", async (c) => {
           repoName,
           description: entry.state.appSpec?.summary,
           files,
-          isPrivate,
         });
 
     const vercelDeployUrl = buildVercelCloneUrl(repoUrl, repoName, entry.state.envKeys);
@@ -2677,7 +2675,7 @@ runsRoute.post("/:id/publish", async (c) => {
     await updateProjectByRunId(id, {
       repoUrl,
       vercelDeployUrl,
-      githubVisibility: isPrivate ? "private" : "public",
+      githubVisibility: "private",
       status: "DEPLOYED",
     });
     entry.projectPhase = "DEPLOYED";

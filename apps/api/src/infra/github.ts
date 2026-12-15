@@ -159,7 +159,6 @@ export async function createRepoAndPush(params: {
   repoName: string;
   description?: string;
   files: RepoFilePayload[];
-  isPrivate?: boolean;
   commitMessage?: string;
 }): Promise<{ repoUrl: string; fullName: string }> {
   const repo = await ghFetch<{
@@ -171,7 +170,7 @@ export async function createRepoAndPush(params: {
     body: JSON.stringify({
       name: params.repoName,
       description: params.description ?? "Generated with nextai",
-      private: params.isPrivate ?? true,
+      private: true,
       auto_init: true,
     }),
   });

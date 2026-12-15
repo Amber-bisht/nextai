@@ -20,7 +20,7 @@ export interface ProjectRecord {
   supabaseProjectName?: string;
   supabaseConnected?: boolean;
   githubRepoName?: string;
-  githubVisibility?: "public" | "private";
+  githubVisibility?: "private";
   repoUrl?: string;
   vercelDeployUrl?: string;
   status: string;
@@ -68,7 +68,7 @@ function mapRow(row: {
     supabaseProjectName: row.supabaseProjectName ?? undefined,
     supabaseConnected: Boolean(row.encryptedSupabaseAuth),
     githubRepoName: row.githubRepoName ?? undefined,
-    githubVisibility: row.githubVisibility === "public" ? "public" : "private",
+    githubVisibility: "private",
     repoUrl: row.repoUrl ?? undefined,
     vercelDeployUrl: row.vercelDeployUrl ?? undefined,
     status: row.status,
@@ -133,7 +133,7 @@ export async function createProjectWithQuota(record: ProjectRecord): Promise<voi
         supabaseProjectId: record.supabaseProjectId ?? null,
         supabaseProjectName: record.supabaseProjectName ?? null,
         githubRepoName: record.githubRepoName ?? null,
-        githubVisibility: record.githubVisibility ?? "private",
+        githubVisibility: "private",
         repoUrl: record.repoUrl ?? null,
         vercelDeployUrl: record.vercelDeployUrl ?? null,
         status: record.status,
@@ -156,7 +156,7 @@ export async function saveProject(record: ProjectRecord): Promise<void> {
     supabaseProjectId: record.supabaseProjectId ?? null,
     supabaseProjectName: record.supabaseProjectName ?? null,
     githubRepoName: record.githubRepoName ?? null,
-    githubVisibility: record.githubVisibility ?? "private",
+    githubVisibility: "private",
     repoUrl: record.repoUrl ?? null,
     vercelDeployUrl: record.vercelDeployUrl ?? null,
     status: record.status,

@@ -108,19 +108,6 @@ describe("infra/github", () => {
 
     const patch = calls.find((c) => c.method === "PATCH")!;
     expect(patch.url).toContain("/git/refs/heads/main");
-
-    // explicit public stays possible
-    const pubCalls = stubFetch((req) => {
-      if (req.url.endsWith("/user/repos")) {
-        return { full_name: "me/pub", html_url: "https://github.com/me/pub", default_branch: "main" };
-      }
-      if (req.url.includes("/git/ref/heads/")) return { object: { sha: "p" } };
-      if (req.url.includes("/git/commits/p")) return { tree: { sha: "t" } };
-      if (req.url.includes("/git/trees/t?recursive=1")) return { tree: [] };
-      return { sha: "x" };
-    });
-    await createRepoAndPush({ token: "t", repoName: "pub", files: [], isPrivate: false });
-    expect((pubCalls.find((c) => c.url.endsWith("/user/repos"))!.body as { private: boolean }).private).toBe(false);
   });
 
   test("pushFilesToExistingRepoUrl also deletes stale managed files", async () => {

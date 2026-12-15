@@ -101,7 +101,7 @@ model Project {
   supabaseProjectName String?
   encryptedSupabaseAuth String?
   githubRepoName      String?
-  githubVisibility    String   @default("public")
+  githubVisibility    String   @default("private")
   repoUrl             String?
   vercelDeployUrl     String?
   status              String   @default("QUEUED")
