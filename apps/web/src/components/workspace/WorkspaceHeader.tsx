@@ -11,9 +11,9 @@ import {
   Loader2,
   Rocket,
   Sparkles,
-  Terminal,
   UploadCloud,
 } from "lucide-react";
+import { BrandLogoMark } from "@/components/BrandLogo";
 import type { ProjectRecord } from "@/lib/types";
 
 export const WorkspaceHeader = memo(function WorkspaceHeader({
@@ -64,7 +64,7 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
         >
           <ArrowLeft className="w-4 h-4" />
         </Link>
-        <Terminal className="w-4 h-4 text-[#FFC900] shrink-0" />
+        <BrandLogoMark size={24} />
         <div className="min-w-0">
           <h1 className="text-sm font-semibold text-[#F5F3EF] truncate">{title}</h1>
           <p className="text-xs text-neutral-500 truncate max-w-md">{project?.prompt}</p>

@@ -2,7 +2,8 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { ArrowRight, GitBranch, ShieldCheck, Terminal, Zap } from "lucide-react";
+import { ArrowRight, GitBranch, ShieldCheck, Zap } from "lucide-react";
+import { BrandLogo } from "@/components/BrandLogo";
 import { apiUrl, fetchAuthStatus } from "@/lib/api";
 
 export default function LandingPage() {
@@ -20,12 +21,9 @@ export default function LandingPage() {
     <div className="min-h-screen bg-[#08090B] text-[#F5F3EF] flex flex-col">
       {/* Top Nav */}
       <header className="max-w-6xl w-full mx-auto px-6 py-6 flex items-center justify-between">
-        <div className="flex items-center gap-2.5">
-          <Terminal className="w-5 h-5 text-[#FFC900]" />
-          <span className="font-semibold tracking-tight text-lg text-[#F5F3EF]">
-            nextai
-          </span>
-        </div>
+        <Link href="/" aria-label="nextai home">
+          <BrandLogo size="md" />
+        </Link>
 
         {authenticated ? (
           <Link

@@ -11,8 +11,8 @@ import {
   RefreshCw,
   Search,
   Sparkles,
-  Terminal,
 } from "lucide-react";
+import { BrandLogoMark } from "@/components/BrandLogo";
 import { formatMs, PhasePill } from "@/components/SessionInspectorPanels";
 import { apiFetch, fetchAuthStatus } from "@/lib/api";
 
@@ -150,9 +150,7 @@ export default function SessionsIndexPage() {
             >
               <ArrowLeft className="w-4 h-4" />
             </Link>
-            <div className="w-8 h-8 rounded-lg bg-[#FFC900] text-[#08090B] flex items-center justify-center">
-              <Terminal className="w-4 h-4" />
-            </div>
+            <BrandLogoMark size={32} />
             <div>
               <h1 className="text-base font-semibold text-[#F5F3EF]">
                 Session &amp; Trace Debugger

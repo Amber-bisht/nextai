@@ -8,8 +8,8 @@ import {
   Download,
   ExternalLink,
   RefreshCw,
-  Terminal,
 } from "lucide-react";
+import { BrandLogoMark } from "@/components/BrandLogo";
 import {
   formatMs,
   PhasePill,
@@ -195,9 +195,7 @@ export default function SessionDetailPage() {
             >
               <ArrowLeft className="w-4 h-4" />
             </Link>
-            <div className="w-8 h-8 rounded-lg bg-[#FFC900] text-[#08090B] flex items-center justify-center shrink-0">
-              <Terminal className="w-4 h-4" />
-            </div>
+            <BrandLogoMark size={32} />
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
                 <h1 className="text-base font-semibold text-[#F5F3EF] truncate">

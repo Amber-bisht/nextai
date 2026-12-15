@@ -22,6 +22,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { BrandLogo } from "@/components/BrandLogo";
 import { apiFetch, apiUrl, fetchAuthStatus, type AuthStatus } from "@/lib/api";
 import { readFileAsBase64, useModalDialog } from "@/lib/hooks";
 import { MIN_PROJECT_PROMPT_CHARS, type ProjectRecord } from "@/lib/types";
@@ -393,13 +394,8 @@ export default function DashboardPage() {
         {/* Header Bar */}
         <header className="relative z-10 px-6 py-4">
           <div className="max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-4">
-            <Link href="/dashboard" className="flex items-center gap-2.5 group">
-              <div className="w-8 h-8 rounded-lg bg-[#FFC900] text-[#08090B] flex items-center justify-center shadow-sm">
-                <Terminal className="w-4 h-4" />
-              </div>
-              <span className="font-semibold tracking-tight text-[#F5F3EF] text-base">
-                nextai
-              </span>
+            <Link href="/dashboard" className="flex items-center group">
+              <BrandLogo size="sm" />
             </Link>
 
             <div className="flex items-center gap-2.5">
