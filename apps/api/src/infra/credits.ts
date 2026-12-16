@@ -66,7 +66,7 @@ export function computeUsageCredits(params: {
 // Daily credit cap: DB total for today (cached) + credits recorded in this process not yet flushed.
 // ---------------------------------------------------------------------------
 
-const DEFAULT_DAILY_CREDIT_CAP = 300;
+const DEFAULT_DAILY_CREDIT_CAP = 50_000;
 const CAP_CACHE_TTL_MS = 15_000;
 
 interface OwnerDayTally {

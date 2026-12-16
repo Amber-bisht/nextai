@@ -451,8 +451,8 @@ describe("infra telemetry queues and run store (fake Prisma)", () => {
     }
   });
 
-  test("computeUsageCredits matches recordUsageEvent and getDailyCreditCap defaults to 300", () => {
-    expect(getDailyCreditCap()).toBe(300);
+  test("computeUsageCredits matches recordUsageEvent and getDailyCreditCap defaults to 50000", () => {
+    expect(getDailyCreditCap()).toBe(50_000);
     expect(computeUsageCredits({ kind: "SANDBOX_BOOT" })).toBe(1);
     expect(computeUsageCredits({ kind: "LLM_CODER", promptTokens: 1000, completionTokens: 1000 })).toBe(4);
     expect(computeUsageCredits({ kind: "LLM_CODER", credits: -5 })).toBe(0);
