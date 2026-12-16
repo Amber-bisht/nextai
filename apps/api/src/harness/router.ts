@@ -414,6 +414,7 @@ class RouterHealth {
 
 interface ParsedCompletion {
   message: ChatMessage;
+  actualModel?: string;
   usage?: TokenUsage;
   finishReason?: string;
   ttftMs?: number;
@@ -515,9 +516,10 @@ export class MultiModelRouter {
         const attemptMs = Date.now() - attemptStartedAt;
         this.health.clearCooldown(target);
         const ttftMs = parsed.ttftMs ?? attemptMs;
+        const resolvedModel = parsed.actualModel?.trim() || target.model;
         attempts.push({
           provider: target.provider,
-          model: target.model,
+          model: resolvedModel,
           keyIndex: 1,
           status: "OK",
           httpStatus: outcome.httpStatus,
@@ -533,7 +535,7 @@ export class MultiModelRouter {
         return {
           message: parsed.message,
           provider: target.provider,
-          model: target.model,
+          model: resolvedModel,
           usage,
           ...(usageMissing ? { usageEstimated: true } : {}),
           ...(parsed.finishReason ? { finishReason: parsed.finishReason } : {}),
@@ -663,6 +665,7 @@ export class MultiModelRouter {
             content: cleanContent || null,
             ...(result.toolCalls.length > 0 ? { tool_calls: result.toolCalls } : {}),
           },
+          ...(result.rawModel ? { actualModel: result.rawModel } : {}),
           finishReason: result.finishReason,
           completionChars,
           ...(result.ttftMs !== undefined ? { ttftMs: result.ttftMs } : {}),

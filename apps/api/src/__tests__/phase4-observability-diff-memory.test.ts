@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { Hono } from "hono";
-import { setGeminiCliRunnerForTests } from "../harness/gemini-cli";
+import {
+  parseDefaultModelFromModelsOutput,
+  setGeminiCliRunnerForTests,
+} from "../harness/gemini-cli";
 import { MultiModelRouter, resetRouterStateForTests, type ChatMessage, type RouterCompletionResult, type StreamTokenChunk } from "../harness/router";
 import { formatConversationMemoryBlock, HarnessRunner, type ConversationTurn, type StreamChunkEvent } from "../harness/state-machine";
 import {
@@ -173,6 +176,7 @@ describe("Phase 4: Token Streaming, Conversation Memory, Diff/Rollback & Observa
         event: "result",
         result: {
           status: "SUCCESS",
+          model: "gemini-4-hydrogen-high",
           response: JSON.stringify({
             content: "Thinking...",
             tool_calls: [
@@ -200,12 +204,19 @@ describe("Phase 4: Token Streaming, Conversation Memory, Diff/Rollback & Observa
       });
 
       expect(res.provider).toBe("gemini-cli");
+      expect(res.model).toBe("gemini-4-hydrogen-high");
+      expect(res.attempts?.[0]?.model).toBe("gemini-4-hydrogen-high");
       expect(res.message.content).toBe("Thinking...");
       expect(res.message.tool_calls?.[0]?.function.name).toBe("writeFile");
       expect(res.message.tool_calls?.[0]?.function.arguments).toBe('{"path":"src/app/page.tsx"}');
       expect(res.usage?.totalTokens).toBe(35);
       expect(chunks.some((c) => c.channel === "content" && c.delta === "Thinking...")).toBe(true);
       expect(chunks.some((c) => c.channel === "tool_args")).toBe(true);
+      expect(
+        parseDefaultModelFromModelsOutput(
+          "\rFetching available models...\n\x1b[36mgemini-4-hydrogen-high\x1b[0m    Gemini 4 Hydrogen (High)\ngemini-4-hydrogen-xhigh   Gemini 4 Hydrogen (XHigh)\n",
+        ),
+      ).toBe("gemini-4-hydrogen-high");
     } finally {
       setGeminiCliRunnerForTests(null);
       if (prevCli === undefined) delete process.env.USE_GEMINI_CLI;

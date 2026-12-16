@@ -64,9 +64,87 @@ export type GeminiCliRunner = (
 ) => Promise<{ exitCode: number; stdout: string; stderr: string }>;
 
 let customRunnerForTests: GeminiCliRunner | null = null;
+let cachedDefaultAgyModel: string | undefined;
+let cachedDefaultAgyModelPromise: Promise<string | undefined> | null = null;
 
 export function setGeminiCliRunnerForTests(runner: GeminiCliRunner | null): void {
   customRunnerForTests = runner;
+  cachedDefaultAgyModel = undefined;
+  cachedDefaultAgyModelPromise = null;
+}
+
+export function parseDefaultModelFromModelsOutput(stdout: string): string | undefined {
+  const clean = stdout.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").replace(/\r/g, "\n");
+  for (const rawLine of clean.split("\n")) {
+    const line = rawLine.trim();
+    if (!line || /^fetching\b/i.test(line)) continue;
+    const match = /^([a-z0-9][a-z0-9._-]{2,})(?:\s|$)/i.exec(line);
+    if (match) {
+      const candidate = match[1]!;
+      if (candidate !== "auto" && candidate !== "default") {
+        return candidate;
+      }
+    }
+  }
+  return undefined;
+}
+
+async function resolveActiveGeminiCliDefaultModel(bin: string | null): Promise<string | undefined> {
+  if (cachedDefaultAgyModel) return cachedDefaultAgyModel;
+  if (!bin || customRunnerForTests || process.env.NODE_ENV === "test") return undefined;
+  if (cachedDefaultAgyModelPromise) return cachedDefaultAgyModelPromise;
+
+  cachedDefaultAgyModelPromise = (async () => {
+    try {
+      const proc = Bun.spawn([bin, "models"], {
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+        env: { ...process.env, NO_COLOR: "1" },
+      });
+      const timer = setTimeout(() => {
+        try {
+          proc.kill();
+        } catch {
+          // ignore
+        }
+      }, 10_000);
+      const out = await new Response(proc.stdout).text().catch(() => "");
+      clearTimeout(timer);
+      const parsed = parseDefaultModelFromModelsOutput(out);
+      if (parsed) cachedDefaultAgyModel = parsed;
+      return parsed;
+    } catch {
+      return undefined;
+    } finally {
+      cachedDefaultAgyModelPromise = null;
+    }
+  })();
+
+  return cachedDefaultAgyModelPromise;
+}
+
+function normalizeExplicitModel(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed === "auto" || trimmed === "default") return undefined;
+  return trimmed;
+}
+
+function extractModelFromStreamEvent(obj: Record<string, unknown> | undefined): string | undefined {
+  if (!obj || typeof obj !== "object") return undefined;
+  const direct =
+    normalizeExplicitModel(obj.model) ??
+    normalizeExplicitModel(obj.model_name) ??
+    normalizeExplicitModel(obj.modelName) ??
+    normalizeExplicitModel(obj.selected_model) ??
+    normalizeExplicitModel(obj.default_model);
+  if (direct) return direct;
+  if (obj.stats) {
+    const statsModel = normalizeExplicitModel(extractStats(obj.stats).rawModel);
+    if (statsModel) return statsModel;
+  }
+  return undefined;
 }
 
 const DISABLED_BUILTIN_TOOLS_SETTINGS = JSON.stringify({
@@ -520,6 +598,7 @@ async function readStreamJsonTurn(opts: {
     let accumulatedDeltas = "";
     let firstTokenMs: number | undefined;
     let decidedChannel: "content" | "tool_args" | undefined;
+    let rawModel: string | undefined;
 
     while (true) {
       const readRes = await Promise.race([session.reader.read(), abortPromise]);
@@ -545,8 +624,12 @@ async function readStreamJsonTurn(opts: {
         } catch {
           continue;
         }
-        if (evt.event === "step_update" && evt.step_update && typeof evt.step_update === "object") {
+        rawModel ||= extractModelFromStreamEvent(evt);
+        if (evt.event === "init" && evt.init && typeof evt.init === "object") {
+          rawModel ||= extractModelFromStreamEvent(evt.init as Record<string, unknown>);
+        } else if (evt.event === "step_update" && evt.step_update && typeof evt.step_update === "object") {
           const step = evt.step_update as Record<string, unknown>;
+          rawModel ||= extractModelFromStreamEvent(step);
           if (step.step_type === "agent_response" && typeof step.text_delta === "string" && step.text_delta) {
             if (firstTokenMs === undefined) firstTokenMs = Date.now() - opts.startedAt;
             accumulatedDeltas += step.text_delta;
@@ -562,6 +645,7 @@ async function readStreamJsonTurn(opts: {
           }
         } else if (evt.event === "result" && evt.result && typeof evt.result === "object") {
           const resultObj = evt.result as Record<string, unknown>;
+          rawModel ||= extractModelFromStreamEvent(resultObj);
           if (resultObj.status === "ERROR") {
             const errMsg =
               (typeof resultObj.error === "string" && resultObj.error) ||
@@ -589,6 +673,7 @@ async function readStreamJsonTurn(opts: {
             totalTokens,
             ...(cacheReadTokens > 0 ? { cacheReadTokens } : {}),
             ttftMs: firstTokenMs,
+            ...(rawModel ? { rawModel } : {}),
           };
         }
       }
@@ -737,8 +822,13 @@ async function runViaCustomTestRunner(
     for (const line of lines) {
       try {
         const evt = JSON.parse(line) as Record<string, unknown>;
-        if (evt.event === "step_update" && evt.step_update && typeof evt.step_update === "object") {
+        rawModel ||= extractModelFromStreamEvent(evt);
+        if (evt.event === "init" && evt.init && typeof evt.init === "object") {
+          rawModel ||= extractModelFromStreamEvent(evt.init as Record<string, unknown>);
+          parsedStreamResult = true;
+        } else if (evt.event === "step_update" && evt.step_update && typeof evt.step_update === "object") {
           const step = evt.step_update as Record<string, unknown>;
+          rawModel ||= extractModelFromStreamEvent(step);
           if (step.step_type === "agent_response" && typeof step.text_delta === "string") {
             accumulatedDeltas += step.text_delta;
           }
@@ -746,6 +836,7 @@ async function runViaCustomTestRunner(
         } else if (evt.event === "result" && evt.result && typeof evt.result === "object") {
           parsedStreamResult = true;
           const resultObj = evt.result as Record<string, unknown>;
+          rawModel ||= extractModelFromStreamEvent(resultObj);
           if (resultObj.status === "ERROR") {
             const errMsg =
               (typeof resultObj.error === "string" && resultObj.error) ||
@@ -874,6 +965,11 @@ export async function runGeminiCliAttempt(
   mkdirSync(cwd, { recursive: true });
 
   const startedAt = Date.now();
+  const explicitModel = normalizeExplicitModel(params.model);
+  const defaultModelPromise = explicitModel
+    ? Promise.resolve(explicitModel)
+    : resolveActiveGeminiCliDefaultModel(resolveGeminiCliBinary());
+
   const streamResult = customRunnerForTests
     ? await runViaCustomTestRunner(
         customRunnerForTests,
@@ -897,6 +993,11 @@ export async function runGeminiCliAttempt(
         startedAt,
         onToken: params.onToken,
       });
+
+  const resolvedRawModel =
+    normalizeExplicitModel(streamResult.rawModel) ??
+    explicitModel ??
+    (await defaultModelPromise);
 
   const cleaned = stripXmlToolTags(streamResult.responseText);
 
@@ -932,7 +1033,7 @@ export async function runGeminiCliAttempt(
           totalTokens: streamResult.totalTokens,
           ...(streamResult.cacheReadTokens !== undefined ? { cacheReadTokens: streamResult.cacheReadTokens } : {}),
           ttftMs: streamResult.ttftMs,
-          rawModel: streamResult.rawModel,
+          rawModel: resolvedRawModel,
         };
       }
     }
@@ -966,6 +1067,6 @@ export async function runGeminiCliAttempt(
     totalTokens: streamResult.totalTokens,
     ...(streamResult.cacheReadTokens !== undefined ? { cacheReadTokens: streamResult.cacheReadTokens } : {}),
     ttftMs: streamResult.ttftMs,
-    rawModel: streamResult.rawModel,
+    rawModel: resolvedRawModel,
   };
 }
