@@ -207,7 +207,7 @@ export default function WorkspacePage() {
     if (!runId || (currentPhase !== "GENERATE_CODE" && currentPhase !== "REPAIR")) return;
     let writeCount = 0;
     for (const evt of events) {
-      if (/^(?:Repair tool|Tool):\s*(?:writeFile|applyPatch|deleteFile)\b/i.test(evt.message)) {
+      if (/^(?:Repair tool|Tool):\s*(?:writeFile|applyPatch|deleteFile|generateImage)\b/i.test(evt.message)) {
         writeCount += 1;
       }
     }
@@ -410,7 +410,7 @@ export default function WorkspacePage() {
               clarifyDesign.palettePreset ?? "midnight-amber"
             } palette, ${clarifyDesign.styleMood ?? "minimal"} style`;
       }
-      if (hasAssetQuestion && logoMode === "auto") finalAnswers.site_logo = "auto-generate-svg";
+      if (hasAssetQuestion && logoMode === "auto") finalAnswers.site_logo = "auto-generate-logo";
 
       const res = await apiFetch(`/api/runs/${runId}/resume`, {
         json: {

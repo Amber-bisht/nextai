@@ -233,7 +233,7 @@ export function reply(
   extra?: Partial<RouterCompletionResult>,
 ): RouterCompletionResult {
   return {
-    provider: "nvidia",
+    provider: "gemini-cli",
     model: "mock",
     usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
     message: { role: "assistant", content, ...(calls ? { tool_calls: calls } : {}) },
@@ -271,13 +271,13 @@ export class StubRouter extends MultiModelRouter {
 
   override async generateJSON<T>(params: { role: string; messages: ChatMessage[] }): Promise<{
     data: T;
-    provider: "nvidia";
+    provider: "gemini-cli";
     model: string;
     totalTokens: number;
   }> {
     this.jsonCalls.push({ role: params.role, messages: params.messages });
     const data = this.handlers.json ? this.handlers.json(params) : SIMPLE_SPEC;
-    return { data: data as T, provider: "nvidia", model: `mock-${params.role}`, totalTokens: 10 };
+    return { data: data as T, provider: "gemini-cli", model: `mock-${params.role}`, totalTokens: 10 };
   }
 
   override async chatCompletion(params: ChatCompletionParams): Promise<RouterCompletionResult> {

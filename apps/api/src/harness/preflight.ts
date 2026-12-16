@@ -436,9 +436,9 @@ export async function analyzePreflight(params: {
       questions.push({
         id: "site_logo",
         question: "Upload your brand logo if you have one (optional)",
-        why: "Upload an image or SVG for your header and branding, or let AI generate a matching mark.",
+        why: "Upload an image for your header and branding (saved to Supabase Storage when connected), or let Nano Banana generate a matching logo.",
         type: "asset",
-        defaultValue: "Auto-generate matching SVG logo",
+        defaultValue: "Auto-generate matching brand logo",
       });
     }
   }

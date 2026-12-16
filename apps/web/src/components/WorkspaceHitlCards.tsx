@@ -392,7 +392,7 @@ export const ClarifyingQuestionsCard = memo(function ClarifyingQuestionsCard({
                       variant="outline"
                       onClick={() => {
                         onChangeLogoMode("auto");
-                        onChangeAnswer(q.id, "auto-generate-svg");
+                        onChangeAnswer(q.id, "auto-generate-logo");
                       }}
                       className={`h-9 text-xs ${
                         logoMode === "auto"
@@ -401,7 +401,7 @@ export const ClarifyingQuestionsCard = memo(function ClarifyingQuestionsCard({
                       }`}
                     >
                       <Sparkles className="w-3.5 h-3.5" />
-                      Auto-create SVG
+                      Auto-generate Logo
                     </Button>
 
                     <label

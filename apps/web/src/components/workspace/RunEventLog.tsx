@@ -7,6 +7,7 @@ import {
   Database,
   FileCode2,
   FileSearch,
+  Image as ImageIcon,
   Loader2,
   Package,
   RotateCcw,
@@ -26,6 +27,7 @@ const DEFAULT_VISIBLE = 8;
 type StepKind =
   | "read"
   | "write"
+  | "image"
   | "search"
   | "check"
   | "install"
@@ -64,6 +66,8 @@ function classifyToolMessage(msg: string): { kind: StepKind; groupTag: string; s
       return { kind: "write", groupTag: "applyPatch", singular: `Patched${suffix}`, plural: (n) => `Patched ${n} files` };
     case "deleteFile":
       return { kind: "delete", groupTag: "deleteFile", singular: `Removed${suffix}`, plural: (n) => `Removed ${n} files` };
+    case "generateImage":
+      return { kind: "image", groupTag: "generateImage", singular: target ? `Generated image (${target.replace(/^storage:/, "Supabase Storage: ")})` : "Generated image", plural: (n) => `Generated ${n} images` };
     case "listFiles":
     case "grep":
       return { kind: "search", groupTag: "scan", singular: "Inspected codebase", plural: (n) => `Inspected codebase (${n}×)` };
@@ -143,6 +147,8 @@ function StepIcon({ kind, active }: { kind: StepKind; active: boolean }) {
       return <FileSearch className="w-3 h-3 text-sky-400 shrink-0" />;
     case "write":
       return <FileCode2 className="w-3 h-3 text-emerald-400 shrink-0" />;
+    case "image":
+      return <ImageIcon className="w-3 h-3 text-primary shrink-0" />;
     case "search":
       return <Search className="w-3 h-3 text-neutral-400 shrink-0" />;
     case "check":

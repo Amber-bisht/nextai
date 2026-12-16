@@ -21,7 +21,7 @@ class MockRouter extends MultiModelRouter {
           dbTables: [],
           packages: [],
         } as T,
-        provider: "nvidia",
+        provider: "gemini-cli",
         model: "mock-planner",
         totalTokens: 100,
       };
@@ -34,7 +34,7 @@ class MockRouter extends MultiModelRouter {
         targetFiles: ["src/app/about/page.tsx"],
         minimalFixHint: "Replace 'next/router' with 'next/navigation'.",
       } as T,
-      provider: "nvidia",
+      provider: "gemini-cli",
       model: "mock-triage",
       totalTokens: 50,
     };
@@ -47,7 +47,7 @@ class MockRouter extends MultiModelRouter {
       this.coderStep++;
       if (this.coderStep === 1) {
         return {
-          provider: "nvidia",
+          provider: "gemini-cli",
           model: "mock-coder",
           usage: { promptTokens: 50, completionTokens: 50, totalTokens: 100 },
           message: {
@@ -70,7 +70,7 @@ class MockRouter extends MultiModelRouter {
         };
       }
       return {
-        provider: "nvidia",
+        provider: "gemini-cli",
         model: "mock-coder",
         message: { role: "assistant", content: "Done." },
       };
@@ -80,7 +80,7 @@ class MockRouter extends MultiModelRouter {
     this.fixerStep++;
     if (this.fixerStep === 1) {
       return {
-        provider: "nvidia",
+        provider: "gemini-cli",
         model: "mock-fixer",
         usage: { promptTokens: 40, completionTokens: 40, totalTokens: 80 },
         message: {
@@ -105,7 +105,7 @@ class MockRouter extends MultiModelRouter {
     }
 
     return {
-      provider: "nvidia",
+      provider: "gemini-cli",
       model: "mock-fixer",
       message: { role: "assistant", content: "Fixed." },
     };

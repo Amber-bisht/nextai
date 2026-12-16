@@ -175,7 +175,8 @@ const PROTECTED_FILES_RULE =
 /** Fixed tool rules shared by the coder, iterate, edit and fixer prompts (stable for prompt caching). */
 function buildToolRules(versions: Record<string, string>): string {
   return `Tool rules:
-- Remote sandbox boundary: the project files exist inside the harness sandbox accessible ONLY through \`listFiles\`, \`readFile\`, \`grep\`, \`writeFile\`, \`applyPatch\`, \`deleteFile\`, \`runTypecheck\`, and \`installPackage\`. Files already printed in \`<template_files>\` or \`<codebase_context>\` do NOT need to be re-read before editing. Batch parallel \`readFile\` calls when reading new files, and pass startLine/endLine for long files. You do NOT have a bash/shell tool — Prisma generate and builds run automatically after your changes.
+- Remote sandbox boundary: the project files exist inside the harness sandbox accessible ONLY through \`listFiles\`, \`readFile\`, \`grep\`, \`writeFile\`, \`applyPatch\`, \`deleteFile\`, \`generateImage\`, \`runTypecheck\`, and \`installPackage\`. Files already printed in \`<template_files>\` or \`<codebase_context>\` do NOT need to be re-read before editing. Batch parallel \`readFile\` calls when reading new files, and pass startLine/endLine for long files. You do NOT have a bash/shell tool — Prisma generate and builds run automatically after your changes.
+- Custom Images & Logos (\`generateImage\` — NEVER hand-write \`public/assets/*.svg\`): Call \`generateImage\` for brand logos, hero artwork, feature visuals, product thumbnails, avatars, and sample catalog images (keep \`lucide-react\` for standard UI icons). Set \`placement: "static"\` for static UI visuals (saved under \`public/assets/\`, URL \`/assets/<file>\`) and \`placement: "storage"\` for dynamic/DB-backed images such as product items or sample catalog rows (uploads to user Supabase Storage and returns the public URL). Every \`generateImage\` call auto-updates \`public/assets/image.json\` with \`{ title, url }\`.
 - Change existing files with \`applyPatch\` using \`edits: [{ "search": "...", "replace": "..." }, ...]\` (all edits apply or none; exact match first, whitespace/indentation-tolerant fallback). Use \`writeFile\` for new files or full rewrites. Keep each write small enough to finish in one reply: split large files into smaller files or add the rest with applyPatch.
 - Quick Next 16 / Prisma 7 rules (no need to call \`listDocs\` unless checking another topic): import Prisma from \`@/lib/prisma\` (\`getPrisma()\`); export \`getServerEnv()\` / \`getPublicEnv()\` from \`@/lib/env\`; await \`cookies()\` and async \`params\`/\`searchParams\` in Next 16; keep DB/Prisma queries strictly on the server (never call \`supabase.from()\` in \`'use client'\`); verify auth via \`createClient()\` from \`@/lib/supabase/server\` + \`supabase.auth.getUser()\`.
 - Read tool results to the end. A \`Note:\` line means a UI policy hit (emoji, purple class or gradient) was auto-fixed in the written file — keep the fixed version. A \`Warning:\` line means the file was written but Gate 0.5 will fail until you fix the listed issue.
@@ -213,7 +214,7 @@ datasource db {
   return `You are a Next.js 16 App Router + TypeScript + Tailwind v4 architect.
 Output strict JSON with keys:
   - appName (kebab-case)
-  - summary (1-2 concise sentences describing what the product does for end users — NEVER repeat raw palette names like "midnight-amber", "SVG logo", or internal CSS token names)
+  - summary (1-2 concise sentences describing what the product does for end users — NEVER repeat raw palette names like "midnight-amber", "Nano Banana", "SVG logo", or internal CSS token names)
   - implementationPlan (3-6 concise build steps describing pages, APIs, auth/storage, and schema)
   - featureChecklist (3-8 concise verifiable assertions such as clickable flows, auth/seed behavior, or CRUD operations, e.g. "Product cards on / link to /products/[slug] with working Add to Cart")
   - routes (array starting with '/')
@@ -243,13 +244,21 @@ export const PLANNER_FOLLOW_UP_RULES = `You are planning an incremental change t
 - packages: only packages this change newly needs.
 - Put all new app routes/components strictly under src/ (never root app/ or components/).`;
 
-export function buildAssetsPromptBlock(assets: string[]): string {
+export function buildAssetsPromptBlock(
+  assets: string[],
+  registryEntries: Array<{ title: string; url: string }> = [],
+): string {
+  if (registryEntries.length > 0) {
+    return `\nBrand & Uploaded Assets (also saved in public/assets/image.json as { title, url }):\n${registryEntries
+      .map((e) => `- "${e.title}": ${e.url}`)
+      .join("\n")}\nRender these exact URLs cleanly in the UI and reuse public/assets/image.json entries where appropriate.`;
+  }
   if (assets.length > 0) {
     return `\nUploaded Static Assets already placed in sandbox:\n${assets
       .map((p) => `- ${p} (reference in UI as /${p.replace(/^public\//, "")})`)
       .join("\n")}`;
   }
-  return "\nLogo / Brand Asset: No custom logo uploaded — generate a clean custom SVG brand mark at public/assets/logo.svg matching the selected colour palette and reference it as /assets/logo.svg.";
+  return `\nLogo / Brand Asset: No custom logo uploaded — call \`generateImage\` (title: "brand logo", placement: "static", filename: "logo.png", aspectRatio: "1:1") matching the selected colour palette, and render its returned \`url\` (\`/assets/logo.png\`) in your header/brand component. NEVER hand-write \`public/assets/logo.svg\`.`;
 }
 
 const CODER_ROLE =
@@ -290,7 +299,8 @@ ${buildToolRules(versions)}`;
   return `${stable}
 
 ${modeRules}${checklistBlock}
-UI Copy vs. Build Instructions: <user_prompt>, design tokens, and AppSpec metadata are build instructions for YOU — NEVER echo meta-descriptions (such as "A minimal landing page...", "custom SVG logo", palette names like "midnight-amber", "light/dark theme", or "pre-configured CSS tokens") into visible headings, subtitles, or body copy on the website. Write natural, product-appropriate end-user copy instead.
+UI Copy vs. Build Instructions: <user_prompt>, design tokens, and AppSpec metadata are build instructions for YOU — NEVER echo meta-descriptions (such as "A minimal landing page...", "Nano Banana", "SVG logo", "public/assets/image.json", palette names like "midnight-amber", "light/dark theme", or "pre-configured CSS tokens") into visible headings, subtitles, or body copy on the website. Write natural, product-appropriate end-user copy instead.
+Images & Seeded Media: Call \`generateImage\` with \`placement: "static"\` for static UI branding/hero images (\`public/assets/\`) and \`placement: "storage"\` for dynamic/DB-backed images (uploads to user Supabase Storage and writes \`{ title, url }\` into \`public/assets/image.json\`) before seeding database records so UI and seeders use verified URLs.
 You have at most ${params.maxToolCallsPerPhase} model steps in this phase; plan efficiently. When you finish, reply with two or three sentences describing what you changed.
 
 ${params.designSummary}

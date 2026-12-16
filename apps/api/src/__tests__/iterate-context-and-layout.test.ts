@@ -109,7 +109,7 @@ export default function HomePage() {
 
       override async generateJSON<T>(): Promise<{
         data: T;
-        provider: "nvidia";
+        provider: "gemini-cli";
         model: string;
         totalTokens: number;
       }> {
@@ -122,7 +122,7 @@ export default function HomePage() {
             dbTables: [],
             packages: [],
           } as T,
-          provider: "nvidia",
+          provider: "gemini-cli",
           model: "mock",
           totalTokens: 10,
         };
@@ -132,7 +132,7 @@ export default function HomePage() {
         this.step += 1;
         if (this.step === 1) {
           return {
-            provider: "nvidia",
+            provider: "gemini-cli",
             model: "mock",
             message: {
               role: "assistant",
@@ -154,7 +154,7 @@ export default function HomePage() {
           };
         }
         return {
-          provider: "nvidia",
+          provider: "gemini-cli",
           model: "mock",
           message: { role: "assistant", content: "Done." },
         };
@@ -188,7 +188,7 @@ export default function HomePage() {
         messages: ChatMessage[];
       }): Promise<{
         data: T;
-        provider: "nvidia";
+        provider: "gemini-cli";
         model: string;
         totalTokens: number;
       }> {
@@ -206,7 +206,7 @@ export default function HomePage() {
             packages: [],
             implementationPlan: ["Modify src/app/api/products/route.ts and src/app/page.tsx"],
           } as T,
-          provider: "nvidia",
+          provider: "gemini-cli",
           model: "mock-planner",
           totalTokens: 20,
         };
@@ -219,7 +219,7 @@ export default function HomePage() {
         this.callIdx += 1;
         if (this.callIdx === 1) {
           return {
-            provider: "nvidia",
+            provider: "gemini-cli",
             model: "mock-coder",
             message: {
               role: "assistant",
@@ -258,7 +258,7 @@ export async function GET() {
         }
         if (this.callIdx === 2) {
           return {
-            provider: "nvidia",
+            provider: "gemini-cli",
             model: "mock-coder",
             message: { role: "assistant", content: "Initial build complete." },
           };
@@ -266,7 +266,7 @@ export async function GET() {
         if (this.callIdx === 3) {
           this.coderUserPrompts.push(params.messages[1]?.content ?? "");
           return {
-            provider: "nvidia",
+            provider: "gemini-cli",
             model: "mock-coder",
             message: {
               role: "assistant",
@@ -290,7 +290,7 @@ export async function GET() {
           };
         }
         return {
-          provider: "nvidia",
+          provider: "gemini-cli",
           model: "mock-coder",
           message: { role: "assistant", content: "Updated pricing API." },
         };

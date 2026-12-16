@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { Hono } from "hono";
-import { MultiModelRouter, type ChatMessage, type RouterCompletionResult, type StreamTokenChunk } from "../harness/router";
+import { setGeminiCliRunnerForTests } from "../harness/gemini-cli";
+import { MultiModelRouter, resetRouterStateForTests, type ChatMessage, type RouterCompletionResult, type StreamTokenChunk } from "../harness/router";
 import { formatConversationMemoryBlock, HarnessRunner, type ConversationTurn, type StreamChunkEvent } from "../harness/state-machine";
 import {
   clearMemoryTracesForRun,
@@ -96,7 +97,7 @@ describe("Phase 4: Token Streaming, Conversation Memory, Diff/Rollback & Observa
         kind: "LLM_CALL",
         name: "planner:generateJSON",
         phase: "PLAN",
-        provider: "nvidia",
+        provider: "gemini-cli",
         model: "mock-model",
         promptTokens: 100,
         completionTokens: 50,
@@ -160,23 +161,28 @@ describe("Phase 4: Token Streaming, Conversation Memory, Diff/Rollback & Observa
     expect(JSON.parse(received[0]!)).toEqual({ hello: "world" });
   });
 
-  test("MultiModelRouter streams SSE content, tool_calls, and token usage", async () => {
-    const prevKey = process.env.GROQ_API_KEY;
-    const oldFetch = globalThis.fetch;
-    process.env.GROQ_API_KEY = "gsk_test_mock_key";
+  test("MultiModelRouter streams gemini-cli content, tool_calls, and token usage", async () => {
+    const prevCli = process.env.USE_GEMINI_CLI;
+    process.env.USE_GEMINI_CLI = "1";
+    resetRouterStateForTests();
 
-    const ssePayload = [
-      'data: {"choices":[{"delta":{"content":"Thinking..."}}]}\n\n',
-      'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"writeFile","arguments":"{\\"path\\":\\""}}]}}]}\n\n',
-      'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"src/app/page.tsx\\"}"}}]}}],"usage":{"prompt_tokens":20,"completion_tokens":15,"total_tokens":35}}\n\n',
-      "data: [DONE]\n\n",
-    ].join("");
-
-    globalThis.fetch = (async () =>
-      new Response(ssePayload, {
-        status: 200,
-        headers: { "Content-Type": "text/event-stream" },
-      })) as unknown as typeof fetch;
+    setGeminiCliRunnerForTests(async () => ({
+      exitCode: 0,
+      stderr: "",
+      stdout: JSON.stringify({
+        event: "result",
+        result: {
+          status: "SUCCESS",
+          response: JSON.stringify({
+            content: "Thinking...",
+            tool_calls: [
+              { id: "call_1", name: "writeFile", arguments: { path: "src/app/page.tsx" } },
+            ],
+          }),
+          usage: { input_tokens: 20, output_tokens: 15, total_tokens: 35 },
+        },
+      }),
+    }));
 
     try {
       const router = new MultiModelRouter();
@@ -184,9 +190,16 @@ describe("Phase 4: Token Streaming, Conversation Memory, Diff/Rollback & Observa
       const res = await router.chatCompletion({
         role: "triage",
         messages: [{ role: "user", content: "hi" }],
+        tools: [
+          {
+            type: "function",
+            function: { name: "writeFile", description: "Write file", parameters: { type: "object" } },
+          },
+        ],
         onToken: (c) => chunks.push(c),
       });
 
+      expect(res.provider).toBe("gemini-cli");
       expect(res.message.content).toBe("Thinking...");
       expect(res.message.tool_calls?.[0]?.function.name).toBe("writeFile");
       expect(res.message.tool_calls?.[0]?.function.arguments).toBe('{"path":"src/app/page.tsx"}');
@@ -194,9 +207,10 @@ describe("Phase 4: Token Streaming, Conversation Memory, Diff/Rollback & Observa
       expect(chunks.some((c) => c.channel === "content" && c.delta === "Thinking...")).toBe(true);
       expect(chunks.some((c) => c.channel === "tool_args")).toBe(true);
     } finally {
-      globalThis.fetch = oldFetch;
-      if (prevKey === undefined) delete process.env.GROQ_API_KEY;
-      else process.env.GROQ_API_KEY = prevKey;
+      setGeminiCliRunnerForTests(null);
+      if (prevCli === undefined) delete process.env.USE_GEMINI_CLI;
+      else process.env.USE_GEMINI_CLI = prevCli;
+      resetRouterStateForTests();
     }
   });
 
@@ -230,7 +244,7 @@ describe("Phase 4: Token Streaming, Conversation Memory, Diff/Rollback & Observa
         onToken?: (c: StreamTokenChunk) => void;
       }): Promise<{
         data: T;
-        provider: "nvidia";
+        provider: "gemini-cli";
         model: string;
         promptTokens: number;
         completionTokens: number;
@@ -251,7 +265,7 @@ describe("Phase 4: Token Streaming, Conversation Memory, Diff/Rollback & Observa
             packages: [],
             implementationPlan: ["Update home page"],
           } as T,
-          provider: "nvidia",
+          provider: "gemini-cli",
           model: "mock-planner",
           promptTokens: 50,
           completionTokens: 25,
@@ -268,7 +282,7 @@ describe("Phase 4: Token Streaming, Conversation Memory, Diff/Rollback & Observa
         params.onToken?.({ channel: "content", delta: "Writing home page" });
         if (this.callCount % 2 === 1) {
           return {
-            provider: "nvidia",
+            provider: "gemini-cli",
             model: "mock-coder",
             usage: { promptTokens: 40, completionTokens: 30, totalTokens: 70 },
             message: {
@@ -292,7 +306,7 @@ describe("Phase 4: Token Streaming, Conversation Memory, Diff/Rollback & Observa
           };
         }
         return {
-          provider: "nvidia",
+          provider: "gemini-cli",
           model: "mock-coder",
           usage: { promptTokens: 20, completionTokens: 10, totalTokens: 30 },
           message: { role: "assistant", content: "Done." },

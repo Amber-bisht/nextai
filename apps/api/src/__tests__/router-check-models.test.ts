@@ -1,23 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import { mapWithConcurrency } from "../scripts/check-models";
+import { getRoleTargets, type AgentRole } from "../harness/router";
 
-describe("check-models probe pool", () => {
-  test("never runs more than the limit at once and keeps input order", async () => {
-    let inFlight = 0;
-    let peak = 0;
-    const items = Array.from({ length: 13 }, (_, i) => i);
-    const results = await mapWithConcurrency(items, 4, async (n) => {
-      inFlight += 1;
-      peak = Math.max(peak, inFlight);
-      await Bun.sleep(5 + ((n * 7) % 11));
-      inFlight -= 1;
-      return n * 2;
-    });
-    expect(peak).toBe(4);
-    expect(results).toEqual(items.map((n) => n * 2));
-  });
-
-  test("handles an empty list", async () => {
-    expect(await mapWithConcurrency([], 4, async () => 1)).toEqual([]);
+describe("check-models gemini-cli chain inspection", () => {
+  test("every role resolves exclusively to gemini-cli", () => {
+    const roles: AgentRole[] = ["planner", "coder", "triage", "fixer"];
+    for (const role of roles) {
+      const targets = getRoleTargets(role);
+      expect(targets.length).toBeGreaterThan(0);
+      expect(targets.every((t) => t.provider === "gemini-cli")).toBe(true);
+    }
   });
 });

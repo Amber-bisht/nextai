@@ -1,14 +1,15 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { setGeminiCliRunnerForTests } from "../harness/gemini-cli";
 import { MultiModelRouter, resetRouterStateForTests, type StreamTokenChunk } from "../harness/router";
 
-// Mirrors the router expectations in phase4-observability-diff-memory.test.ts and
-// sessions-inspector.test.ts (owned by other agents) so router changes are checked
-// against them without running those suites. Like those tests, no reset is called
-// between env changes: keys must be picked up when env values change.
-
-const KEYS = ["BEDROCK_API_KEY", "NVIDIA_API_KEY", "AWS_BEARER_TOKEN_BEDROCK", "BEDROCK_BASE_URL", "USE_GEMINI_CLI"] as const;
+const KEYS = [
+  "USE_GEMINI_CLI",
+  "GEMINI_CLI_MODEL",
+  "GEMINI_CLI_TRIAGE_MODEL",
+  "MODEL_TRIAGE",
+  "MODEL_TRIAGE_CHAIN",
+] as const;
 let saved: Record<string, string | undefined> = {};
-const realFetch = globalThis.fetch;
 
 beforeEach(() => {
   saved = {};
@@ -17,10 +18,12 @@ beforeEach(() => {
     delete process.env[k];
   }
   process.env.USE_GEMINI_CLI = "0";
+  setGeminiCliRunnerForTests(null);
+  resetRouterStateForTests();
 });
 
 afterEach(() => {
-  globalThis.fetch = realFetch;
+  setGeminiCliRunnerForTests(null);
   for (const k of KEYS) {
     if (saved[k] === undefined) delete process.env[k];
     else process.env[k] = saved[k];
@@ -28,24 +31,40 @@ afterEach(() => {
   resetRouterStateForTests();
 });
 
-describe("router compatibility with existing suites", () => {
-  test("streams SSE content, tool_calls, and token usage", async () => {
-    process.env.BEDROCK_API_KEY = "bdr_test_mock_key";
-    const ssePayload = [
-      'data: {"choices":[{"delta":{"content":"Thinking..."}}]}\n\n',
-      'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"writeFile","arguments":"{\\"path\\":\\""}}]}}]}\n\n',
-      'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"src/app/page.tsx\\"}"}}]}}],"usage":{"prompt_tokens":20,"completion_tokens":15,"total_tokens":35}}\n\n',
-      "data: [DONE]\n\n",
-    ].join("");
-    globalThis.fetch = (async () =>
-      new Response(ssePayload, { status: 200, headers: { "Content-Type": "text/event-stream" } })) as unknown as typeof fetch;
+describe("router compatibility with existing suites (gemini-cli only)", () => {
+  test("streams content, tool_calls, and token usage", async () => {
+    process.env.USE_GEMINI_CLI = "1";
+    setGeminiCliRunnerForTests(async () => ({
+      exitCode: 0,
+      stderr: "",
+      stdout: JSON.stringify({
+        event: "result",
+        result: {
+          status: "SUCCESS",
+          response: JSON.stringify({
+            content: "Thinking...",
+            tool_calls: [
+              { id: "call_1", name: "writeFile", arguments: { path: "src/app/page.tsx" } },
+            ],
+          }),
+          usage: { input_tokens: 20, output_tokens: 15, total_tokens: 35 },
+        },
+      }),
+    }));
 
     const chunks: StreamTokenChunk[] = [];
     const res = await new MultiModelRouter().chatCompletion({
       role: "triage",
       messages: [{ role: "user", content: "hi" }],
+      tools: [
+        {
+          type: "function",
+          function: { name: "writeFile", description: "Write file", parameters: { type: "object" } },
+        },
+      ],
       onToken: (c) => chunks.push(c),
     });
+    expect(res.provider).toBe("gemini-cli");
     expect(res.message.content).toBe("Thinking...");
     expect(res.message.tool_calls?.[0]?.id).toBe("call_1");
     expect(res.message.tool_calls?.[0]?.function.name).toBe("writeFile");
@@ -55,50 +74,55 @@ describe("router compatibility with existing suites", () => {
     expect(chunks.some((c) => c.channel === "tool_args")).toBe(true);
   });
 
-  test("captures HTTP 429 fallback attempt chain", async () => {
-    process.env.BEDROCK_API_KEY = "bdr_fake_test_key_12345";
-    process.env.NVIDIA_API_KEY = "nvapi-fake-test-key-67890";
+  test("captures fallback attempt chain across gemini-cli models", async () => {
+    process.env.USE_GEMINI_CLI = "1";
+    process.env.MODEL_TRIAGE_CHAIN = "gemini-4-hydrogen-high,gemini-4-hydrogen-medium";
+
     let callNum = 0;
-    globalThis.fetch = (async () => {
+    setGeminiCliRunnerForTests(async () => {
       callNum += 1;
-      if (callNum === 1) return new Response("rate limit exceeded", { status: 429 });
-      return new Response(
-        JSON.stringify({
-          choices: [{ message: { role: "assistant", content: '{"questions":[]}' } }],
-          usage: { prompt_tokens: 120, completion_tokens: 15, total_tokens: 135 },
+      if (callNum === 1) return { exitCode: 1, stdout: "", stderr: "429 rate limit exceeded" };
+      return {
+        exitCode: 0,
+        stderr: "",
+        stdout: JSON.stringify({
+          event: "result",
+          result: {
+            status: "SUCCESS",
+            response: '{"questions":[]}',
+            usage: { input_tokens: 120, output_tokens: 15, total_tokens: 135 },
+          },
         }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      );
-    }) as unknown as typeof fetch;
+      };
+    });
 
     const res = await new MultiModelRouter().chatCompletion({
       role: "triage",
       messages: [{ role: "user", content: "Check telemetry fallback" }],
     });
-    expect(res.provider).toBe("nvidia");
+    expect(res.provider).toBe("gemini-cli");
+    expect(res.model).toBe("gemini-4-hydrogen-medium");
     expect(res.usage?.totalTokens).toBe(135);
     expect(res.durationMs).toBeGreaterThanOrEqual(0);
     expect(res.attempts?.length).toBe(2);
-    expect(res.attempts?.[0]?.provider).toBe("bedrock");
-    expect(res.attempts?.[0]?.keyIndex).toBe(1);
-    expect(res.attempts?.[0]?.status).toBe("HTTP_ERROR");
-    expect(res.attempts?.[0]?.httpStatus).toBe(429);
-    expect(res.attempts?.[1]?.provider).toBe("nvidia");
+    expect(res.attempts?.[0]?.model).toBe("gemini-4-hydrogen-high");
+    expect(res.attempts?.[0]?.status).toBe("NETWORK_ERROR");
+    expect(res.attempts?.[1]?.model).toBe("gemini-4-hydrogen-medium");
     expect(res.attempts?.[1]?.status).toBe("OK");
   });
 
-  test("a key added after an earlier call with no key is picked up without a reset", async () => {
-    globalThis.fetch = (async () =>
-      new Response(JSON.stringify({ choices: [{ message: { role: "assistant", content: "ok" } }] }), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      })) as unknown as typeof fetch;
+  test("enabling USE_GEMINI_CLI after an initial disabled error works without reset", async () => {
+    setGeminiCliRunnerForTests(async () => ({
+      exitCode: 0,
+      stderr: "",
+      stdout: JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "ok" } }),
+    }));
     const router = new MultiModelRouter();
     await expect(router.chatCompletion({ role: "triage", messages: [{ role: "user", content: "x" }] })).rejects.toThrow(
-      /No API key configured/,
+      /not available or disabled/,
     );
-    process.env.BEDROCK_API_KEY = "bdr_late";
+    process.env.USE_GEMINI_CLI = "1";
     const res = await router.chatCompletion({ role: "triage", messages: [{ role: "user", content: "x" }] });
-    expect(res.provider).toBe("bedrock");
+    expect(res.provider).toBe("gemini-cli");
   });
 });

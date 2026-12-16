@@ -342,6 +342,56 @@ export async function ensureSupabaseStorageBucket(
   throw new Error(`Supabase Storage bucket "${safeBucket}" failed (${res.status}): ${body.slice(0, 200)}`);
 }
 
+/**
+ * Ensures `bucketName` exists as a public Supabase Storage bucket, uploads binary
+ * bytes to `objectPath`, and returns the permanent public object URL.
+ */
+export async function uploadSupabaseStorageObject(params: {
+  supabaseUrl: string;
+  serviceRoleKey: string;
+  bucketName: string;
+  objectPath: string;
+  data: Buffer;
+  contentType: string;
+}): Promise<string> {
+  const baseUrl = params.supabaseUrl.trim().replace(/\/+$/, "");
+  const safeBucket = params.bucketName.trim().toLowerCase().replace(/[^a-z0-9._-]/g, "-");
+  if (!baseUrl || !params.serviceRoleKey || !safeBucket) {
+    throw new Error("Supabase URL, service role key, and bucket name are required for Storage upload.");
+  }
+
+  await ensureSupabaseStorageBucket(baseUrl, params.serviceRoleKey, safeBucket, true);
+
+  const normalizedSegments = params.objectPath
+    .replace(/\\/g, "/")
+    .replace(/^\/+/, "")
+    .split("/")
+    .filter((s) => s && s !== "." && s !== "..");
+  if (normalizedSegments.length === 0) {
+    throw new Error("Invalid Supabase Storage object path.");
+  }
+  const encodedPath = normalizedSegments.map((s) => encodeURIComponent(s)).join("/");
+
+  const res = await fetch(`${baseUrl}/storage/v1/object/${safeBucket}/${encodedPath}`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${params.serviceRoleKey}`,
+      apikey: params.serviceRoleKey,
+      "Content-Type": params.contentType,
+      "x-upsert": "true",
+    },
+    body: new Uint8Array(params.data),
+    signal: AbortSignal.timeout(30_000),
+  });
+
+  if (!res.ok) {
+    const errBody = await res.text().catch(() => "");
+    throw new Error(`Supabase Storage upload failed (${res.status}): ${errBody.slice(0, 240)}`);
+  }
+
+  return `${baseUrl}/storage/v1/object/public/${safeBucket}/${normalizedSegments.join("/")}`;
+}
+
 export interface SupabaseOAuthTokens {
   supabaseToken?: string;
   supabaseRefreshToken?: string;

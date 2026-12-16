@@ -118,11 +118,10 @@ export function resolveGeminiCliBinary(): string | null {
 }
 
 /**
- * Local dev uses Antigravity CLI (`agy`) when installed (or forced with USE_GEMINI_CLI=1).
- * Never enabled in production, in automated tests unless opted-in, or when USE_GEMINI_CLI=0.
+ * Uses Antigravity CLI (`agy`) when installed (or opted-in via USE_GEMINI_CLI=1 / test runner).
+ * Disabled in automated tests unless opted-in or mocked, or when USE_GEMINI_CLI=0.
  */
 export function isGeminiCliEnabled(): boolean {
-  if (process.env.NODE_ENV === "production") return false;
   const override = process.env.USE_GEMINI_CLI?.trim().toLowerCase();
   if (override === "0" || override === "false" || override === "off") return false;
   if (override === "1" || override === "true" || override === "on") return true;
@@ -724,6 +723,7 @@ async function runViaCustomTestRunner(
   let promptTokens = 0;
   let completionTokens = 0;
   let totalTokens = 0;
+  let cacheReadTokens: number | undefined;
   let rawModel: string | undefined;
 
   const lines = stdout
@@ -763,8 +763,10 @@ async function runViaCustomTestRunner(
           const usage = resultObj.usage as Record<string, unknown> | undefined;
           if (usage && typeof usage === "object") {
             promptTokens = Number(usage.input_tokens ?? usage.prompt_tokens ?? 0) || 0;
-            completionTokens = Number(usage.output_tokens ?? usage.completion_tokens ?? 0) || 0;
+            completionTokens = Number(usage.output_tokens ?? usage?.completion_tokens ?? 0) || 0;
             totalTokens = Number(usage.total_tokens ?? 0) || promptTokens + completionTokens;
+            const cached = Number(usage.cache_read_tokens ?? 0) || 0;
+            if (cached > 0) cacheReadTokens = cached;
           }
         }
       } catch (err) {
@@ -789,7 +791,14 @@ async function runViaCustomTestRunner(
     }
   }
 
-  return { responseText, promptTokens, completionTokens, totalTokens, rawModel };
+  return {
+    responseText,
+    promptTokens,
+    completionTokens,
+    totalTokens,
+    ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+    rawModel,
+  };
 }
 
 function normalizeParsedToolCalls(
@@ -907,9 +916,12 @@ export async function runGeminiCliAttempt(
         if (normalized.toolCalls.length === 0 && CWD_CONFUSION_RE.test(normalized.content)) {
           throw new Error("agy refused due to isolated temp cwd confusion");
         }
-        // If custom test runner buffered everything, fire onToken once here; live stream already emitted deltas.
-        if (customRunnerForTests && normalized.content && params.onToken) {
-          params.onToken(normalized.content, "content");
+        // If custom test runner buffered everything, emit deltas once here; live stream already emitted deltas.
+        if (customRunnerForTests && params.onToken) {
+          if (normalized.content) params.onToken(normalized.content, "content");
+          for (const tc of normalized.toolCalls) {
+            params.onToken(`${tc.function.name}(${tc.function.arguments}`, "tool_args");
+          }
         }
         return {
           content: normalized.content,

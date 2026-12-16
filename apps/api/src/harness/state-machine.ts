@@ -81,7 +81,11 @@ import {
   readSandboxDependencies,
   touchesRuntimeSurface,
 } from "./turn-helpers";
-import { installValidatedPackage } from "./tools";
+import {
+  installValidatedPackage,
+  syncUploadedAssetsToSandboxAndStorage,
+  type ToolExecutionContext,
+} from "./tools";
 import { PRISMA_MARKER_PATH, verifySandbox } from "./verifier";
 
 export {
@@ -113,6 +117,20 @@ export type {
   UploadedAsset,
 } from "./run-types";
 export { compactLoopHistory } from "./tool-loop";
+
+function buildToolContext(
+  env: Record<string, string>,
+  spec?: AppSpec,
+  assets?: string[],
+): ToolExecutionContext {
+  const url = env.NEXT_PUBLIC_SUPABASE_URL?.trim();
+  const serviceRoleKey = env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+  return {
+    ...(url && serviceRoleKey ? { supabase: { url, serviceRoleKey } } : {}),
+    defaultBucket: spec?.storageBuckets?.[0] || "app-assets",
+    uploadedAssetPaths: new Set((assets ?? []).filter((p) => p.startsWith("public/assets/"))),
+  };
+}
 export { mergeAppSpec } from "./turn-helpers";
 export { formatConversationMemoryBlock };
 
@@ -866,12 +884,18 @@ export class HarnessRunner {
         attributes: { provider: this.sandboxProvider.name },
       });
 
-      for (const asset of params.assets ?? []) {
-        await sandbox.writeFileBuffer(
-          `public/assets/${sanitizeAssetFilename(asset.filename)}`,
-          Buffer.from(asset.base64, "base64"),
-        );
-      }
+      const uploadedRegistryEntries =
+        (params.assets ?? []).length > 0
+          ? await syncUploadedAssetsToSandboxAndStorage({
+              sandbox,
+              assets: params.assets!,
+              runId: state.id,
+              env: effectiveEnv,
+              onUploaded: (cleanName) =>
+                emit("BOOT_SANDBOX", `Uploaded custom asset "${cleanName}" to Supabase Storage.`),
+              onWarning: (msg) => emit("BOOT_SANDBOX", msg),
+            })
+          : [];
 
       const provisioned = await this.provisionWorkspace({
         sandbox,
@@ -926,6 +950,8 @@ export class HarnessRunner {
         ...(appSpec.prismaSchema ? { prismaSchema: "[see prisma/schema.prisma in workspace context]" } : {}),
         ...(appSpec.sqlMigration ? { sqlMigration: "[already provisioned to supabase/migrations]" } : {}),
       };
+      const toolContext = buildToolContext(effectiveEnv, appSpec, state.assets);
+      const runtimeAssetsBlock = buildAssetsPromptBlock(state.assets, uploadedRegistryEntries);
       const genRes = await runToolLoop({
         router: this.router,
         telemetry: this.telemetry,
@@ -943,6 +969,7 @@ export class HarnessRunner {
         mutation: "require",
         signal: params.signal,
         uiPolicy,
+        toolContext,
         onStreamChunk: params.onStreamChunk,
         onTool: (name, path) => emit("GENERATE_CODE", path ? `Tool: ${name} ${path}` : `Tool: ${name}`),
         verifyBeforeFinish: async () => {
@@ -968,7 +995,7 @@ export class HarnessRunner {
           },
           {
             role: "user",
-            content: `<user_prompt>\n${cleanPrompt}\n</user_prompt>${answersBlock}${assetsBlock}${formatConversationMemoryBlock(state.conversationTurns)}${pkgWarningBlock}\n\nAppSpec:\n${JSON.stringify(compactSpec, null, 2)}\n\nExisting Files:\n${fileTree}${preloadSection}`,
+            content: `<user_prompt>\n${cleanPrompt}\n</user_prompt>${answersBlock}${runtimeAssetsBlock}${formatConversationMemoryBlock(state.conversationTurns)}${pkgWarningBlock}\n\nAppSpec:\n${JSON.stringify(compactSpec, null, 2)}\n\nExisting Files:\n${fileTree}${preloadSection}`,
           },
         ],
       });
@@ -1002,6 +1029,7 @@ export class HarnessRunner {
           destructiveSqlAllowed(activeSandbox, state.confirmDestructive, bootHash, lastCheckpoint(state)),
         signal: params.signal,
         uiPolicy,
+        toolContext,
         onStreamChunk: params.onStreamChunk,
         onImprovement: async (checkpoint) => {
           snapshotTaken = (await this.snapshot(state, activeSandbox, checkpoint)) || snapshotTaken;
@@ -1567,6 +1595,7 @@ export class HarnessRunner {
     const context = await turn.codebaseContext();
 
     const changed = new Set<string>();
+    const editToolContext = buildToolContext(turn.runtimeEnv ?? {}, spec, state.assets);
     const loop = await runToolLoop({
       router: this.router,
       telemetry: this.telemetry,
@@ -1584,6 +1613,7 @@ export class HarnessRunner {
       mutation: "require",
       signal: turn.signal,
       uiPolicy,
+      toolContext: editToolContext,
       onStreamChunk: turn.onStreamChunk,
       onTool: (name, path) => tracker.emit("GENERATE_CODE", path ? `Tool: ${name} ${path}` : `Tool: ${name}`),
       verifyBeforeFinish: async () => {
@@ -1650,6 +1680,7 @@ export class HarnessRunner {
         destructiveSqlAllowed(sandbox, state.confirmDestructive, turn.baseCheckpoint, lastCheckpoint(state)),
       signal: turn.signal,
       uiPolicy,
+      toolContext: editToolContext,
       onStreamChunk: turn.onStreamChunk,
       skipRuntime: () => !touchesRuntimeSurface([...changed]),
       onFilesChanged: (paths) => {
@@ -1872,6 +1903,7 @@ export class HarnessRunner {
       ...(activeSpec.prismaSchema ? { prismaSchema: "[see prisma/schema.prisma in codebase_context]" } : {}),
       ...(activeSpec.sqlMigration ? { sqlMigration: "[already provisioned to supabase/migrations]" } : {}),
     };
+    const featureToolContext = buildToolContext(turn.runtimeEnv ?? {}, activeSpec, state.assets);
     const provisionedChanges =
       provisioned.schemaChanged || Boolean(provisioned.migration && !provisioned.migration.duplicate);
     const loop = await runToolLoop({
@@ -1891,6 +1923,7 @@ export class HarnessRunner {
       mutation: provisionedChanges ? "nudge" : "require",
       signal: turn.signal,
       uiPolicy,
+      toolContext: featureToolContext,
       onStreamChunk: turn.onStreamChunk,
       onTool: (name, path) => emit("GENERATE_CODE", path ? `Tool: ${name} ${path}` : `Tool: ${name}`),
       verifyBeforeFinish: async () => {
@@ -1940,6 +1973,7 @@ export class HarnessRunner {
         destructiveSqlAllowed(sandbox, state.confirmDestructive, turn.baseCheckpoint, lastCheckpoint(state)),
       signal: turn.signal,
       uiPolicy,
+      toolContext: featureToolContext,
       onStreamChunk: turn.onStreamChunk,
     });
 

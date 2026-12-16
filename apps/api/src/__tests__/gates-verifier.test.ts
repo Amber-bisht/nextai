@@ -66,7 +66,7 @@ describe("Gate 1 tooling (EF1)", () => {
     expect(res.passed).toBe(true);
     const argvs = calls.exec.map((c) => c.argv.join(" "));
     expect(argvs).toEqual([
-      "./node_modules/.bin/tsc --noEmit --pretty false",
+      "./node_modules/.bin/tsc --noEmit --incremental --tsBuildInfoFile node_modules/.cache/nextai/tsconfig.tsbuildinfo --pretty false",
       "./node_modules/.bin/next build",
     ]);
     expect(calls.exec[1]!.env).toEqual({ NEXTAI_SKIP_BUILD_TYPECHECK: "1" });
@@ -102,7 +102,7 @@ describe("Gate 1 tooling (EF1)", () => {
     expect(calls.exec.map((c) => c.argv.slice(1).join(" "))).toEqual([
       "validate",
       "generate",
-      "--noEmit --pretty false",
+      "--noEmit --incremental --tsBuildInfoFile node_modules/.cache/nextai/tsconfig.tsbuildinfo --pretty false",
       "build",
     ]);
     expect(files.get(PRISMA_MARKER_PATH)).toMatch(/^[0-9a-f]{64}$/);
@@ -110,7 +110,10 @@ describe("Gate 1 tooling (EF1)", () => {
     calls.exec.length = 0;
     const second = await verifySandbox(sandbox, ["/"], { skipRuntime: true });
     expect(second.passed).toBe(true);
-    expect(calls.exec.map((c) => c.argv.slice(1).join(" "))).toEqual(["--noEmit --pretty false", "build"]);
+    expect(calls.exec.map((c) => c.argv.slice(1).join(" "))).toEqual([
+      "--noEmit --incremental --tsBuildInfoFile node_modules/.cache/nextai/tsconfig.tsbuildinfo --pretty false",
+      "build",
+    ]);
 
     // Schema change -> regenerate
     calls.exec.length = 0;
@@ -248,7 +251,19 @@ describe("Gate 0.5 and batch reads", () => {
 describe("Gate 2 (EF2)", () => {
   test("local gate checks every route and API route and collects all failures", async () => {
     stops = 0;
-    const { sandbox } = makeFakeSandbox({ files: baseFiles(), startServer });
+    const { sandbox } = makeFakeSandbox({
+      files: baseFiles({
+        "src/app/missing/page.tsx": PAGE,
+        "src/app/empty/page.tsx": PAGE,
+        "src/app/dead/page.tsx": PAGE,
+        "src/app/redirect/page.tsx": PAGE,
+        "src/app/items/[id]/page.tsx": PAGE,
+        "src/app/api/products/route.ts": "export async function GET() { return Response.json([]); }\n",
+        "src/app/api/broken/route.ts": "export async function GET() { return Response.json({}); }\n",
+        "src/app/api/gone/route.ts": "export async function GET() { return Response.json({}); }\n",
+      }),
+      startServer,
+    });
     const res = await verifySandbox(sandbox, ["/", "/missing", "/empty", "/dead", "/redirect", "/items/[id]"], {
       apiRoutes: ["/api/products", "/api/broken", "/api/gone"],
     });
@@ -266,7 +281,13 @@ describe("Gate 2 (EF2)", () => {
 
   test("local gate passes and stops the server", async () => {
     stops = 0;
-    const { sandbox } = makeFakeSandbox({ files: baseFiles(), startServer });
+    const { sandbox } = makeFakeSandbox({
+      files: baseFiles({
+        "src/app/redirect/page.tsx": PAGE,
+        "src/app/api/products/route.ts": "export async function GET() { return Response.json([]); }\n",
+      }),
+      startServer,
+    });
     const res = await verifySandbox(sandbox, ["/", "/redirect"], { apiRoutes: ["/api/products"] });
     expect(res.passed).toBe(true);
     expect(res.logs).toContain("2 route(s) verified");
@@ -276,7 +297,7 @@ describe("Gate 2 (EF2)", () => {
   test("skipRuntime runs Gate 0.5 + Gate 1 only", async () => {
     let started = false;
     const { sandbox } = makeFakeSandbox({
-      files: baseFiles(),
+      files: baseFiles({ "src/app/missing/page.tsx": PAGE }),
       startServer: async () => {
         started = true;
         return startServer();
@@ -289,7 +310,10 @@ describe("Gate 2 (EF2)", () => {
 
   test("remote gate passes through failures from verifyRuntime", async () => {
     const { sandbox } = makeFakeSandbox({
-      files: baseFiles(),
+      files: baseFiles({
+        "src/app/a/page.tsx": PAGE,
+        "src/app/api/x/route.ts": "export async function GET() { return Response.json({}); }\n",
+      }),
       verifyRuntime: async () => ({
         passed: false,
         logs: "Playwright Gate 2 failed on /a: HTTP 404\nAPI route /api/x returned HTTP 500",

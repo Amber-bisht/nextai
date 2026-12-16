@@ -11,6 +11,7 @@ import type { MultiModelRouter } from "./router";
 import type { AppSpec, HarnessConfig, RunPhase, RunState } from "./run-types";
 import type { RunTelemetry, StreamCallback } from "./telemetry";
 import { runToolLoop } from "./tool-loop";
+import type { ToolExecutionContext } from "./tools";
 import { verifySandbox, type VerificationResult } from "./verifier";
 
 /** The repair budget ran out; the workspace was left at `bestCheckpoint`. */
@@ -49,6 +50,7 @@ export interface RepairLoopParams {
   allowDestructiveSql?: boolean | (() => Promise<boolean>);
   signal?: AbortSignal;
   uiPolicy?: UiGuardPolicy;
+  toolContext?: ToolExecutionContext;
   onStreamChunk?: StreamCallback;
   /** Evaluated before every gate run; true = Gate 0.5 + Gate 1 only. */
   skipRuntime?: () => boolean;
@@ -302,6 +304,7 @@ export async function runVerifyAndRepairLoop(p: RepairLoopParams): Promise<Repai
       escalate,
       signal: p.signal,
       uiPolicy: p.uiPolicy,
+      toolContext: p.toolContext,
       onStreamChunk: p.onStreamChunk,
       onTool: (name, path) => emit("REPAIR", path ? `Repair tool: ${name} ${path}` : `Repair tool: ${name}`),
       messages: [

@@ -14,6 +14,7 @@ import {
 } from "../harness/guardrails";
 import { DesignPreferencesSchema, type DesignPreferences } from "../harness/preflight";
 import { MultiModelRouter } from "../harness/router";
+import { syncUploadedAssetsToSandboxAndStorage } from "../harness/tools";
 import {
   AppSpecSchema,
   appendRunEvent,
@@ -1708,11 +1709,15 @@ runsRoute.post("/:id/resume", async (c) => {
 
     const assetPaths = new Set(entry.state.assets);
     for (const a of sanitizedAssets) {
-      const targetPath = `public/assets/${a.filename}`;
-      assetPaths.add(targetPath);
-      if (entry.sandbox) {
-        await entry.sandbox.writeFileBuffer(targetPath, Buffer.from(a.base64, "base64"));
-      }
+      assetPaths.add(`public/assets/${a.filename}`);
+    }
+    if (entry.sandbox) {
+      await syncUploadedAssetsToSandboxAndStorage({
+        sandbox: entry.sandbox,
+        assets: sanitizedAssets,
+        runId: entry.state.id,
+        env: mergedEnv,
+      });
     }
     entry.state.assets = Array.from(assetPaths);
   }

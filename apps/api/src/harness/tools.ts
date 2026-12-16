@@ -1,16 +1,135 @@
-import { posix } from "node:path";
+import { basename, posix } from "node:path";
 import { z } from "zod";
 import type { SandboxInstance } from "../infra/sandbox";
+import { uploadSupabaseStorageObject } from "../infra/supabase";
+import { generateImageBuffer, mimeTypeForAssetPath } from "./image-gen";
 import {
   assertSafePackage,
   autoFixUiPolicy,
   normalizePrismaSchema,
+  sanitizeAssetFilename,
   scanAntiLegacyAndSecrets,
   validateSourceWriteLayout,
   type GuardViolation,
   type UiGuardPolicy,
 } from "./guardrails";
 import type { ToolDefinition } from "./router";
+import type { UploadedAsset } from "./run-types";
+
+export interface ImageRegistryEntry {
+  title: string;
+  url: string;
+}
+
+export interface ToolExecutionContext {
+  supabase?: { url: string; serviceRoleKey: string };
+  defaultBucket?: string;
+  uploadedAssetPaths?: Set<string>;
+}
+
+const IMAGE_REGISTRY_PATH = "public/assets/image.json";
+const RASTER_EXT_RE = /\.(png|jpe?g|webp)$/i;
+
+/**
+ * Upserts `{ title, url }` into `public/assets/image.json` inside the sandbox
+ * so components, seeders, and follow-up turns reuse verified static & Supabase Storage URLs.
+ */
+export async function upsertImageRegistryEntry(
+  sandbox: SandboxInstance,
+  entry: ImageRegistryEntry,
+): Promise<ImageRegistryEntry[]> {
+  let list: ImageRegistryEntry[] = [];
+  try {
+    const raw = await sandbox.readFile(IMAGE_REGISTRY_PATH);
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      list = parsed.filter(
+        (item): item is ImageRegistryEntry =>
+          Boolean(item) &&
+          typeof item === "object" &&
+          typeof (item as ImageRegistryEntry).title === "string" &&
+          typeof (item as ImageRegistryEntry).url === "string",
+      );
+    }
+  } catch {
+    list = [];
+  }
+
+  const key = entry.title.trim().toLowerCase();
+  const idx = list.findIndex((item) => item.title.trim().toLowerCase() === key);
+  const cleanEntry = { title: entry.title.trim(), url: entry.url.trim() };
+  if (idx >= 0) {
+    list[idx] = cleanEntry;
+  } else {
+    list.push(cleanEntry);
+  }
+  await sandbox.writeFile(IMAGE_REGISTRY_PATH, `${JSON.stringify(list, null, 2)}\n`);
+  return list;
+}
+
+/**
+ * Places uploaded user assets into `public/assets/`, uploads them to the `brand-assets`
+ * Supabase Storage bucket when credentials exist, and records `{ title, url }` in `public/assets/image.json`.
+ */
+export async function syncUploadedAssetsToSandboxAndStorage(params: {
+  sandbox: SandboxInstance;
+  assets: UploadedAsset[];
+  runId: string;
+  env: Record<string, string>;
+  onWarning?: (msg: string) => void;
+  onUploaded?: (filename: string, url: string) => void;
+}): Promise<ImageRegistryEntry[]> {
+  const entries: ImageRegistryEntry[] = [];
+  const supaUrl = params.env.NEXT_PUBLIC_SUPABASE_URL?.trim();
+  const supaServiceKey = params.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+
+  for (const [idx, asset] of params.assets.entries()) {
+    const cleanName = sanitizeAssetFilename(asset.filename);
+    const relPath = `public/assets/${cleanName}`;
+    const buf = Buffer.from(asset.base64, "base64");
+    await params.sandbox.writeFileBuffer(relPath, buf);
+
+    const title =
+      idx === 0 && /^logo\./i.test(cleanName)
+        ? "brand logo"
+        : cleanName.replace(/\.[^.]+$/, "").replace(/[-_]+/g, " ");
+    let url = `/assets/${cleanName}`;
+    if (supaUrl && supaServiceKey) {
+      try {
+        url = await uploadSupabaseStorageObject({
+          supabaseUrl: supaUrl,
+          serviceRoleKey: supaServiceKey,
+          bucketName: "brand-assets",
+          objectPath: `${params.runId}/${cleanName}`,
+          data: buf,
+          contentType: mimeTypeForAssetPath(cleanName),
+        });
+        params.onUploaded?.(cleanName, url);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        params.onWarning?.(`Supabase asset upload warning for "${cleanName}": ${msg}. Using ${url}.`);
+      }
+    }
+    entries.push({ title, url });
+    await upsertImageRegistryEntry(params.sandbox, { title, url });
+  }
+  return entries;
+}
+
+function sanitizeGeneratedFilename(raw: string, actualExt: "png" | "jpg" | "webp"): string {
+  const base = basename(raw.replace(/\\/g, "/")).replace(/[^A-Za-z0-9._-]/g, "_");
+  if (!base || base === "." || base === ".." || base.startsWith(".")) {
+    throw new Error(`Invalid image filename "${raw}".`);
+  }
+  if (/\.svg$/i.test(base)) {
+    throw new Error(`generateImage outputs raster assets (.png/.jpg/.webp), not SVG ("${base}").`);
+  }
+  if (!RASTER_EXT_RE.test(base)) {
+    throw new Error(`Unsupported image extension "${base}". Expected .png, .jpg, .jpeg, or .webp.`);
+  }
+  const stem = base.replace(RASTER_EXT_RE, "");
+  return `${stem}.${actualExt}`;
+}
 
 export interface PackageInstallOutcome {
   ok: boolean;
@@ -99,10 +218,23 @@ async function prepareGuardedWrite(
   content: string,
   uiPolicy: UiGuardPolicy | undefined,
   verb: "writing" | "patching",
+  toolContext?: ToolExecutionContext,
 ): Promise<PreparedWrite> {
   const layout = validateSourceWriteLayout(relPath);
   if (layout.length > 0) {
     return { ok: false, error: `Error: Guardrail blocked ${verb} ${relPath}:\n${formatViolations(layout)}` };
+  }
+
+  const normLower = relPath.toLowerCase();
+  if (
+    normLower.startsWith("public/assets/") &&
+    normLower.endsWith(".svg") &&
+    !toolContext?.uploadedAssetPaths?.has(relPath)
+  ) {
+    return {
+      ok: false,
+      error: `Error: Do not hand-write SVG assets under public/assets/ (${relPath}). Call \`generateImage\` to create a Nano Banana PNG/JPG/WEBP asset instead.`,
+    };
   }
 
   const fixed = autoFixUiPolicy(relPath, content, uiPolicy);
@@ -588,6 +720,46 @@ export const CODING_TOOLS: ToolDefinition[] = [
   {
     type: "function",
     function: {
+      name: "generateImage",
+      description:
+        "Generate a custom raster image (logo, hero visual, product photo, avatar, illustration) via Nano Banana and register { title, url } in public/assets/image.json. Use placement='static' for branding/static sections (saves under public/assets/<filename>, URL '/assets/<filename>'); use placement='storage' for dynamic/DB-backed images like product items or sample catalog rows (uploads to Supabase Storage and returns the public HTTPS URL).",
+      parameters: {
+        type: "object",
+        required: ["title", "placement", "filename", "prompt"],
+        properties: {
+          title: {
+            type: "string",
+            description: "Human-readable name recorded in public/assets/image.json (e.g. 'brand logo', 'classic linen shirt')",
+          },
+          placement: {
+            type: "string",
+            enum: ["static", "storage"],
+            description: "'static' saves in public/assets/ for static UI; 'storage' uploads to user Supabase Storage for DB-backed items",
+          },
+          filename: {
+            type: "string",
+            description: "Target filename ending in .png, .jpg, .jpeg, or .webp (e.g. 'logo.png', 'linen-shirt.png')",
+          },
+          prompt: {
+            type: "string",
+            description: "Detailed visual prompt including style, subject, background, and matching hex palette colors",
+          },
+          bucket: {
+            type: "string",
+            description: "Optional Supabase Storage bucket when placement='storage' (defaults to 'app-assets')",
+          },
+          aspectRatio: {
+            type: "string",
+            enum: ["1:1", "16:9", "4:3", "3:2", "9:16"],
+            description: "Optional image aspect ratio (default '1:1' for logos/products, '16:9' for heroes)",
+          },
+        },
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
       name: "installPackage",
       description: "Install an extra npm package (pinned core packages like next/react are locked).",
       parameters: {
@@ -658,12 +830,22 @@ const InstallPackageArgsSchema = z.object({
   packageName: z.string().min(1),
 });
 
+const GenerateImageArgsSchema = z.object({
+  title: z.string().min(1).max(120),
+  placement: z.enum(["static", "storage"]),
+  filename: z.string().min(3).max(120),
+  prompt: z.string().min(4).max(2000),
+  bucket: z.string().min(1).max(64).optional(),
+  aspectRatio: z.enum(["1:1", "16:9", "4:3", "3:2", "9:16"]).optional(),
+});
+
 export async function executeCodingTool(
   sandbox: SandboxInstance,
   name: string,
   rawArgs: string,
   signal?: AbortSignal,
   uiPolicy?: UiGuardPolicy,
+  toolContext?: ToolExecutionContext,
 ): Promise<string> {
   let rawParsed: unknown;
   try {
@@ -718,7 +900,14 @@ export async function executeCodingTool(
       case "writeFile": {
         const parsed = WriteFileArgsSchema.parse(rawParsed);
         const relPath = normalizeToolPath(parsed.path);
-        const prepared = await prepareGuardedWrite(sandbox, relPath, parsed.content, uiPolicy, "writing");
+        const prepared = await prepareGuardedWrite(
+          sandbox,
+          relPath,
+          parsed.content,
+          uiPolicy,
+          "writing",
+          toolContext,
+        );
         if (!prepared.ok) return prepared.error;
         await sandbox.writeFile(relPath, prepared.content);
         return [`Wrote ${relPath} (${prepared.content.length} chars)`, ...prepared.trailer].join("\n");
@@ -733,7 +922,14 @@ export async function executeCodingTool(
         if (!patched.ok) {
           return `Error: ${patched.error.replace("{path}", relPath)}${edits.length > 1 ? " No edits were applied." : ""}`;
         }
-        const prepared = await prepareGuardedWrite(sandbox, relPath, patched.content, uiPolicy, "patching");
+        const prepared = await prepareGuardedWrite(
+          sandbox,
+          relPath,
+          patched.content,
+          uiPolicy,
+          "patching",
+          toolContext,
+        );
         if (!prepared.ok) return prepared.error;
         await sandbox.writeFile(relPath, prepared.content);
         const fuzzyNote =
@@ -763,6 +959,55 @@ export async function executeCodingTool(
         const parsed = InstallPackageArgsSchema.parse(rawParsed);
         const res = await installValidatedPackage(sandbox, parsed.packageName, signal);
         return res.ok ? res.message : `Error: ${res.message}`;
+      }
+
+      case "generateImage": {
+        const parsed = GenerateImageArgsSchema.parse(rawParsed);
+        if (/\.svg$/i.test(parsed.filename.trim())) {
+          return `Error: generateImage creates raster images (.png/.jpg/.webp), not SVG.`;
+        }
+        const generated = await generateImageBuffer({
+          prompt: parsed.prompt,
+          aspectRatio: parsed.aspectRatio,
+          signal,
+        });
+        const actualFilename = sanitizeGeneratedFilename(parsed.filename, generated.ext);
+
+        let url: string;
+        let usedPlacement: "static" | "storage" = parsed.placement;
+        let note: string | undefined;
+
+        if (parsed.placement === "storage" && toolContext?.supabase) {
+          const bucketName = (parsed.bucket?.trim() || toolContext.defaultBucket || "app-assets")
+            .toLowerCase()
+            .replace(/[^a-z0-9._-]/g, "-");
+          url = await uploadSupabaseStorageObject({
+            supabaseUrl: toolContext.supabase.url,
+            serviceRoleKey: toolContext.supabase.serviceRoleKey,
+            bucketName,
+            objectPath: `generated/${actualFilename}`,
+            data: generated.buffer,
+            contentType: generated.mimeType,
+          });
+        } else {
+          if (parsed.placement === "storage" && !toolContext?.supabase) {
+            usedPlacement = "static";
+            note = "Supabase Storage credentials unavailable (Skip-DB mode); saved as static public asset instead.";
+          }
+          const staticPath = `public/assets/${actualFilename}`;
+          await sandbox.writeFileBuffer(staticPath, generated.buffer);
+          url = `/assets/${actualFilename}`;
+        }
+
+        await upsertImageRegistryEntry(sandbox, { title: parsed.title, url });
+        return JSON.stringify({
+          title: parsed.title.trim(),
+          url,
+          placement: usedPlacement,
+          registry: IMAGE_REGISTRY_PATH,
+          bytes: generated.buffer.byteLength,
+          ...(note ? { note } : {}),
+        });
       }
 
       default:

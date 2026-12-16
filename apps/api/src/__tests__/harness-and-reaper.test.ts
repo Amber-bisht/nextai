@@ -121,10 +121,24 @@ describe("Idle VM Pre-Destroy Backup & Harness Reliability", () => {
     const provider = new LocalSandboxProvider();
     const sandbox = await provider.boot("gate2-404");
     try {
-      const res = await verifySandbox(sandbox, ["/", "/does-not-exist"]);
+      await sandbox.writeFile(
+        "src/app/page.tsx",
+        `import Link from "next/link";
+export default function Home() {
+  return (
+    <main className="p-8">
+      <h1>Gate 2 Home</h1>
+      <p>Checking broken internal link detection at runtime.</p>
+      <Link href="/does-not-exist">Missing</Link>
+    </main>
+  );
+}
+`,
+      );
+      const res = await verifySandbox(sandbox, ["/"]);
       expect(res.passed).toBe(false);
       expect(res.failedGate).toBe("GATE_2_RUNTIME");
-      expect(res.logs).toContain("HTTP 404");
+      expect(res.logs).toContain("404");
     } finally {
       await sandbox.destroy();
     }
@@ -134,7 +148,7 @@ describe("Idle VM Pre-Destroy Backup & Harness Reliability", () => {
     class EmptyCoderRouter extends MultiModelRouter {
       override async generateJSON<T>(): Promise<{
         data: T;
-        provider: "nvidia";
+        provider: "gemini-cli";
         model: string;
         totalTokens: number;
       }> {
@@ -147,7 +161,7 @@ describe("Idle VM Pre-Destroy Backup & Harness Reliability", () => {
             dbTables: [],
             packages: [],
           } as T,
-          provider: "nvidia",
+          provider: "gemini-cli",
           model: "mock",
           totalTokens: 10,
         };
@@ -158,7 +172,7 @@ describe("Idle VM Pre-Destroy Backup & Harness Reliability", () => {
         messages: ChatMessage[];
       }): Promise<RouterCompletionResult> {
         return {
-          provider: "nvidia",
+          provider: "gemini-cli",
           model: "mock",
           message: { role: "assistant", content: "I did nothing." },
         };

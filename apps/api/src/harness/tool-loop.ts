@@ -13,11 +13,11 @@ import type {
 } from "./router";
 import type { RunPhase, RunState } from "./run-types";
 import type { RunTelemetry, StreamCallback } from "./telemetry";
-import { CODING_TOOLS, executeCodingTool } from "./tools";
+import { CODING_TOOLS, executeCodingTool, type ToolExecutionContext } from "./tools";
 
 /** Tools that never change the workspace; consecutive calls of one step run in parallel. */
 export const READ_ONLY_TOOL_NAMES = new Set(["listFiles", "listDocs", "grep", "readFile"]);
-const MUTATING_TOOL_NAMES = new Set(["writeFile", "applyPatch", "deleteFile"]);
+const MUTATING_TOOL_NAMES = new Set(["writeFile", "applyPatch", "deleteFile", "generateImage"]);
 const WRITE_TOOL_NAMES = new Set(["writeFile", "applyPatch"]);
 
 export const READ_ONLY_TOOLS: ToolDefinition[] = CODING_TOOLS.filter((t) =>
@@ -150,8 +150,13 @@ function parsesAsJson(raw: string): boolean {
 
 function pathFromArgs(raw: string): string | undefined {
   try {
-    const parsed = JSON.parse(raw) as { path?: unknown };
-    return typeof parsed.path === "string" ? parsed.path.replace(/^\.\//, "") : undefined;
+    const parsed = JSON.parse(raw) as { path?: unknown; filename?: unknown; placement?: unknown };
+    if (typeof parsed.path === "string") return parsed.path.replace(/^\.\//, "");
+    if (typeof parsed.filename === "string") {
+      const clean = parsed.filename.replace(/\\/g, "/").split("/").pop();
+      if (clean) return parsed.placement === "storage" ? `storage:${clean}` : `public/assets/${clean}`;
+    }
+    return undefined;
   } catch {
     return undefined;
   }
@@ -186,6 +191,7 @@ export interface ToolLoopParams {
   escalate?: boolean;
   signal?: AbortSignal;
   uiPolicy?: UiGuardPolicy;
+  toolContext?: ToolExecutionContext;
   onTool?: (name: string, path?: string) => void;
   onStreamChunk?: StreamCallback;
   /** Optional fast static check run once before `coder` concludes so type/route errors are fixed inside the warm loop. */
@@ -496,7 +502,7 @@ async function executeStepCalls(
     const toolTargetPath = pathFromArgs(rawArgs);
     p.onTool?.(name, toolTargetPath);
     const startMs = Date.now();
-    const output = await executeCodingTool(p.sandbox, name, rawArgs, p.signal, p.uiPolicy);
+    const output = await executeCodingTool(p.sandbox, name, rawArgs, p.signal, p.uiPolicy, p.toolContext);
     const failed = /^error:/i.test(output);
     if (!failed) {
       if (name === "readFile" && safety.allowWriteTools) {
@@ -507,11 +513,23 @@ async function executeStepCalls(
       }
       if (MUTATING_TOOL_NAMES.has(name)) {
         markMutated();
-        const path = pathFromArgs(rawArgs);
-        if (path) {
-          changedPaths.add(path);
-          for (const [k, v] of safety.fullReadMessageIds) {
-            if (v.path === path) safety.fullReadMessageIds.delete(k);
+        if (name === "generateImage") {
+          changedPaths.add("public/assets/image.json");
+          try {
+            const parsedOut = JSON.parse(output) as { placement?: string; url?: string };
+            if (parsedOut.placement === "static" && typeof parsedOut.url === "string" && parsedOut.url.startsWith("/assets/")) {
+              changedPaths.add(`public${parsedOut.url}`);
+            }
+          } catch {
+            // ignore non-JSON fallback
+          }
+        } else {
+          const path = pathFromArgs(rawArgs);
+          if (path) {
+            changedPaths.add(path);
+            for (const [k, v] of safety.fullReadMessageIds) {
+              if (v.path === path) safety.fullReadMessageIds.delete(k);
+            }
           }
         }
       } else if (name === "installPackage") {

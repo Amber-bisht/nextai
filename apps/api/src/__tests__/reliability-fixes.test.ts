@@ -156,7 +156,7 @@ describe("Reliability & Lifecycle Regression Fixes", () => {
 
       override async generateJSON<T>(params: {
         role: "planner" | "coder" | "triage" | "fixer";
-      }): Promise<{ data: T; provider: "nvidia"; model: string; totalTokens: number }> {
+      }): Promise<{ data: T; provider: "gemini-cli"; model: string; totalTokens: number }> {
         if (params.role === "planner") {
           return {
             data: {
@@ -171,7 +171,7 @@ describe("Reliability & Lifecycle Regression Fixes", () => {
               packages: [],
               implementationPlan: ["Write home page"],
             } as T,
-            provider: "nvidia",
+            provider: "gemini-cli",
             model: "mock-planner",
             totalTokens: 20,
           };
@@ -183,7 +183,7 @@ describe("Reliability & Lifecycle Regression Fixes", () => {
             targetFiles: ["src/app/page.tsx"],
             minimalFixHint: "Fix page.tsx",
           } as T,
-          provider: "nvidia",
+          provider: "gemini-cli",
           model: "mock-triage",
           totalTokens: 10,
         };
@@ -197,7 +197,7 @@ describe("Reliability & Lifecycle Regression Fixes", () => {
           if (this.coderCalls === 1) {
             // Attempt 0 will fail Gate 0.5 with 1 violation (no-next-router)
             return {
-              provider: "nvidia",
+              provider: "gemini-cli",
               model: "mock-coder",
               message: {
                 role: "assistant",
@@ -220,7 +220,7 @@ describe("Reliability & Lifecycle Regression Fixes", () => {
             };
           }
           return {
-            provider: "nvidia",
+            provider: "gemini-cli",
             model: "mock-coder",
             message: { role: "assistant", content: "Done." },
           };
@@ -231,7 +231,7 @@ describe("Reliability & Lifecycle Regression Fixes", () => {
         this.fixerCalls += 1;
         if (this.fixerCalls === 1) {
           return {
-            provider: "nvidia",
+            provider: "gemini-cli",
             model: "mock-fixer",
             message: {
               role: "assistant",
@@ -255,14 +255,14 @@ describe("Reliability & Lifecycle Regression Fixes", () => {
         }
         if (this.fixerCalls === 2) {
           return {
-            provider: "nvidia",
+            provider: "gemini-cli",
             model: "mock-fixer",
             message: { role: "assistant", content: "Patched 1" },
           };
         }
         if (this.fixerCalls === 3) {
           return {
-            provider: "nvidia",
+            provider: "gemini-cli",
             model: "mock-fixer",
             message: {
               role: "assistant",
@@ -285,7 +285,7 @@ describe("Reliability & Lifecycle Regression Fixes", () => {
           };
         }
         return {
-          provider: "nvidia",
+          provider: "gemini-cli",
           model: "mock-fixer",
           message: { role: "assistant", content: "Fixed cleanly." },
         };
@@ -329,7 +329,7 @@ describe("Reliability & Lifecycle Regression Fixes", () => {
     class PlanEnvMockRouter extends MultiModelRouter {
       override async generateJSON<T>(params: {
         role: "planner" | "coder" | "triage" | "fixer";
-      }): Promise<{ data: T; provider: "nvidia"; model: string; totalTokens: number }> {
+      }): Promise<{ data: T; provider: "gemini-cli"; model: string; totalTokens: number }> {
         if (params.role === "planner") {
           return {
             data: {
@@ -365,14 +365,14 @@ describe("Reliability & Lifecycle Regression Fixes", () => {
               packages: [],
               implementationPlan: ["Build webhook handler"],
             } as T,
-            provider: "nvidia",
+            provider: "gemini-cli",
             model: "mock-planner",
             totalTokens: 20,
           };
         }
         return {
           data: { status: "CLEAR", summary: "ok", questions: [] } as T,
-          provider: "nvidia",
+          provider: "gemini-cli",
           model: "mock-triage",
           totalTokens: 5,
         };

@@ -16,7 +16,7 @@ function countingRouter() {
       prompts.push(params.messages[1]!.content);
       return {
         data: { rootCauseSummary: "Hydration mismatch", targetFiles: ["src/app/page.tsx"], minimalFixHint: "check" },
-        provider: "nvidia",
+        provider: "gemini-cli",
         model: "m",
         totalTokens: 10,
         promptTokens: 8,

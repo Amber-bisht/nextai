@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { Hono } from "hono";
 import { redactTelemetryText, truncateBoundedText } from "../harness/guardrails";
-import { MultiModelRouter, type RouterAttemptRecord, type RouterCompletionResult } from "../harness/router";
+import { setGeminiCliRunnerForTests } from "../harness/gemini-cli";
+import { MultiModelRouter, resetRouterStateForTests, type RouterAttemptRecord, type RouterCompletionResult } from "../harness/router";
 import { HarnessRunner } from "../harness/state-machine";
 import { clearMemoryTracesForRun, listTraceSpans, stripHeavyTracePayloads } from "../infra/observability";
 import { LocalSandboxProvider } from "../infra/sandbox";
@@ -37,30 +38,32 @@ describe("Session Inspector (/api/sessions & telemetry capture)", () => {
     expect(bounded.text).toContain("truncated 6 chars");
   });
 
-  test("MultiModelRouter captures HTTP 429 fallback attempt chain and TTFT latency", async () => {
-    const prevBedrock = process.env.BEDROCK_API_KEY;
-    const prevNvidia = process.env.NVIDIA_API_KEY;
+  test("MultiModelRouter captures gemini-cli fallback attempt chain and TTFT latency", async () => {
+    const prevChain = process.env.MODEL_TRIAGE_CHAIN;
     const prevGeminiCli = process.env.USE_GEMINI_CLI;
-    const prevFetch = globalThis.fetch;
-
-    process.env.USE_GEMINI_CLI = "0";
-    process.env.BEDROCK_API_KEY = "bdr_fake_test_key_12345";
-    process.env.NVIDIA_API_KEY = "nvapi-fake-test-key-67890";
+    process.env.USE_GEMINI_CLI = "1";
+    process.env.MODEL_TRIAGE_CHAIN = "gemini-4-hydrogen-high,gemini-4-hydrogen-medium";
+    resetRouterStateForTests();
 
     let callNum = 0;
-    globalThis.fetch = (async () => {
+    setGeminiCliRunnerForTests(async () => {
       callNum += 1;
       if (callNum === 1) {
-        return new Response("rate limit exceeded", { status: 429 });
+        return { exitCode: 1, stdout: "", stderr: "429 rate limit exceeded" };
       }
-      return new Response(
-        JSON.stringify({
-          choices: [{ message: { role: "assistant", content: '{"questions":[]}' } }],
-          usage: { prompt_tokens: 120, completion_tokens: 15, total_tokens: 135 },
+      return {
+        exitCode: 0,
+        stderr: "",
+        stdout: JSON.stringify({
+          event: "result",
+          result: {
+            status: "SUCCESS",
+            response: '{"questions":[]}',
+            usage: { input_tokens: 120, output_tokens: 15, total_tokens: 135 },
+          },
         }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      );
-    }) as unknown as typeof fetch;
+      };
+    });
 
     try {
       const router = new MultiModelRouter();
@@ -69,23 +72,23 @@ describe("Session Inspector (/api/sessions & telemetry capture)", () => {
         messages: [{ role: "user", content: "Check telemetry fallback" }],
       });
 
-      expect(res.provider).toBe("nvidia");
+      expect(res.provider).toBe("gemini-cli");
+      expect(res.model).toBe("gemini-4-hydrogen-medium");
       expect(res.usage?.totalTokens).toBe(135);
       expect(res.durationMs).toBeGreaterThanOrEqual(0);
       expect(res.attempts?.length).toBe(2);
-      expect(res.attempts?.[0]?.provider).toBe("bedrock");
-      expect(res.attempts?.[0]?.status).toBe("HTTP_ERROR");
-      expect(res.attempts?.[0]?.httpStatus).toBe(429);
-      expect(res.attempts?.[1]?.provider).toBe("nvidia");
+      expect(res.attempts?.[0]?.provider).toBe("gemini-cli");
+      expect(res.attempts?.[0]?.model).toBe("gemini-4-hydrogen-high");
+      expect(res.attempts?.[0]?.status).toBe("NETWORK_ERROR");
+      expect(res.attempts?.[1]?.provider).toBe("gemini-cli");
       expect(res.attempts?.[1]?.status).toBe("OK");
     } finally {
-      globalThis.fetch = prevFetch;
-      if (prevBedrock === undefined) delete process.env.BEDROCK_API_KEY;
-      else process.env.BEDROCK_API_KEY = prevBedrock;
-      if (prevNvidia === undefined) delete process.env.NVIDIA_API_KEY;
-      else process.env.NVIDIA_API_KEY = prevNvidia;
+      setGeminiCliRunnerForTests(null);
+      if (prevChain === undefined) delete process.env.MODEL_TRIAGE_CHAIN;
+      else process.env.MODEL_TRIAGE_CHAIN = prevChain;
       if (prevGeminiCli === undefined) delete process.env.USE_GEMINI_CLI;
       else process.env.USE_GEMINI_CLI = prevGeminiCli;
+      resetRouterStateForTests();
     }
   });
 
@@ -104,7 +107,7 @@ describe("Session Inspector (/api/sessions & telemetry capture)", () => {
         role: "planner" | "coder" | "triage" | "fixer";
       }): Promise<{
         data: T;
-        provider: "nvidia";
+        provider: "gemini-cli";
         model: string;
         promptTokens: number;
         completionTokens: number;
@@ -128,7 +131,7 @@ describe("Session Inspector (/api/sessions & telemetry capture)", () => {
         };
         return {
           data: spec as T,
-          provider: "nvidia",
+          provider: "gemini-cli",
           model: "mock-planner-v1",
           promptTokens: 200,
           completionTokens: 80,
@@ -136,7 +139,7 @@ describe("Session Inspector (/api/sessions & telemetry capture)", () => {
           ttftMs: 42,
           attempts: [
             {
-              provider: "bedrock",
+              provider: "gemini-cli",
               model: "mock-fallback-0",
               keyIndex: 1,
               status: "HTTP_ERROR",
@@ -145,7 +148,7 @@ describe("Session Inspector (/api/sessions & telemetry capture)", () => {
               error: "429 too many requests",
             },
             {
-              provider: "nvidia",
+              provider: "gemini-cli",
               model: "mock-planner-v1",
               keyIndex: 1,
               status: "OK",
@@ -162,13 +165,13 @@ describe("Session Inspector (/api/sessions & telemetry capture)", () => {
         this.coderStep += 1;
         if (this.coderStep === 1) {
           return {
-            provider: "nvidia",
+            provider: "gemini-cli",
             model: "mock-coder-v1",
             ttftMs: 31,
             usage: { promptTokens: 400, completionTokens: 120, totalTokens: 520 },
             attempts: [
               {
-                provider: "nvidia",
+                provider: "gemini-cli",
                 model: "mock-coder-v1",
                 keyIndex: 1,
                 status: "OK",
@@ -198,13 +201,13 @@ describe("Session Inspector (/api/sessions & telemetry capture)", () => {
           };
         }
         return {
-          provider: "nvidia",
+          provider: "gemini-cli",
           model: "mock-coder-v1",
           ttftMs: 12,
           usage: { promptTokens: 450, completionTokens: 25, totalTokens: 475 },
           attempts: [
             {
-              provider: "nvidia",
+              provider: "gemini-cli",
               model: "mock-coder-v1",
               keyIndex: 1,
               status: "OK",
@@ -326,8 +329,8 @@ describe("Session Inspector (/api/sessions & telemetry capture)", () => {
         true,
       );
       const listed = listJson.sessions.find((s) => s.id === runId)!;
-      expect(listed.models).toContain("nvidia/mock-planner-v1");
-      expect(listed.models).toContain("nvidia/mock-coder-v1");
+      expect(listed.models).toContain("gemini-cli/mock-planner-v1");
+      expect(listed.models).toContain("gemini-cli/mock-coder-v1");
       expect(listed.llmCalls).toBe(3);
 
       // 3. Full detail inspector returns deduplicated systemPrompts, prompts/responses, tool args, model breakdown, snapshot diffs & files
