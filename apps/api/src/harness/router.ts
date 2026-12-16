@@ -91,6 +91,8 @@ export interface ChatCompletionParams {
   escalate?: boolean;
   jsonSchema?: JsonSchemaFormat;
   signal?: AbortSignal;
+  /** Optional persistent session key reused across turns of a single tool loop (for local CLI). */
+  sessionKey?: string;
   onToken?: (chunk: StreamTokenChunk) => void;
   /** Called before a new attempt starts when an earlier attempt already streamed tokens. */
   onStreamReset?: () => void;
@@ -1109,9 +1111,11 @@ export class MultiModelRouter {
           jsonSchema: params.jsonSchema?.schema,
           responseFormat: params.responseFormatJson ? { type: "json_object" } : undefined,
           timeoutMs: effectiveTimeoutMs,
+          idleTimeoutMs: ctx.idleTimeoutMs,
+          sessionKey: params.sessionKey,
           signal: params.signal,
           onToken: ctx.onToken
-            ? (delta) => ctx.onToken!({ delta, channel: "content" })
+            ? (delta, channel) => ctx.onToken!({ delta, channel })
             : undefined,
         });
         if (!result.content && result.toolCalls.length === 0) {
@@ -1131,6 +1135,7 @@ export class MultiModelRouter {
             },
             finishReason: result.finishReason,
             completionChars,
+            ...(result.ttftMs !== undefined ? { ttftMs: result.ttftMs } : {}),
             usage: {
               promptTokens: result.promptTokens,
               completionTokens: result.completionTokens,

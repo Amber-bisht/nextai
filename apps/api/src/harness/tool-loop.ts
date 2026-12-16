@@ -1,5 +1,6 @@
 import type { UsageKind } from "../infra/credits";
 import type { SandboxInstance } from "../infra/sandbox";
+import { closeGeminiCliSession } from "./gemini-cli";
 import { truncateBoundedText, type UiGuardPolicy } from "./guardrails";
 import type {
   AgentRole,
@@ -259,58 +260,61 @@ export async function runToolLoop(p: ToolLoopParams): Promise<ToolLoopResult> {
       ? "You have not written or modified any files yet. Use `writeFile` to implement the planned pages and API routes before concluding."
       : "You have not changed any file, so the failure above is still there. Fix it now with `applyPatch`, `writeFile` or `deleteFile` (read the target files first if needed).";
 
-  for (let step = 0; step < p.maxSteps; step++) {
-    if (p.signal?.aborted) throw new Error("Run cancelled by user.");
-    if (Date.now() > p.hardDeadlineMs) {
-      throw new Error("Wall-time budget exceeded for this turn.");
-    }
-    if (Date.now() > p.deadlineMs) {
-      hitBudget = true;
-      break;
-    }
-    steps = step + 1;
+  const cliSessionKey = `${p.state.id}:${p.spanPrefix}:${crypto.randomUUID().slice(0, 8)}`;
+  try {
+    for (let step = 0; step < p.maxSteps; step++) {
+      if (p.signal?.aborted) throw new Error("Run cancelled by user.");
+      if (Date.now() > p.hardDeadlineMs) {
+        throw new Error("Wall-time budget exceeded for this turn.");
+      }
+      if (Date.now() > p.deadlineMs) {
+        hitBudget = true;
+        break;
+      }
+      steps = step + 1;
 
-    history = compactLoopHistory(history, p.maxLoopContextChars);
-    // Drop cached read entries whose history tool message was truncated by compaction.
-    if (safety.fullReadMessageIds.size > 0) {
-      const intactIds = new Set<string>();
-      for (const m of history) {
-        if (
-          m.role === "tool" &&
-          m.tool_call_id &&
-          m.content &&
-          !m.content.includes("... [truncated earlier tool output]") &&
-          !m.content.includes("... [truncated tool output]")
-        ) {
-          intactIds.add(m.tool_call_id);
+      history = compactLoopHistory(history, p.maxLoopContextChars);
+      // Drop cached read entries whose history tool message was truncated by compaction.
+      if (safety.fullReadMessageIds.size > 0) {
+        const intactIds = new Set<string>();
+        for (const m of history) {
+          if (
+            m.role === "tool" &&
+            m.tool_call_id &&
+            m.content &&
+            !m.content.includes("... [truncated earlier tool output]") &&
+            !m.content.includes("... [truncated tool output]")
+          ) {
+            intactIds.add(m.tool_call_id);
+          }
+        }
+        for (const [key, entry] of safety.fullReadMessageIds) {
+          if (!intactIds.has(entry.toolCallId)) {
+            safety.fullReadMessageIds.delete(key);
+          }
         }
       }
-      for (const [key, entry] of safety.fullReadMessageIds) {
-        if (!intactIds.has(entry.toolCallId)) {
-          safety.fullReadMessageIds.delete(key);
-        }
-      }
-    }
-    const lastStep = step === p.maxSteps - 1;
-    const offerTools = !(p.forceAnswerOnLastStep && lastStep);
-    const newMessages = history.slice(loggedCount);
-    const messageOffset = loggedCount;
-    loggedCount = history.length;
+      const lastStep = step === p.maxSteps - 1;
+      const offerTools = !(p.forceAnswerOnLastStep && lastStep);
+      const newMessages = history.slice(loggedCount);
+      const messageOffset = loggedCount;
+      loggedCount = history.length;
 
-    const llmStartMs = Date.now();
-    let res: RouterCompletionResult;
-    try {
-      await p.telemetry.assertCreditCap(p.state);
-      res = await p.router.chatCompletion({
-        role: p.role,
-        messages: history,
-        ...(offerTools ? { tools } : {}),
-        signal: p.signal,
-        deadlineMs: p.deadlineMs,
-        ...(p.escalate ? { escalate: true } : {}),
-        ...p.telemetry.streamHandlers(p.state, p.phase, p.role, p.onStreamChunk),
-      });
-    } catch (err) {
+      const llmStartMs = Date.now();
+      let res: RouterCompletionResult;
+      try {
+        await p.telemetry.assertCreditCap(p.state);
+        res = await p.router.chatCompletion({
+          role: p.role,
+          messages: history,
+          ...(offerTools ? { tools } : {}),
+          signal: p.signal,
+          deadlineMs: p.deadlineMs,
+          sessionKey: cliSessionKey,
+          ...(p.escalate ? { escalate: true } : {}),
+          ...p.telemetry.streamHandlers(p.state, p.phase, p.role, p.onStreamChunk),
+        });
+      } catch (err) {
       const failedAttempts = (err as { routerAttempts?: RouterAttemptRecord[] }).routerAttempts;
       p.telemetry.recordSpan(p.state, {
         parentSpanId: p.parentSpanId,
@@ -444,6 +448,9 @@ export async function runToolLoop(p: ToolLoopParams): Promise<ToolLoopResult> {
     );
   }
   return { hitStepCap, hitBudget, mutatedFiles, finalMessage, changedPaths: [...changedPaths], steps };
+  } finally {
+    closeGeminiCliSession(cliSessionKey);
+  }
 }
 
 async function executeStepCalls(
@@ -529,6 +536,23 @@ async function executeStepCalls(
       batch.forEach((c, k) => history.push({ role: "tool", tool_call_id: c.id, content: outputs[k]! }));
       i = j;
       continue;
+    }
+    if (MUTATING_TOOL_NAMES.has(call.function.name)) {
+      const seenPaths = new Set<string>();
+      let j = i;
+      while (j < calls.length && MUTATING_TOOL_NAMES.has(calls[j]!.function.name)) {
+        const targetPath = pathFromArgs(calls[j]!.function.arguments ?? "");
+        if (!targetPath || seenPaths.has(targetPath)) break;
+        seenPaths.add(targetPath);
+        j++;
+      }
+      if (j - i > 1) {
+        const batch = calls.slice(i, j);
+        const outputs = await Promise.all(batch.map((c) => runOne(c)));
+        batch.forEach((c, k) => history.push({ role: "tool", tool_call_id: c.id, content: outputs[k]! }));
+        i = j;
+        continue;
+      }
     }
     const output = await runOne(call);
     history.push({ role: "tool", tool_call_id: call.id, content: output });

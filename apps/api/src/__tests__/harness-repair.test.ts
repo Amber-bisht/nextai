@@ -303,6 +303,71 @@ describe("compactLoopHistory (C9)", () => {
     const step4Msgs = router.chatCalls.filter((c) => c.role === "coder")[3]!.messages;
     expect(step4Msgs[step4Msgs.length - 1]!.content).toContain("Stop inspecting files");
   });
+
+  test("runs fast static verification without invoking slow next build on failed intermediate tsc fixes", async () => {
+    const fake = makeGitFakeSandbox({ files: BASE_FILES, exec: tscByMarker });
+    let fixer = 0;
+    const router = new StubRouter({
+      chat: (params) => {
+        if (params.role === "coder") {
+          return params.messages.length === 2
+            ? reply(null, [toolCall("writeFile", { path: "src/app/page.tsx", content: PAGE_BROKEN })])
+            : reply("Done.");
+        }
+        fixer++;
+        if (fixer === 1) {
+          // Leaves a TS error so fast-static catches it without needing next build.
+          return reply(null, [toolCall("writeFile", { path: "src/app/page.tsx", content: "export const x = BROKEN_2;\n" })]);
+        }
+        if (fixer === 3) {
+          return reply(null, [toolCall("writeFile", { path: "src/app/page.tsx", content: PAGE_OK })]);
+        }
+        return reply("Done.");
+      },
+    });
+    const runner = new HarnessRunner(router, fakeProvider(fake.sandbox), { maxRepairRetries: 3 });
+    const { state } = await runner.run({ runId: "run-fast-static", prompt: "Build", keepServerAlive: false });
+    expect(state.phase).toBe("READY");
+    const nextBuildRuns = fake.calls.exec.filter((a) => a.join(" ").includes("next build")).length;
+    // Initial tsc failed (0 builds), attempt 1 failed fast-static tsc (0 builds), attempt 2 passed tsc & ran 1 final build.
+    expect(nextBuildRuns).toBe(1);
+  });
+
+  test("parallelizes disjoint writeFile calls while preserving nearest-line hints on failed applyPatch", async () => {
+    const { executeCodingTool } = await import("../harness/tools");
+    const fake = makeGitFakeSandbox({
+      files: {
+        ...BASE_FILES,
+        "src/lib/sample.ts": "line1\nline2\nexport   function   greet( name: string ) {\n  return name;\n}\n",
+      },
+      exec: tscByMarker,
+    });
+    const normalizedPatchOut = await executeCodingTool(
+      fake.sandbox,
+      "applyPatch",
+      JSON.stringify({
+        path: "src/lib/sample.ts",
+        edits: [
+          {
+            search: "export function greet( name: string ) {\n  return name;\n}",
+            replace: "export function greet(name: string) {\n  return `Hi ${name}`;\n}",
+          },
+        ],
+      }),
+    );
+    expect(normalizedPatchOut).toContain("Patched src/lib/sample.ts");
+    expect(fake.files.get("src/lib/sample.ts")).toContain("Hi ${name}");
+
+    const failedPatchOut = await executeCodingTool(
+      fake.sandbox,
+      "applyPatch",
+      JSON.stringify({
+        path: "src/lib/sample.ts",
+        edits: [{ search: "export function greet(name: string) {\n  MISSING_LINE();\n}", replace: "x" }],
+      }),
+    );
+    expect(failedPatchOut).toContain("Closest matching anchor is near line 3");
+  });
 });
 
 describe("telemetry, streaming and credit cap", () => {

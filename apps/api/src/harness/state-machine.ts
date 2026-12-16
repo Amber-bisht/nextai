@@ -921,6 +921,11 @@ export class HarnessRunner {
           ? `\n\n<package_install_warnings>\nThe following planned npm packages failed to install and MUST NOT be imported unless you install a valid replacement with \`installPackage\`:\n${provisioned.failedPackages.map((p) => `- ${p}`).join("\n")}\n</package_install_warnings>`
           : "";
 
+      const compactSpec = {
+        ...appSpec,
+        ...(appSpec.prismaSchema ? { prismaSchema: "[see prisma/schema.prisma in workspace context]" } : {}),
+        ...(appSpec.sqlMigration ? { sqlMigration: "[already provisioned to supabase/migrations]" } : {}),
+      };
       const genRes = await runToolLoop({
         router: this.router,
         telemetry: this.telemetry,
@@ -954,7 +959,7 @@ export class HarnessRunner {
           },
           {
             role: "user",
-            content: `<user_prompt>\n${cleanPrompt}\n</user_prompt>${answersBlock}${assetsBlock}${formatConversationMemoryBlock(state.conversationTurns)}${pkgWarningBlock}\n\nAppSpec:\n${JSON.stringify(appSpec, null, 2)}\n\nExisting Files:\n${fileTree}${preloadSection}`,
+            content: `<user_prompt>\n${cleanPrompt}\n</user_prompt>${answersBlock}${assetsBlock}${formatConversationMemoryBlock(state.conversationTurns)}${pkgWarningBlock}\n\nAppSpec:\n${JSON.stringify(compactSpec, null, 2)}\n\nExisting Files:\n${fileTree}${preloadSection}`,
           },
         ],
       });
@@ -1844,6 +1849,13 @@ export class HarnessRunner {
         ? `\n\n<package_install_warnings>\nThese planned packages failed to install and must NOT be imported unless fixed via \`installPackage\`:\n${provisioned.failedPackages.map((p) => `- ${p}`).join("\n")}\n</package_install_warnings>`
         : "";
     const context = await turn.codebaseContext();
+    const compactActiveSpec = {
+      ...activeSpec,
+      ...(activeSpec.prismaSchema ? { prismaSchema: "[see prisma/schema.prisma in codebase_context]" } : {}),
+      ...(activeSpec.sqlMigration ? { sqlMigration: "[already provisioned to supabase/migrations]" } : {}),
+    };
+    const provisionedChanges =
+      provisioned.schemaChanged || Boolean(provisioned.migration && !provisioned.migration.duplicate);
     const loop = await runToolLoop({
       router: this.router,
       telemetry: this.telemetry,
@@ -1858,7 +1870,7 @@ export class HarnessRunner {
       maxLoopContextChars: this.config.maxLoopContextChars,
       deadlineMs: Math.min(Date.now() + this.config.phaseBudgetsMs.generateMs, turn.hardDeadlineMs),
       hardDeadlineMs: turn.hardDeadlineMs,
-      mutation: "none",
+      mutation: provisionedChanges ? "nudge" : "require",
       signal: turn.signal,
       uiPolicy,
       onStreamChunk: turn.onStreamChunk,
@@ -1877,7 +1889,7 @@ export class HarnessRunner {
         },
         {
           role: "user",
-          content: `Follow-up Request: <user_prompt>\n${turn.prompt}\n</user_prompt>${answersBlock}${turn.memoryBlock}${context ? `\n\n${context}` : ""}${pkgWarning}\n\nApproved Updated AppSpec:\n${JSON.stringify(activeSpec, null, 2)}\n\nExisting Files:\n${files.join("\n")}`,
+          content: `Follow-up Request: <user_prompt>\n${turn.prompt}\n</user_prompt>${answersBlock}${turn.memoryBlock}${context ? `\n\n${context}` : ""}${pkgWarning}\n\nApproved Updated AppSpec:\n${JSON.stringify(compactActiveSpec, null, 2)}\n\nExisting Files:\n${files.join("\n")}`,
         },
       ],
     });

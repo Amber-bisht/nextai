@@ -117,12 +117,15 @@ export async function runVerifyAndRepairLoop(p: RepairLoopParams): Promise<Repai
   let best: CheckpointResult | undefined;
   let currentCheckpoint = state.checkpoints[state.checkpoints.length - 1] ?? "";
 
-  const runGateOnce = async (label: string): Promise<VerificationResult> => {
+  const runGateOnce = async (label: string, gateOpts?: { staticOnly?: boolean }): Promise<VerificationResult> => {
     p.checkBudget();
     const skipRuntime = p.skipRuntime?.() ?? false;
+    const staticOnly = Boolean(gateOpts?.staticOnly);
     emit(
       "GATE_CHECK",
-      `Running Gate 0.5 + Gate 1${skipRuntime ? "" : " + Gate 2"} (${label})...`,
+      staticOnly
+        ? `Running fast static check (Gate 0.5 + tsc, ${label})...`
+        : `Running Gate 0.5 + Gate 1${skipRuntime ? "" : " + Gate 2"} (${label})...`,
     );
     const startMs = Date.now();
     const allowDestructiveSql =
@@ -135,6 +138,7 @@ export async function runVerifyAndRepairLoop(p: RepairLoopParams): Promise<Repai
       signal: p.signal,
       uiPolicy: p.uiPolicy,
       ...(skipRuntime ? { skipRuntime: true } : {}),
+      ...(staticOnly ? { staticOnly: true } : {}),
     });
     gateRuns++;
     const credits = res.usedPlaywright
@@ -155,21 +159,22 @@ export async function runVerifyAndRepairLoop(p: RepairLoopParams): Promise<Repai
         usedPlaywright: Boolean(res.usedPlaywright),
         ...(res.infraError ? { infraError: true } : {}),
         ...(skipRuntime ? { skipRuntime: true } : {}),
+        ...(staticOnly ? { staticOnly: true } : {}),
         failureCount: res.failures?.length ?? 0,
       },
     });
     return res;
   };
 
-  const runGate = async (label: string): Promise<VerificationResult> => {
-    let res = await runGateOnce(label);
+  const runGate = async (label: string, gateOpts?: { staticOnly?: boolean }): Promise<VerificationResult> => {
+    let res = await runGateOnce(label, gateOpts);
     if (res.passed || !res.infraError) return res;
     emit(
       "GATE_CHECK",
       `Infrastructure error during ${res.failedGate ?? "the gates"} (not a code error): ${firstLine(res.logs)}. Retrying the gate once.`,
     );
     if (p.signal?.aborted) throw new Error("Run cancelled by user.");
-    res = await runGateOnce(`${label}, infra retry`);
+    res = await runGateOnce(`${label}, infra retry`, gateOpts);
     if (!res.passed && res.infraError) {
       throw new GateInfrastructureError(
         `Infrastructure error during ${res.failedGate ?? "the gates"}, not a code error (failed twice): ${redactConnectionSecrets(firstLine(res.logs))}`,
@@ -222,13 +227,13 @@ export async function runVerifyAndRepairLoop(p: RepairLoopParams): Promise<Repai
       const rank = gateRank(verification);
       const errorCount = compacted.errorCount;
       const isProgress =
-        !best || rank > best.rank || (rank === best.rank && errorCount <= best.errorCount);
+        !best || rank > best.rank || (rank === best.rank && errorCount < best.errorCount);
       if (isProgress) {
         const strictlyBetter =
           best !== undefined && (rank > best.rank || errorCount < best.errorCount);
         best = { checkpoint: currentCheckpoint, verification, compacted, rank, errorCount };
         if (strictlyBetter && p.onImprovement) await p.onImprovement(currentCheckpoint).catch(() => undefined);
-      } else if (best && best.checkpoint && best.checkpoint !== currentCheckpoint) {
+      } else if (best && best.checkpoint && best.checkpoint !== currentCheckpoint && (rank < best.rank || errorCount > best.errorCount)) {
         await rollbackTo(
           best.checkpoint,
           `Regression detected (gate=${compacted.failedGate}, ${errorCount} vs best ${best.errorCount} errors).`,
@@ -261,7 +266,6 @@ export async function runVerifyAndRepairLoop(p: RepairLoopParams): Promise<Repai
     if (repeated) {
       emit("REPAIR", "Identical error hash repeated; asking for a different fix strategy.");
     }
-    previousHash = target.errorHash;
 
     const allFiles = await sandbox.listFiles().catch(() => [] as string[]);
     const targetPaths = Array.from(
@@ -340,11 +344,26 @@ export async function runVerifyAndRepairLoop(p: RepairLoopParams): Promise<Repai
       emit("REPAIR", `Repair attempt ${repairAttempts} changed no files; skipping the gate re-run.`);
       continue;
     }
+    previousHash = target.errorHash;
     p.onFilesChanged?.(loop.changedPaths);
 
     const checkpoint = await sandbox.gitCheckpoint(`chk-repair-${repairAttempts}`);
     state.checkpoints.push(checkpoint);
     currentCheckpoint = checkpoint;
+
+    // Two-tier verification: verify fast static gates (Gate 0.5 + tsc --incremental) before slow next build / Playwright.
+    const wasStaticOnlyFailure =
+      target.failedGate === "GATE_0_GUARD" ||
+      (target.failedGate === "GATE_1_STATIC" && verification.failures?.[0]?.kind !== "build");
+    if (wasStaticOnlyFailure) {
+      const fastRes = await runGate(`attempt ${repairAttempts + 1} fast-static`, { staticOnly: true });
+      if (!fastRes.passed) {
+        verification = fastRes;
+        compacted = undefined;
+        record.outcome = `next result: ${verification.failedGate}`;
+        continue;
+      }
+    }
     verification = await runGate(`attempt ${repairAttempts + 1}`);
     compacted = undefined;
     record.outcome = verification.passed

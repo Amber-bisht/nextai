@@ -806,4 +806,88 @@ describe("local gemini-cli and prod bedrock routing", () => {
     expect(requests[0]?.url).toBe("https://bedrock-mantle.us-west-2.api.aws/v1/chat/completions");
     expect(requests[0]?.auth).toBe("Bearer bedrock_bearer_123");
   });
+
+  test("repairs literal unescaped newlines inside agy tool_calls JSON strings instead of dropping writes", async () => {
+    process.env.USE_GEMINI_CLI = "1";
+    process.env.NODE_ENV = "development";
+
+    const malformedJsonWithNewlines =
+      '{"content":null,"tool_calls":[{"name":"writeFile","arguments":{"path":"src/app/products/[slug]/page.tsx","content":"export default function Page() {\n  return <main>Hello</main>;\n}"}}]}';
+
+    setGeminiCliRunnerForTests(async () => ({
+      exitCode: 0,
+      stderr: "",
+      stdout: JSON.stringify({
+        event: "result",
+        result: {
+          status: "SUCCESS",
+          response: malformedJsonWithNewlines,
+          usage: { input_tokens: 100, output_tokens: 40, total_tokens: 140 },
+        },
+      }),
+    }));
+
+    const res = await new MultiModelRouter().chatCompletion({
+      role: "coder",
+      messages: [{ role: "user", content: "Create /products/[slug]" }],
+      tools: [
+        {
+          type: "function",
+          function: {
+            name: "writeFile",
+            description: "Write file",
+            parameters: { type: "object", properties: { path: { type: "string" } } },
+          },
+        },
+      ],
+    });
+
+    expect(res.provider).toBe("gemini-cli");
+    expect(res.finishReason).toBe("tool_calls");
+    expect(res.message.tool_calls?.length).toBe(1);
+    expect(res.message.tool_calls?.[0]?.function.name).toBe("writeFile");
+    const parsedArgs = JSON.parse(res.message.tool_calls?.[0]?.function.arguments ?? "{}");
+    expect(parsedArgs.path).toBe("src/app/products/[slug]/page.tsx");
+    expect(parsedArgs.content).toContain("return <main>Hello</main>;");
+  });
+
+  test("rejects agy isolated-cwd confusion refusal and malformed tool JSON so fallback runs", async () => {
+    process.env.USE_GEMINI_CLI = "1";
+    process.env.NODE_ENV = "development";
+    process.env.NVIDIA_API_KEY = "nv_a";
+
+    setGeminiCliRunnerForTests(async () => ({
+      exitCode: 0,
+      stderr: "",
+      stdout: JSON.stringify({
+        event: "result",
+        result: {
+          status: "SUCCESS",
+          response:
+            "I cannot apply these changes directly because the active workspace (/tmp/nextai-agy-cli-cwd) is empty and the harness tools are not present.",
+          usage: { input_tokens: 80, output_tokens: 20, total_tokens: 100 },
+        },
+      }),
+    }));
+    stubFetch(() => jsonResponse(completion(null, { tool_calls: [{ id: "nv_1", type: "function", function: { name: "writeFile", arguments: '{"path":"a.ts","content":"x"}' } }] })));
+
+    const res = await new MultiModelRouter().chatCompletion({
+      role: "coder",
+      messages: [{ role: "user", content: "Write a.ts" }],
+      tools: [
+        {
+          type: "function",
+          function: {
+            name: "writeFile",
+            description: "Write file",
+            parameters: { type: "object", properties: { path: { type: "string" } } },
+          },
+        },
+      ],
+    });
+
+    expect(res.provider).toBe("nvidia");
+    expect(res.attempts?.[0]?.provider).toBe("gemini-cli");
+    expect(res.attempts?.[0]?.error).toContain("isolated temp cwd confusion");
+  });
 });

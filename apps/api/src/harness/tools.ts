@@ -202,6 +202,77 @@ function applyWhitespaceTolerantEdit(
   return { content: next.join("\n") };
 }
 
+function normalizeInlineWhitespace(line: string): string {
+  return line.trim().replace(/\s+/g, " ");
+}
+
+function applyNormalizedWhitespaceEdit(
+  content: string,
+  search: string,
+  replace: string,
+): { content: string } | { matches: number } {
+  const searchLines = search.replace(/\r\n/g, "\n").split("\n");
+  const searchEndsWithNewline = searchLines.length > 1 && searchLines[searchLines.length - 1] === "";
+  if (searchEndsWithNewline) searchLines.pop();
+  while (searchLines.length > 0 && searchLines[0]!.trim() === "") searchLines.shift();
+  while (searchLines.length > 0 && searchLines[searchLines.length - 1]!.trim() === "") searchLines.pop();
+  if (searchLines.length === 0) return { matches: 0 };
+
+  const lines = content.split("\n");
+  const wanted = searchLines.map(normalizeInlineWhitespace);
+  const hits: number[] = [];
+  for (let i = 0; i + wanted.length <= lines.length; i++) {
+    let ok = true;
+    for (let j = 0; j < wanted.length; j++) {
+      if (normalizeInlineWhitespace(lines[i + j]!) !== wanted[j]) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) hits.push(i);
+  }
+  if (hits.length !== 1) return { matches: hits.length };
+
+  const start = hits[0]!;
+  const end = start + wanted.length;
+  const firstSearch = searchLines.find((l) => l.trim() !== "") ?? "";
+  const firstFile = lines.slice(start, end).find((l) => l.trim() !== "") ?? "";
+  const searchIndent = leadingWhitespace(firstSearch);
+  const fileIndent = leadingWhitespace(firstFile);
+  let replaceLines = replace.replace(/\r\n/g, "\n").split("\n");
+  if (searchEndsWithNewline && replaceLines.length > 1 && replaceLines[replaceLines.length - 1] === "") {
+    replaceLines.pop();
+  }
+  if (fileIndent !== searchIndent) {
+    if (fileIndent.startsWith(searchIndent)) {
+      const extra = fileIndent.slice(searchIndent.length);
+      replaceLines = replaceLines.map((l) => (l.trim() === "" ? l : `${extra}${l}`));
+    } else if (searchIndent.startsWith(fileIndent)) {
+      const drop = searchIndent.length - fileIndent.length;
+      replaceLines = replaceLines.map((l) =>
+        leadingWhitespace(l).length >= drop ? l.slice(drop) : l.trimStart(),
+      );
+    }
+  }
+  const next = [...lines.slice(0, start), ...(replace === "" ? [] : replaceLines), ...lines.slice(end)];
+  return { content: next.join("\n") };
+}
+
+function findNearestAnchorLine(content: string, search: string): number | null {
+  const firstLine = search
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((l) => l.trim())
+    .find((l) => l.length >= 6);
+  if (!firstLine) return null;
+  const probe = firstLine.slice(0, 32);
+  const lines = content.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i]!.includes(probe)) return i + 1;
+  }
+  return null;
+}
+
 function applyEdits(original: string, edits: Array<{ search: string; replace: string }>): EditResult {
   let content = original;
   const fuzzyEdits: number[] = [];
@@ -225,12 +296,28 @@ function applyEdits(original: string, edits: Array<{ search: string; replace: st
       fuzzyEdits.push(i + 1);
       continue;
     }
+    if (tolerant.matches > 1) {
+      return {
+        ok: false,
+        error: `${label}search block matched ${tolerant.matches} locations in {path} (ignoring whitespace). Include more surrounding context so the match is unique.`,
+      };
+    }
+    const normalized = applyNormalizedWhitespaceEdit(content, search, replace);
+    if ("content" in normalized) {
+      content = normalized.content;
+      fuzzyEdits.push(i + 1);
+      continue;
+    }
+    const nearLine = findNearestAnchorLine(content, search);
+    const hint = nearLine
+      ? ` Closest matching anchor is near line ${nearLine}; call readFile({ path, startLine: ${Math.max(1, nearLine - 15)}, endLine: ${nearLine + 35} }) first.`
+      : " Read the file first and copy the exact lines.";
     return {
       ok: false,
       error:
-        tolerant.matches > 1
-          ? `${label}search block matched ${tolerant.matches} locations in {path} (ignoring whitespace). Include more surrounding context so the match is unique.`
-          : `${label}search block not found in {path}. Read the file first and copy the exact lines.`,
+        normalized.matches > 1
+          ? `${label}search block matched ${normalized.matches} locations in {path} (normalized whitespace). Include more surrounding context.`
+          : `${label}search block not found in {path}.${hint}`,
     };
   }
   return { ok: true, content, fuzzyEdits };

@@ -41,9 +41,14 @@ export interface VerifyOptions {
   uiPolicy?: UiGuardPolicy;
   /** Run Gate 0.5 + Gate 1 only. */
   skipRuntime?: boolean;
+  /** Run Gate 0.5 + Prisma + tsc only (skip slow `next build` and runtime checks). */
+  staticOnly?: boolean;
 }
 
 const SCRIPT_SRC_RE = /<script[^>]+src=["']([^"']*\/_next\/static\/[^"']+)["']/gi;
+const INTERNAL_HREF_RE = /<a[^>]+href=["'](\/[^"'#?]*)["']/gi;
+const STATIC_ASSET_EXT_RE = /\.(?:svg|png|jpe?g|webp|gif|ico|css|js|mjs|map|txt|xml|json|woff2?|ttf)$/i;
+const MAX_CRAWLED_LINKS = 12;
 
 /** Survives API restarts; `node_modules/` is git-ignored in the template, so it never shows up in diffs. */
 export const PRISMA_MARKER_PATH = "node_modules/.cache/nextai/prisma-schema.sha256";
@@ -230,7 +235,7 @@ async function checkLocalRuntime(
   previewUrl: string,
   routes: string[],
   apiRoutes: string[],
-): Promise<{ failures: GateFailure[]; lines: string[]; verifiedCount: number }> {
+): Promise<{ failures: GateFailure[]; lines: string[]; verifiedCount: number; usedPlaywright: boolean }> {
   // Checks run concurrently; failures are reported in route order so logs (and the
   // compaction error hash) do not depend on timing.
   const found: Array<{ order: number; failure: GateFailure }> = [];
@@ -243,6 +248,7 @@ async function checkLocalRuntime(
   const apiList = Array.from(new Set(apiRoutes.map(normaliseRoute))).filter(
     (r) => !r.includes("[") && r !== "/api/health",
   );
+  const discoveredLinks = new Map<string, string>(); // link -> first source route
   for (const r of [...pageRoutes, ...apiList]) {
     if (!routeOrder.has(r)) routeOrder.set(r, routeOrder.size);
   }
@@ -280,6 +286,22 @@ async function checkLocalRuntime(
       return false;
     }
 
+    for (const m of html.matchAll(INTERNAL_HREF_RE)) {
+      const href = normaliseRoute(m[1] ?? "/");
+      if (
+        href.startsWith("/_next/") ||
+        href.startsWith("/api/") ||
+        href === "/auth/callback" ||
+        STATIC_ASSET_EXT_RE.test(href) ||
+        pageRoutes.includes(href) ||
+        discoveredLinks.has(href)
+      ) {
+        continue;
+      }
+      discoveredLinks.set(href, route);
+      if (discoveredLinks.size >= MAX_CRAWLED_LINKS) break;
+    }
+
     const chunkUrls = Array.from(html.matchAll(SCRIPT_SRC_RE), (m) => m[1]!);
     for (const chunkPath of chunkUrls.slice(0, 6)) {
       const chunkRes = await fetch(`${previewUrl}${chunkPath}`, {
@@ -297,6 +319,24 @@ async function checkLocalRuntime(
     return true;
   });
 
+  if (discoveredLinks.size > 0) {
+    const crawled = Array.from(discoveredLinks.entries());
+    for (const [link] of crawled) {
+      if (!routeOrder.has(link)) routeOrder.set(link, routeOrder.size);
+    }
+    await mapPool(crawled, ROUTE_CONCURRENCY, async ([link, sourceRoute]) => {
+      const res = await fetch(`${previewUrl}${link}`, {
+        redirect: "manual",
+        signal: AbortSignal.timeout(8_000),
+      }).catch(() => null);
+      if (!res) {
+        fail("timeout", link, `Linked route ${link} (from ${sourceRoute}) did not respond`);
+      } else if (res.status === 404 || res.status >= 500) {
+        fail("route", link, `Broken internal link on ${sourceRoute}: ${link} returned HTTP ${res.status}`);
+      }
+    });
+  }
+
   await mapPool(apiList, ROUTE_CONCURRENCY, async (apiRoute) => {
     const apiRes = await fetch(`${previewUrl}${apiRoute}`, {
       signal: AbortSignal.timeout(5_000),
@@ -306,12 +346,110 @@ async function checkLocalRuntime(
     }
   });
 
+  let usedPlaywright = false;
+  if (
+    found.length === 0 &&
+    process.env.NODE_ENV !== "test" &&
+    process.env.DISABLE_LOCAL_PLAYWRIGHT !== "1"
+  ) {
+    const pwRoutes = Array.from(new Set([...pageRoutes, ...discoveredLinks.keys()])).slice(0, 6);
+    const pwFailures = await runLocalPlaywrightSmoke(previewUrl, pwRoutes);
+    if (pwFailures !== null) {
+      usedPlaywright = true;
+      for (const f of pwFailures) {
+        fail(f.kind, f.route, f.message);
+      }
+    }
+  }
+
   const failures = found.sort((a, b) => a.order - b.order).map((f) => f.failure);
   return {
     failures,
     lines: failures.map((f) => f.message),
-    verifiedCount: verified.filter(Boolean).length,
+    verifiedCount: verified.filter(Boolean).length + (failures.length === 0 ? discoveredLinks.size : 0),
+    usedPlaywright,
   };
+}
+
+async function runLocalPlaywrightSmoke(
+  previewUrl: string,
+  routes: string[],
+): Promise<Array<{ kind: string; route: string; message: string }> | null> {
+  try {
+    const pw = await import("playwright");
+    const browser = await pw.chromium.launch({ headless: true });
+    const failures: Array<{ kind: string; route: string; message: string }> = [];
+    try {
+      const context = await browser.newContext();
+      try {
+        const page = await context.newPage();
+        for (const route of routes) {
+          const pageErrors: string[] = [];
+          const badResponses: string[] = [];
+          const onPageError = (err: Error) => pageErrors.push(err.message);
+          const onConsole = (msg: { type: () => string; text: () => string }) => {
+            if (msg.type() === "error") {
+              const txt = msg.text();
+              if (/hydration|Unhandled|ReferenceError|TypeError|SyntaxError/i.test(txt)) {
+                pageErrors.push(txt.slice(0, 200));
+              }
+            }
+          };
+          const onResponse = (res: { status: () => number; url: () => string }) => {
+            const st = res.status();
+            const url = res.url();
+            if (st >= 500 || (st === 404 && !url.includes("favicon.ico"))) {
+              badResponses.push(`${st} ${url.replace(previewUrl, "")}`);
+            }
+          };
+          page.on("pageerror", onPageError);
+          page.on("console", onConsole);
+          page.on("response", onResponse);
+          try {
+            await page.goto(`${previewUrl}${route}`, { waitUntil: "domcontentloaded", timeout: 12_000 });
+            await page.waitForTimeout(450);
+            const bodyLen = await page.evaluate(() => (document.body?.innerText ?? "").trim().length).catch(() => 0);
+            if (pageErrors.length > 0) {
+              failures.push({
+                kind: "console",
+                route,
+                message: `Console/Hydration error on ${route}: ${pageErrors[0]}`,
+              });
+            } else if (badResponses.length > 0) {
+              failures.push({
+                kind: "route",
+                route,
+                message: `Runtime asset/API error on ${route}: ${badResponses[0]}`,
+              });
+            } else if (bodyLen === 0) {
+              failures.push({
+                kind: "console",
+                route,
+                message: `Blank screen detected on ${route}`,
+              });
+            }
+          } catch (err) {
+            failures.push({
+              kind: "timeout",
+              route,
+              message: `Playwright navigation failed on ${route}: ${errorText(err)}`,
+            });
+          } finally {
+            page.off("pageerror", onPageError);
+            page.off("console", onConsole);
+            page.off("response", onResponse);
+          }
+        }
+      } finally {
+        await context.close().catch(() => undefined);
+      }
+    } finally {
+      await browser.close().catch(() => undefined);
+    }
+    return failures;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -408,10 +546,23 @@ async function runGates(
     if (prismaFailure) return prismaFailure;
   }
 
-  const tscRes = await runTool(sandbox, "GATE_1_STATIC", "tsc", ["--noEmit", "--pretty", "false"], {
-    timeoutMs: 60_000,
-    signal: opts.signal,
-  });
+  const tscRes = await runTool(
+    sandbox,
+    "GATE_1_STATIC",
+    "tsc",
+    [
+      "--noEmit",
+      "--incremental",
+      "--tsBuildInfoFile",
+      "node_modules/.cache/nextai/tsconfig.tsbuildinfo",
+      "--pretty",
+      "false",
+    ],
+    {
+      timeoutMs: 60_000,
+      signal: opts.signal,
+    },
+  );
   if (tscRes.exitCode !== 0) {
     const parsed = parseTscErrors(`${tscRes.stdout}\n${tscRes.stderr}`);
     const failures: GateFailure[] | undefined =
@@ -425,6 +576,15 @@ async function runGates(
           }))
         : undefined;
     return staticFailure(start, "tsc", "tsc --noEmit failed:", tscRes, failures);
+  }
+
+  if (opts.staticOnly) {
+    return {
+      passed: true,
+      logs: "Fast static checks passed (Gate 0.5 + Prisma + tsc).",
+      durationMs: Date.now() - start,
+      usedPlaywright: false,
+    };
   }
 
   // `tsc` already type-checked; the template's next.config.ts skips Next's own check when this is set.
@@ -504,7 +664,7 @@ async function runGates(
     };
   }
   try {
-    const { failures, lines, verifiedCount } = await checkLocalRuntime(
+    const { failures, lines, verifiedCount, usedPlaywright } = await checkLocalRuntime(
       server.previewUrl,
       routes,
       opts.apiRoutes ?? [],
@@ -517,7 +677,7 @@ async function runGates(
         failedGate: "GATE_2_RUNTIME",
         logs: `${header}${lines.join("\n")}`,
         durationMs: Date.now() - start,
-        usedPlaywright: false,
+        usedPlaywright,
         failures,
       };
     }
@@ -525,7 +685,7 @@ async function runGates(
       passed: true,
       logs: `All gates passed (${verifiedCount} route(s) verified, static chunks OK).`,
       durationMs: Date.now() - start,
-      usedPlaywright: false,
+      usedPlaywright,
     };
   } finally {
     await server.stop();
