@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { gateRank } from "../harness/repair-loop";
 import type { ChatMessage } from "../harness/router";
+import { resolveHarnessConfig } from "../harness/run-types";
 import { compactLoopHistory, HarnessRunner } from "../harness/state-machine";
 import {
   BASE_FILES,
@@ -247,6 +248,60 @@ describe("compactLoopHistory (C9)", () => {
     ];
     const out = compactLoopHistory(messages, 2000);
     expect(out[2]!.tool_calls![0]!.function.arguments).toBe(big);
+  });
+
+  test("preserves all tool results in the newest 2 turns when compacting older turns and defaults to 850k loop budget", () => {
+    expect(resolveHarnessConfig().maxLoopContextChars).toBe(850_000);
+    const oldCalls = Array.from({ length: 4 }, (_, k) => toolCall("readFile", JSON.stringify({ path: `old${k}.ts` }), `old_${k}`));
+    const midCalls = Array.from({ length: 2 }, (_, k) => toolCall("readFile", JSON.stringify({ path: `mid${k}.ts` }), `mid_${k}`));
+    const newCalls = Array.from({ length: 8 }, (_, k) => toolCall("readFile", JSON.stringify({ path: `new${k}.ts` }), `new_${k}`));
+    const messages: ChatMessage[] = [
+      { role: "system", content: "sys" },
+      { role: "user", content: "prompt" },
+      { role: "assistant", content: null, tool_calls: oldCalls },
+      ...oldCalls.map((c) => ({ role: "tool" as const, tool_call_id: c.id, content: "A".repeat(1200) })),
+      { role: "assistant", content: null, tool_calls: midCalls },
+      ...midCalls.map((c) => ({ role: "tool" as const, tool_call_id: c.id, content: "M".repeat(300) })),
+      { role: "assistant", content: null, tool_calls: newCalls },
+      ...newCalls.map((c) => ({ role: "tool" as const, tool_call_id: c.id, content: "B".repeat(500) })),
+    ];
+    // Budget fits all protected newest 2 turns (~4600 chars) once turn 0 reads (4800 chars) are compacted.
+    const out = compactLoopHistory(messages, 7_500);
+    expect(out.filter((m) => m.role === "tool" && m.tool_call_id?.startsWith("new_")).every((m) => m.content === "B".repeat(500))).toBe(true);
+    expect(out.filter((m) => m.role === "tool" && m.tool_call_id?.startsWith("mid_")).every((m) => m.content === "M".repeat(300))).toBe(true);
+    expect(out.find((m) => m.tool_call_id === "old_0")?.content).toContain("truncated earlier tool output");
+  });
+
+  test("deduplicates redundant unchanged readFile calls and caps consecutive read-only steps", async () => {
+    let realReads = 0;
+    const fake = makeGitFakeSandbox({
+      files: { ...BASE_FILES, "src/app/page.tsx": PAGE_OK },
+      exec: tscByMarker,
+    });
+    const origRead = fake.sandbox.readFile.bind(fake.sandbox);
+    fake.sandbox.readFile = async (p: string) => {
+      if (p === "src/app/page.tsx") realReads += 1;
+      return origRead(p);
+    };
+
+    const router = new StubRouter({
+      chat: (params) => {
+        if (params.role !== "coder") return reply("Done.");
+        return reply(null, [toolCall("readFile", { path: "src/app/page.tsx" })]);
+      },
+    });
+    const runner = new HarnessRunner(router, fakeProvider(fake.sandbox), {
+      maxRepairRetries: 0,
+      maxStepsPerPhase: 20,
+    });
+    const { state } = await runner.run({ runId: "run-read-loop-cap", prompt: "Build", keepServerAlive: false });
+    expect(state.phase).toBe("FAILED");
+    expect(state.error).toMatch(/tool call cap|creating any files/i);
+    // Only 1 real disk read for src/app/page.tsx despite 6 consecutive read-only steps before stopping.
+    expect(realReads).toBe(1);
+    expect(router.chatCalls.filter((c) => c.role === "coder").length).toBe(6);
+    const step4Msgs = router.chatCalls.filter((c) => c.role === "coder")[3]!.messages;
+    expect(step4Msgs[step4Msgs.length - 1]!.content).toContain("Stop inspecting files");
   });
 });
 

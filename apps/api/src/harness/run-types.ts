@@ -303,7 +303,8 @@ export const DEFAULT_CONFIG: HarnessConfig = {
   maxRepairRetries: 4,
   maxStepsPerPhase: 40,
   maxWallTimeMs: 1_200_000,
-  maxLoopContextChars: 110_000,
+  // ~210K tokens headroom for 1M-context models while remaining safe for 256K fallbacks.
+  maxLoopContextChars: 850_000,
   phaseBudgetsMs: DEFAULT_PHASE_BUDGETS,
   maxAskSteps: 8,
 };

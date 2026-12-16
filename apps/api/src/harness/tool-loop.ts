@@ -25,7 +25,11 @@ export const READ_ONLY_TOOLS: ToolDefinition[] = CODING_TOOLS.filter((t) =>
 
 const LARGE_ARGS_CHARS = 600;
 const PROTECTED_TAIL = 6;
+const PROTECTED_TURNS = 2;
 const MAX_LENGTH_NUDGES = 3;
+const READ_ONLY_NUDGE_AT = 3;
+const MAX_CONSECUTIVE_READ_STEPS = 6;
+const MAX_READS_PER_LOOP = 45;
 
 export const TRUNCATED_OUTPUT_NOTE =
   "Your previous reply was cut off at the output token limit. Continue in smaller pieces: write large files in parts (a smaller writeFile first, then applyPatch with `edits` to add the rest) or split the code into several smaller files.";
@@ -66,13 +70,28 @@ function compactCalls(
   return changed ? { ...m, tool_calls } : m;
 }
 
+function computeProtectedTailStart(messages: ChatMessage[]): number {
+  let start = Math.max(2, messages.length - PROTECTED_TAIL);
+  let assistantTurnsSeen = 0;
+  for (let i = messages.length - 1; i >= 2; i--) {
+    if (messages[i]!.role === "assistant") {
+      assistantTurnsSeen += 1;
+      if (assistantTurnsSeen >= PROTECTED_TURNS) {
+        start = Math.min(start, i);
+        break;
+      }
+    }
+  }
+  return start;
+}
+
 /**
  * Keeps a tool-loop history under `maxChars` without ever removing a message
  * (so every tool call keeps its tool result). In order, until it fits:
  * 1. arguments of writes that succeeded are compacted everywhere (the file can be re-read);
- *    other large arguments are compacted outside the system/prompt head and the last 6 messages;
+ *    other large arguments are compacted outside the system/prompt head and the protected tail;
  * 2. older tool outputs are cut to 300 characters;
- * 3. tool outputs in the tail (except the newest two messages) and long older
+ * 3. tool outputs in the tail (except the newest assistant turn) and long older
  *    assistant texts are cut as well.
  */
 export function compactLoopHistory(messages: ChatMessage[], maxChars: number): ChatMessage[] {
@@ -84,7 +103,7 @@ export function compactLoopHistory(messages: ChatMessage[], maxChars: number): C
   }
   const writeSucceeded = (tc: ToolCall) =>
     WRITE_TOOL_NAMES.has(tc.function.name) && /^(?:Wrote|Patched) /.test(results.get(tc.id) ?? "");
-  const tailStart = Math.max(2, messages.length - PROTECTED_TAIL);
+  const tailStart = computeProtectedTailStart(messages);
   const inMiddle = (i: number) => i >= 2 && i < tailStart;
 
   let out = messages.map((m, i) =>
@@ -100,9 +119,15 @@ export function compactLoopHistory(messages: ChatMessage[], maxChars: number): C
   });
   if (totalChars(out) <= maxChars) return out;
 
-  const newestStart = messages.length - 2;
+  let newestAssistantIdx = messages.length - 2;
+  for (let i = messages.length - 1; i >= 2; i--) {
+    if (messages[i]!.role === "assistant") {
+      newestAssistantIdx = i;
+      break;
+    }
+  }
   return out.map((m, i) => {
-    if (i < 2 || i >= newestStart) return m;
+    if (i < 2 || i >= newestAssistantIdx) return m;
     if (m.role === "tool" && (m.content?.length ?? 0) > 1_200) {
       return { ...m, content: `${m.content!.slice(0, 1_000)}\n... [truncated tool output]` };
     }
@@ -188,19 +213,46 @@ function stripXmlToolTags(text: string | null | undefined): string {
  * calls run in parallel; results are appended in call order. Tool calls whose
  * JSON arguments were cut by `finishReason: "length"` are never executed.
  */
+function readKeyFromArgs(rawArgs: string): { path: string; key: string } | null {
+  try {
+    const parsed = JSON.parse(rawArgs || "{}") as { path?: unknown; startLine?: unknown; endLine?: unknown };
+    if (typeof parsed.path !== "string" || !parsed.path.trim()) return null;
+    const normPath = parsed.path.trim().replace(/^\.\//, "");
+    const start = typeof parsed.startLine === "number" ? parsed.startLine : 0;
+    const end = typeof parsed.endLine === "number" ? parsed.endLine : 0;
+    return { path: normPath, key: `${normPath}:${start}:${end}` };
+  } catch {
+    return null;
+  }
+}
+
+interface LoopSafetyState {
+  /** Maps read key (`path:start:end`) to the `tool_call_id` holding its full response in `history`. */
+  fullReadMessageIds: Map<string, { path: string; toolCallId: string }>;
+  readCount: number;
+  allowWriteTools: boolean;
+}
+
 export async function runToolLoop(p: ToolLoopParams): Promise<ToolLoopResult> {
   const tools = p.tools ?? CODING_TOOLS;
+  const allowWriteTools = tools.some((t) => MUTATING_TOOL_NAMES.has(t.function.name));
   let history = [...p.messages];
   let loggedCount = 0;
   let mutatedFiles = false;
   let nudged = false;
   let xmlNudged = false;
   let lengthNudges = 0;
+  let consecutiveReadOnlySteps = 0;
   let finalMessage = "";
   let hitBudget = false;
   let hitStepCap = false;
   let steps = 0;
   const changedPaths = new Set<string>();
+  const safety: LoopSafetyState = {
+    fullReadMessageIds: new Map(),
+    readCount: 0,
+    allowWriteTools,
+  };
 
   const nudgeText =
     p.mutation === "require"
@@ -219,6 +271,26 @@ export async function runToolLoop(p: ToolLoopParams): Promise<ToolLoopResult> {
     steps = step + 1;
 
     history = compactLoopHistory(history, p.maxLoopContextChars);
+    // Drop cached read entries whose history tool message was truncated by compaction.
+    if (safety.fullReadMessageIds.size > 0) {
+      const intactIds = new Set<string>();
+      for (const m of history) {
+        if (
+          m.role === "tool" &&
+          m.tool_call_id &&
+          m.content &&
+          !m.content.includes("... [truncated earlier tool output]") &&
+          !m.content.includes("... [truncated tool output]")
+        ) {
+          intactIds.add(m.tool_call_id);
+        }
+      }
+      for (const [key, entry] of safety.fullReadMessageIds) {
+        if (!intactIds.has(entry.toolCallId)) {
+          safety.fullReadMessageIds.delete(key);
+        }
+      }
+    }
     const lastStep = step === p.maxSteps - 1;
     const offerTools = !(p.forceAnswerOnLastStep && lastStep);
     const newMessages = history.slice(loggedCount);
@@ -336,10 +408,30 @@ export async function runToolLoop(p: ToolLoopParams): Promise<ToolLoopResult> {
       return { hitStepCap: false, hitBudget: false, mutatedFiles, finalMessage, changedPaths: [...changedPaths], steps };
     }
 
-    await executeStepCalls(p, calls, cutOff, history, changedPaths, () => {
+    let stepMutated = false;
+    await executeStepCalls(p, calls, cutOff, history, changedPaths, safety, () => {
       mutatedFiles = true;
+      stepMutated = true;
     });
     if (cutOff) lengthNudges++;
+
+    if (allowWriteTools) {
+      if (stepMutated) {
+        consecutiveReadOnlySteps = 0;
+      } else {
+        consecutiveReadOnlySteps += 1;
+        if (consecutiveReadOnlySteps === READ_ONLY_NUDGE_AT && !lastStep) {
+          history.push({
+            role: "user",
+            content:
+              "Stop inspecting files — you have already spent 3 consecutive steps reading without editing anything. Start applying your changes now with `writeFile` or `applyPatch` (or finish with a summary if no edits are needed).",
+          });
+        } else if (consecutiveReadOnlySteps >= MAX_CONSECUTIVE_READ_STEPS) {
+          hitStepCap = true;
+          break;
+        }
+      }
+    }
 
     if (lastStep) hitStepCap = true;
   }
@@ -360,6 +452,7 @@ async function executeStepCalls(
   cutOff: boolean,
   history: ChatMessage[],
   changedPaths: Set<string>,
+  safety: LoopSafetyState,
   markMutated: () => void,
 ): Promise<void> {
   const runOne = async (call: ToolCall): Promise<string> => {
@@ -368,15 +461,36 @@ async function executeStepCalls(
     if (cutOff && !parsesAsJson(rawArgs)) {
       return `Error: the arguments of this ${name} call were cut off at the output token limit, so it was NOT executed. ${TRUNCATED_OUTPUT_NOTE}`;
     }
+    if (name === "readFile" && safety.allowWriteTools) {
+      const readInfo = readKeyFromArgs(rawArgs);
+      if (readInfo && safety.fullReadMessageIds.has(readInfo.key)) {
+        return `Note: "${readInfo.path}" is unchanged and already in your context from earlier in this turn. Use what you already read and proceed with \`writeFile\` or \`applyPatch\`.`;
+      }
+      if (safety.readCount >= MAX_READS_PER_LOOP) {
+        return `Error: read-file safety limit reached (${MAX_READS_PER_LOOP} reads in this phase). Proceed immediately with \`writeFile\` or \`applyPatch\` using the context already gathered.`;
+      }
+      safety.readCount += 1;
+    }
     p.onTool?.(name);
     const startMs = Date.now();
     const output = await executeCodingTool(p.sandbox, name, rawArgs, p.signal, p.uiPolicy);
     const failed = /^error:/i.test(output);
     if (!failed) {
+      if (name === "readFile" && safety.allowWriteTools) {
+        const readInfo = readKeyFromArgs(rawArgs);
+        if (readInfo) {
+          safety.fullReadMessageIds.set(readInfo.key, { path: readInfo.path, toolCallId: call.id });
+        }
+      }
       if (MUTATING_TOOL_NAMES.has(name)) {
         markMutated();
         const path = pathFromArgs(rawArgs);
-        if (path) changedPaths.add(path);
+        if (path) {
+          changedPaths.add(path);
+          for (const [k, v] of safety.fullReadMessageIds) {
+            if (v.path === path) safety.fullReadMessageIds.delete(k);
+          }
+        }
       } else if (name === "installPackage") {
         changedPaths.add("package.json");
       }
