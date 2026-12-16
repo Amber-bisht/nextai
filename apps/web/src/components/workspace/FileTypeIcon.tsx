@@ -80,6 +80,26 @@ function ReactAtomIcon({ className, color }: { className?: string; color: string
   );
 }
 
+function TsxBadgeIcon({ className }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">
+      <rect x="1.5" y="2.5" width="21" height="19" rx="4" fill="#1E3A5F" stroke="#38BDF8" strokeWidth="1.2" />
+      <text
+        x="12"
+        y="15.2"
+        textAnchor="middle"
+        fill="#38BDF8"
+        fontSize="9.2"
+        fontWeight="800"
+        fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+        letterSpacing="-0.4"
+      >
+        TSX
+      </text>
+    </svg>
+  );
+}
+
 function PrismaGlyphIcon({ className }: { className?: string }) {
   return (
     <svg viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">
@@ -144,7 +164,7 @@ export const FileTypeIcon = memo(function FileTypeIcon({
 
   switch (ext) {
     case "tsx":
-      return <ReactAtomIcon className={className} color="#61DAFB" />;
+      return <TsxBadgeIcon className={className} />;
     case "jsx":
       return <ReactAtomIcon className={className} color="#F7DF1E" />;
     case "ts":
