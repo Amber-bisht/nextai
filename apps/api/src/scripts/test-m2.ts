@@ -1,4 +1,4 @@
-import { MultiModelRouter, type ChatMessage, type RouterCompletionResult } from "../harness/router";
+import { MultiModelRouter, type ChatMessage, type ProviderId, type RouterCompletionResult } from "../harness/router";
 import { HarnessRunner } from "../harness/state-machine";
 import { LocalSandboxProvider } from "../infra/sandbox";
 import { executeCodingTool } from "../harness/tools";
@@ -10,7 +10,7 @@ class MockRouter extends MultiModelRouter {
   override async generateJSON<T>(params: {
     role: "planner" | "coder" | "triage" | "fixer";
     messages: ChatMessage[];
-  }): Promise<{ data: T; provider: "openrouter" | "nvidia" | "groq"; model: string; totalTokens: number }> {
+  }): Promise<{ data: T; provider: ProviderId; model: string; totalTokens: number }> {
     if (params.role === "planner") {
       return {
         data: {
@@ -34,7 +34,7 @@ class MockRouter extends MultiModelRouter {
         targetFiles: ["src/app/about/page.tsx"],
         minimalFixHint: "Replace 'next/router' with 'next/navigation'.",
       } as T,
-      provider: "groq",
+      provider: "nvidia",
       model: "mock-triage",
       totalTokens: 50,
     };
@@ -47,7 +47,7 @@ class MockRouter extends MultiModelRouter {
       this.coderStep++;
       if (this.coderStep === 1) {
         return {
-          provider: "openrouter",
+          provider: "nvidia",
           model: "mock-coder",
           usage: { promptTokens: 50, completionTokens: 50, totalTokens: 100 },
           message: {
@@ -70,7 +70,7 @@ class MockRouter extends MultiModelRouter {
         };
       }
       return {
-        provider: "openrouter",
+        provider: "nvidia",
         model: "mock-coder",
         message: { role: "assistant", content: "Done." },
       };
@@ -80,7 +80,7 @@ class MockRouter extends MultiModelRouter {
     this.fixerStep++;
     if (this.fixerStep === 1) {
       return {
-        provider: "openrouter",
+        provider: "nvidia",
         model: "mock-fixer",
         usage: { promptTokens: 40, completionTokens: 40, totalTokens: 80 },
         message: {
@@ -105,7 +105,7 @@ class MockRouter extends MultiModelRouter {
     }
 
     return {
-      provider: "openrouter",
+      provider: "nvidia",
       model: "mock-fixer",
       message: { role: "assistant", content: "Fixed." },
     };

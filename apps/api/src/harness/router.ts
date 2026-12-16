@@ -1,7 +1,8 @@
 import { z } from "zod";
 import { toJSONSchema } from "zod/v4/core";
+import { isGeminiCliEnabled, runGeminiCliAttempt } from "./gemini-cli";
 
-export type ProviderId = "openrouter" | "nvidia" | "groq";
+export type ProviderId = "nvidia" | "bedrock" | "gemini-cli";
 export type AgentRole = "planner" | "coder" | "triage" | "fixer";
 
 export interface ModelTarget {
@@ -95,18 +96,26 @@ export interface ChatCompletionParams {
   onStreamReset?: () => void;
 }
 
-const PROVIDERS: readonly ProviderId[] = ["openrouter", "nvidia", "groq"];
+const PROVIDERS: readonly ProviderId[] = ["gemini-cli", "bedrock", "nvidia"];
 
-const PROVIDER_ENDPOINTS: Record<ProviderId, string> = {
-  openrouter: "https://openrouter.ai/api/v1/chat/completions",
-  nvidia: "https://integrate.api.nvidia.com/v1/chat/completions",
-  groq: "https://api.groq.com/openai/v1/chat/completions",
-};
+function resolveBedrockEndpoint(): string {
+  const override = process.env.BEDROCK_BASE_URL?.trim() || process.env.BEDROCK_ENDPOINT?.trim();
+  if (override) {
+    if (override.endsWith("/chat/completions")) return override;
+    return `${override.replace(/\/+$/, "")}/chat/completions`;
+  }
+  const region = process.env.AWS_REGION?.trim() || process.env.BEDROCK_REGION?.trim() || "us-east-1";
+  return `https://bedrock-mantle.${region}.api.aws/v1/chat/completions`;
+}
 
-const PROVIDER_ENV_PREFIX: Record<ProviderId, string> = {
-  openrouter: "OPENROUTER_API_KEY",
+function resolveProviderEndpoint(provider: Exclude<ProviderId, "gemini-cli">): string {
+  if (provider === "bedrock") return resolveBedrockEndpoint();
+  return "https://integrate.api.nvidia.com/v1/chat/completions";
+}
+
+const PROVIDER_ENV_PREFIX: Record<Exclude<ProviderId, "gemini-cli">, string> = {
   nvidia: "NVIDIA_API_KEY",
-  groq: "GROQ_API_KEY",
+  bedrock: "BEDROCK_API_KEY",
 };
 
 const ROLE_TIMEOUT_MS: Record<AgentRole, number> = {
@@ -139,7 +148,7 @@ interface KeyCacheEntry {
 }
 
 const keyCache = new Map<ProviderId, KeyCacheEntry>();
-const keyCursor: Record<ProviderId, number> = { openrouter: 0, nvidia: 0, groq: 0 };
+const keyCursor: Record<ProviderId, number> = { nvidia: 0, bedrock: 0, "gemini-cli": 0 };
 const warnedEnvValues = new Set<string>();
 let stateGeneration = 0;
 
@@ -173,6 +182,9 @@ function keySignature(prefix: string, numberedVars: string[]): string {
  * picked up without rescanning process.env.
  */
 export function getProviderApiKeys(provider: ProviderId): string[] {
+  if (provider === "gemini-cli") {
+    return isGeminiCliEnabled() ? ["gemini-cli"] : [];
+  }
   const prefix = PROVIDER_ENV_PREFIX[provider];
   let entry = keyCache.get(provider);
   if (!entry) {
@@ -183,13 +195,19 @@ export function getProviderApiKeys(provider: ProviderId): string[] {
     entry = { numberedVars, signature: "", keys: [] };
     keyCache.set(provider, entry);
   }
-  const signature = keySignature(prefix, entry.numberedVars);
+  const extraVars = provider === "bedrock" ? ["AWS_BEARER_TOKEN_BEDROCK"] : [];
+  const signature = `${keySignature(prefix, entry.numberedVars)}\u0000${extraVars
+    .map((v) => process.env[v] ?? "")
+    .join("\u0000")}`;
   if (signature === entry.signature && entry.keys.length > 0) return entry.keys;
 
   const rawValues: string[] = [];
   if (process.env[prefix]) rawValues.push(process.env[prefix]!);
   for (const envName of entry.numberedVars) {
     if (process.env[envName]) rawValues.push(process.env[envName]!);
+  }
+  for (const extra of extraVars) {
+    if (process.env[extra]) rawValues.push(process.env[extra]!);
   }
   const plural = process.env[`${prefix}S`];
   if (plural) rawValues.push(...plural.split(/[\s,]+/));
@@ -225,30 +243,32 @@ const DEFAULT_CHAINS: Record<AgentRole, ModelTarget[]> = {
     { provider: "nvidia", model: "nvidia/nemotron-3-ultra-550b-a55b" },
     { provider: "nvidia", model: "nvidia/nemotron-3.5-super-vl-120b-a12b" },
     { provider: "nvidia", model: "poolside/laguna-xs-2.1" },
-    { provider: "openrouter", model: "nvidia/nemotron-3-ultra-550b-a55b:free" },
-    { provider: "openrouter", model: "nvidia/nemotron-3.5-super-vl:free" },
-    { provider: "groq", model: "openai/gpt-oss-120b" },
   ],
   coder: [
     { provider: "nvidia", model: "poolside/laguna-xs-2.1" },
     { provider: "nvidia", model: "nvidia/nemotron-3-ultra-550b-a55b" },
     { provider: "nvidia", model: "qwen/qwen4-35b-a3b" },
-    { provider: "openrouter", model: "nvidia/nemotron-3-ultra-550b-a55b:free" },
-    { provider: "groq", model: "qwen/qwen3.8-27b" },
   ],
   triage: [
-    { provider: "groq", model: "qwen/qwen3.8-27b" },
     { provider: "nvidia", model: "nvidia/nemotron-3.5-lightning-30b-a3b" },
-    { provider: "groq", model: "openai/gpt-oss-20b" },
-    { provider: "openrouter", model: "nvidia/nemotron-3.5-lightning:free" },
+    { provider: "nvidia", model: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning" },
+    { provider: "nvidia", model: "qwen/qwen4-35b-a3b" },
   ],
   fixer: [
     { provider: "nvidia", model: "nvidia/nemotron-3.5-lightning-30b-a3b" },
-    { provider: "groq", model: "qwen/qwen3.8-27b" },
     { provider: "nvidia", model: "poolside/laguna-xs-2.1" },
-    { provider: "openrouter", model: "nvidia/nemotron-3.5-lightning:free" },
+    { provider: "nvidia", model: "qwen/qwen4-35b-a3b" },
   ],
 };
+
+function getBedrockModelForRole(role: AgentRole): string {
+  const envRole = role.toUpperCase();
+  return (
+    process.env[`BEDROCK_${envRole}_MODEL`]?.trim() ||
+    process.env.BEDROCK_MODEL?.trim() ||
+    "anthropic.claude-sonnet-4-5-20250929-v1:0"
+  );
+}
 
 function warnOnce(key: string, message: string): void {
   if (warnedEnvValues.has(key)) return;
@@ -303,6 +323,9 @@ function resolveChain(role: AgentRole): ModelTarget[] {
   }
 
   const chain = DEFAULT_CHAINS[role].map((t) => ({ ...t }));
+  if (getProviderApiKeys("bedrock").length > 0) {
+    chain.unshift({ provider: "bedrock", model: getBedrockModelForRole(role) });
+  }
   const single = process.env[`MODEL_${envRole}`]?.trim();
   if (single) {
     const parsed = parseProviderModel(single);
@@ -316,6 +339,12 @@ function resolveChain(role: AgentRole): ModelTarget[] {
     } else {
       chain[0] = { provider: chain[0]!.provider, model: single };
     }
+  }
+  if (!single && isGeminiCliEnabled() && !chain.some((t) => t.provider === "gemini-cli")) {
+    chain.unshift({
+      provider: "gemini-cli",
+      model: process.env.GEMINI_CLI_MODEL?.trim() || "auto",
+    });
   }
   return chain;
 }
@@ -858,7 +887,7 @@ export class MultiModelRouter {
 
     if (available.length === 0) {
       throw new Error(
-        `No API key configured for role "${params.role}". Set OPENROUTER_API_KEY, NVIDIA_API_KEY, or GROQ_API_KEY.`,
+        `No API key configured for role "${params.role}". Set NVIDIA_API_KEY or BEDROCK_API_KEY (or use local Gemini CLI).`,
       );
     }
 
@@ -1009,6 +1038,11 @@ export class MultiModelRouter {
         this.health.markKeyDead(target.provider, item.apiKey);
       } else if (http === 400 && /DEGRADED|cannot be invoked/i.test(outcome.error)) {
         this.health.drop(target);
+      } else if (
+        target.provider === "gemini-cli" &&
+        /no longer supported|GOOGLE_CLOUD_PROJECT|not found|exited with (41|55)/i.test(outcome.error)
+      ) {
+        this.health.drop(target);
       } else if (outcome.status === "NETWORK_ERROR" && outcome.abortReason !== "deadline") {
         this.health.setCooldown(target, item.apiKey, COOLDOWN_NETWORK_MS);
       }
@@ -1055,15 +1089,82 @@ export class MultiModelRouter {
     },
   ): Promise<AttemptOutcome> {
     const { target, apiKey } = item;
-    const url = PROVIDER_ENDPOINTS[target.provider];
+    if (target.provider === "gemini-cli") {
+      const remainingToDeadline =
+        ctx.deadlineMs !== undefined ? Math.max(0, ctx.deadlineMs - Date.now()) : Number.POSITIVE_INFINITY;
+      const effectiveTimeoutMs = Math.min(ctx.timeoutMs, remainingToDeadline);
+      if (effectiveTimeoutMs <= 0) {
+        return {
+          ok: false,
+          status: "NETWORK_ERROR",
+          abortReason: "deadline",
+          error: "deadline reached during the attempt",
+        };
+      }
+      try {
+        const result = await runGeminiCliAttempt({
+          model: target.model,
+          messages: params.messages,
+          tools: params.tools,
+          jsonSchema: params.jsonSchema?.schema,
+          responseFormat: params.responseFormatJson ? { type: "json_object" } : undefined,
+          timeoutMs: effectiveTimeoutMs,
+          signal: params.signal,
+          onToken: ctx.onToken
+            ? (delta) => ctx.onToken!({ delta, channel: "content" })
+            : undefined,
+        });
+        if (!result.content && result.toolCalls.length === 0) {
+          return { ok: false, status: "EMPTY", httpStatus: 200, error: "empty gemini-cli output" };
+        }
+        const completionChars =
+          result.content.length +
+          result.toolCalls.reduce((n, tc) => n + tc.function.arguments.length, 0);
+        return {
+          ok: true,
+          httpStatus: 200,
+          parsed: {
+            message: {
+              role: "assistant",
+              content: result.content || null,
+              ...(result.toolCalls.length > 0 ? { tool_calls: result.toolCalls } : {}),
+            },
+            finishReason: result.finishReason,
+            completionChars,
+            usage: {
+              promptTokens: result.promptTokens,
+              completionTokens: result.completionTokens,
+              totalTokens: result.totalTokens,
+            },
+          },
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (params.signal?.aborted) {
+          return {
+            ok: false,
+            status: "NETWORK_ERROR",
+            abortReason: "cancel",
+            error: "Run cancelled by user.",
+          };
+        }
+        if (msg.includes("timed out")) {
+          return {
+            ok: false,
+            status: "NETWORK_ERROR",
+            abortReason: effectiveTimeoutMs < ctx.timeoutMs ? "deadline" : "total",
+            error: msg.slice(0, 200),
+          };
+        }
+        return { ok: false, status: "NETWORK_ERROR", error: msg.slice(0, 200) };
+      }
+    }
+
+    const url = resolveProviderEndpoint(target.provider);
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
       Authorization: `Bearer ${apiKey}`,
     };
-    if (target.provider === "openrouter") {
-      headers["HTTP-Referer"] = process.env.WEB_ORIGIN ?? "http://localhost:3000";
-      headers["X-Title"] = "nextai";
-    }
 
     const wantStream = Boolean(ctx.onToken);
     const wantJson = Boolean(params.responseFormatJson || params.jsonSchema);

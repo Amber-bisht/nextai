@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { z } from "zod";
 import { z as z4 } from "zod/v4";
+import { isGeminiCliEnabled, setGeminiCliRunnerForTests } from "../harness/gemini-cli";
 import {
   MultiModelRouter,
   getProviderApiKeys,
@@ -14,7 +15,8 @@ import {
 // Env + fetch sandboxing
 // ---------------------------------------------------------------------------
 
-const ENV_PATTERN = /^(OPENROUTER_API_KEY|NVIDIA_API_KEY|GROQ_API_KEY)|^MODEL_(PLANNER|CODER|TRIAGE|FIXER)|^ROUTER_DISABLE_FREE_TIER$/;
+const ENV_PATTERN =
+  /^(NVIDIA_API_KEY|BEDROCK_API_KEY|BEDROCK_|AWS_BEARER_TOKEN_BEDROCK|AWS_REGION|USE_GEMINI_CLI|GEMINI_CLI_MODEL|NODE_ENV)|^MODEL_(PLANNER|CODER|TRIAGE|FIXER)|^ROUTER_DISABLE_FREE_TIER$/;
 let savedEnv: Record<string, string | undefined> = {};
 const realFetch = globalThis.fetch;
 
@@ -51,11 +53,14 @@ beforeEach(() => {
     }
   }
   requests = [];
+  process.env.USE_GEMINI_CLI = "0";
+  setGeminiCliRunnerForTests(null);
   resetRouterStateForTests();
 });
 
 afterEach(() => {
   globalThis.fetch = realFetch;
+  setGeminiCliRunnerForTests(null);
   for (const key of Object.keys(process.env)) {
     if (ENV_PATTERN.test(key)) delete process.env[key];
   }
@@ -65,7 +70,7 @@ afterEach(() => {
   resetRouterStateForTests();
 });
 
-const isGroq = (r: StubRequest) => r.url.includes("groq.com");
+const isBedrock = (r: StubRequest) => r.url.includes("bedrock-mantle");
 const isNvidia = (r: StubRequest) => r.url.includes("nvidia.com");
 
 function jsonResponse(payload: unknown, status = 200, headers: Record<string, string> = {}): Response {
@@ -104,10 +109,10 @@ const delta = (content: string) => JSON.stringify({ choices: [{ delta: { content
 
 describe("router timeouts and deadline (M1, M8)", () => {
   test("idle timeout aborts a stalled stream, calls onStreamReset, and falls back", async () => {
-    process.env.GROQ_API_KEY = "gsk_a";
+    process.env.BEDROCK_API_KEY = "bdr_a";
     process.env.NVIDIA_API_KEY = "nv_a";
     stubFetch((req) => {
-      if (isGroq(req)) return stallingSse([delta("partial ")]);
+      if (isBedrock(req)) return stallingSse([delta("partial ")]);
       return sseResponse([delta("full answer"), JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] }), "[DONE]"]);
     });
 
@@ -131,10 +136,10 @@ describe("router timeouts and deadline (M1, M8)", () => {
   });
 
   test("total per-attempt timeout applies to non-stream calls", async () => {
-    process.env.GROQ_API_KEY = "gsk_a";
+    process.env.BEDROCK_API_KEY = "bdr_a";
     process.env.NVIDIA_API_KEY = "nv_a";
     stubFetch((req) => {
-      if (isGroq(req)) return new Promise<Response>(() => {});
+      if (isBedrock(req)) return new Promise<Response>(() => {});
       return jsonResponse(completion("ok", {}, { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 }));
     });
     const router = new MultiModelRouter();
@@ -144,7 +149,7 @@ describe("router timeouts and deadline (M1, M8)", () => {
   });
 
   test("deadlineMs is an absolute cut-off across all targets and keys", async () => {
-    process.env.GROQ_API_KEYS = "gsk_a,gsk_b";
+    process.env.BEDROCK_API_KEYS = "bdr_a,bdr_b";
     process.env.NVIDIA_API_KEY = "nv_a";
     stubFetch(() => new Promise<Response>(() => {}));
     const router = new MultiModelRouter();
@@ -167,7 +172,7 @@ describe("router timeouts and deadline (M1, M8)", () => {
   });
 
   test("a deadline in the past starts no attempt", async () => {
-    process.env.GROQ_API_KEY = "gsk_a";
+    process.env.NVIDIA_API_KEY = "nv_a";
     stubFetch(() => jsonResponse(completion("ok")));
     const router = new MultiModelRouter();
     await expect(
@@ -177,7 +182,7 @@ describe("router timeouts and deadline (M1, M8)", () => {
   });
 
   test("user cancellation still surfaces as 'Run cancelled by user.'", async () => {
-    process.env.GROQ_API_KEY = "gsk_a";
+    process.env.NVIDIA_API_KEY = "nv_a";
     stubFetch(() => new Promise<Response>(() => {}));
     const ctrl = new AbortController();
     setTimeout(() => ctrl.abort(), 50);
@@ -190,7 +195,7 @@ describe("router timeouts and deadline (M1, M8)", () => {
 
 describe("finish_reason and usage (M2, M4)", () => {
   test("finishReason passes through from a stream", async () => {
-    process.env.GROQ_API_KEY = "gsk_a";
+    process.env.NVIDIA_API_KEY = "nv_a";
     stubFetch(() =>
       sseResponse([
         delta("cut"),
@@ -209,7 +214,7 @@ describe("finish_reason and usage (M2, M4)", () => {
   });
 
   test("finishReason passes through from a non-stream response", async () => {
-    process.env.GROQ_API_KEY = "gsk_a";
+    process.env.NVIDIA_API_KEY = "nv_a";
     stubFetch(() =>
       jsonResponse({
         choices: [{ message: { role: "assistant", content: "x" }, finish_reason: "tool_calls" }],
@@ -221,7 +226,7 @@ describe("finish_reason and usage (M2, M4)", () => {
   });
 
   test("usage is estimated from characters when the provider omits it", async () => {
-    process.env.GROQ_API_KEY = "gsk_a";
+    process.env.NVIDIA_API_KEY = "nv_a";
     // prompt: 16 chars of content -> 4 tokens; completion: 8 content chars + "writeFile" (9) + 7 args = 24 -> 6 tokens
     stubFetch(() =>
       jsonResponse({
@@ -246,7 +251,7 @@ describe("finish_reason and usage (M2, M4)", () => {
   });
 
   test("stream without usage is estimated too", async () => {
-    process.env.GROQ_API_KEY = "gsk_a";
+    process.env.NVIDIA_API_KEY = "nv_a";
     stubFetch(() => sseResponse([delta("12345678"), "[DONE]"]));
     const res = await new MultiModelRouter().chatCompletion({
       role: "triage",
@@ -260,10 +265,11 @@ describe("finish_reason and usage (M2, M4)", () => {
 
 describe("health memory (M3)", () => {
   test("429 cools the target+key for later calls on the same instance, without sleeping", async () => {
-    process.env.GROQ_API_KEY = "gsk_a";
+    process.env.BEDROCK_API_KEY = "bdr_a";
+    process.env.BEDROCK_TRIAGE_MODEL = "bedrock-triage-model";
     process.env.NVIDIA_API_KEY = "nv_a";
     stubFetch((req) => {
-      if (isGroq(req) && req.body.model === "qwen/qwen3.8-27b") {
+      if (isBedrock(req) && req.body.model === "bedrock-triage-model") {
         return new Response("rate limited", { status: 429, headers: { "retry-after": "30" } });
       }
       return jsonResponse(completion("ok", {}, { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 }));
@@ -274,7 +280,7 @@ describe("health memory (M3)", () => {
     const first = await router.chatCompletion({ role: "triage", messages: [{ role: "user", content: "hi" }] });
     expect(Date.now() - started).toBeLessThan(500);
     expect(first.provider).toBe("nvidia");
-    expect(requests.map((r) => r.body.model)).toEqual(["qwen/qwen3.8-27b", "nvidia/nemotron-3.5-lightning-30b-a3b"]);
+    expect(requests.map((r) => r.body.model)).toEqual(["bedrock-triage-model", "nvidia/nemotron-3.5-lightning-30b-a3b"]);
 
     requests = [];
     const second = await router.chatCompletion({ role: "triage", messages: [{ role: "user", content: "hi" }] });
@@ -284,12 +290,12 @@ describe("health memory (M3)", () => {
     // A separate instance has its own memory.
     requests = [];
     await new MultiModelRouter().chatCompletion({ role: "triage", messages: [{ role: "user", content: "hi" }] });
-    expect(requests[0]?.body.model).toBe("qwen/qwen3.8-27b");
+    expect(requests[0]?.body.model).toBe("bedrock-triage-model");
   });
 
   test("404 drops the target for the rest of the instance's life", async () => {
-    process.env.GROQ_API_KEYS = "gsk_a,gsk_b";
-    process.env.MODEL_TRIAGE_CHAIN = "groq:gone-model,groq:live-model";
+    process.env.NVIDIA_API_KEYS = "nv_a,nv_b";
+    process.env.MODEL_TRIAGE_CHAIN = "nvidia:gone-model,nvidia:live-model";
     stubFetch((req) => {
       if (req.body.model === "gone-model") return new Response("not found", { status: 404 });
       return jsonResponse(completion("ok"));
@@ -306,8 +312,8 @@ describe("health memory (M3)", () => {
   });
 
   test("413 skips remaining keys of the oversized target for the same call", async () => {
-    process.env.GROQ_API_KEYS = "gsk_a,gsk_b,gsk_c";
-    process.env.MODEL_PLANNER_CHAIN = "groq:small-tpm-model,groq:bigger-model";
+    process.env.NVIDIA_API_KEYS = "nv_a,nv_b,nv_c";
+    process.env.MODEL_PLANNER_CHAIN = "nvidia:small-tpm-model,nvidia:bigger-model";
     stubFetch((req) => {
       if (req.body.model === "small-tpm-model") {
         return new Response("Request too large (TPM limit)", { status: 413 });
@@ -322,24 +328,24 @@ describe("health memory (M3)", () => {
   });
 
   test("401 marks the key dead for every target of that provider", async () => {
-    process.env.GROQ_API_KEYS = "gsk_bad,gsk_good";
-    process.env.MODEL_TRIAGE_CHAIN = "groq:m1,groq:m2";
+    process.env.NVIDIA_API_KEYS = "nv_bad,nv_good";
+    process.env.MODEL_TRIAGE_CHAIN = "nvidia:m1,nvidia:m2";
     stubFetch((req) => {
-      if (req.auth === "Bearer gsk_bad") return new Response("invalid key", { status: 401 });
+      if (req.auth === "Bearer nv_bad") return new Response("invalid key", { status: 401 });
       return jsonResponse(completion("ok"));
     });
     const router = new MultiModelRouter();
     await router.chatCompletion({ role: "triage", messages: [{ role: "user", content: "hi" }] });
-    expect(requests.map((r) => r.auth)).toEqual(["Bearer gsk_bad", "Bearer gsk_good"]);
+    expect(requests.map((r) => r.auth)).toEqual(["Bearer nv_bad", "Bearer nv_good"]);
     for (let i = 0; i < 3; i++) {
       requests = [];
       await router.chatCompletion({ role: "triage", messages: [{ role: "user", content: "hi" }] });
-      expect(requests.map((r) => r.auth)).toEqual(["Bearer gsk_good"]);
+      expect(requests.map((r) => r.auth)).toEqual(["Bearer nv_good"]);
     }
   });
 
   test("a 400 on stream_options is probed once and cached per provider+model", async () => {
-    process.env.GROQ_API_KEY = "gsk_a";
+    process.env.NVIDIA_API_KEY = "nv_a";
     stubFetch((req) => {
       if (req.body.stream_options) return new Response("unsupported parameter: stream_options", { status: 400 });
       return sseResponse([delta("ok"), "[DONE]"]);
@@ -359,8 +365,8 @@ describe("health memory (M3)", () => {
   });
 
   test("a 400 that no optional parameter explains is not cached", async () => {
-    process.env.GROQ_API_KEY = "gsk_a";
-    process.env.MODEL_TRIAGE_CHAIN = "groq:m1";
+    process.env.NVIDIA_API_KEY = "nv_a";
+    process.env.MODEL_TRIAGE_CHAIN = "nvidia:m1";
     stubFetch(() => new Response("context length exceeded", { status: 400 }));
     const router = new MultiModelRouter();
     await expect(
@@ -376,8 +382,8 @@ describe("health memory (M3)", () => {
   });
 
   test("resetRouterStateForTests clears an instance's health memory", async () => {
-    process.env.GROQ_API_KEY = "gsk_a";
-    process.env.MODEL_TRIAGE_CHAIN = "groq:gone,groq:live";
+    process.env.NVIDIA_API_KEY = "nv_a";
+    process.env.MODEL_TRIAGE_CHAIN = "nvidia:gone,nvidia:live";
     stubFetch((req) => (req.body.model === "gone" ? new Response("", { status: 404 }) : jsonResponse(completion("ok"))));
     const router = new MultiModelRouter();
     await router.chatCompletion({ role: "triage", messages: [{ role: "user", content: "hi" }] });
@@ -392,12 +398,15 @@ describe("role chains and env (M5, M7, M10, M11)", () => {
   test("MODEL_<ROLE> accepts a bare id (provider kept) or provider:model", () => {
     process.env.MODEL_CODER = "my/model";
     expect(getRoleTargets("coder")[0]).toEqual({ provider: "nvidia", model: "my/model" });
-    process.env.MODEL_CODER = "groq:llama-3.3-70b";
-    expect(getRoleTargets("coder")[0]).toEqual({ provider: "groq", model: "llama-3.3-70b" });
+    process.env.MODEL_CODER = "bedrock:anthropic.claude-sonnet-4-5-20250929-v1:0";
+    expect(getRoleTargets("coder")[0]).toEqual({
+      provider: "bedrock",
+      model: "anthropic.claude-sonnet-4-5-20250929-v1:0",
+    });
     process.env.MODEL_FIXER = "vendor/model:free";
     expect(getRoleTargets("fixer")[0]).toEqual({ provider: "nvidia", model: "vendor/model:free" });
-    process.env.MODEL_TRIAGE = "openrouter:vendor/model:free";
-    expect(getRoleTargets("triage")[0]).toEqual({ provider: "openrouter", model: "vendor/model:free" });
+    process.env.MODEL_TRIAGE = "gemini-cli:gemini-2.5-flash";
+    expect(getRoleTargets("triage")[0]).toEqual({ provider: "gemini-cli", model: "gemini-2.5-flash" });
   });
 
   test("MODEL_<ROLE>_CHAIN replaces the chain; unknown providers are ignored with one warning", () => {
@@ -406,16 +415,19 @@ describe("role chains and env (M5, M7, M10, M11)", () => {
     console.warn = (...args: unknown[]) => warnings.push(args.join(" "));
     try {
       process.env.MODEL_PLANNER = "ignored-when-chain-set";
-      process.env.MODEL_PLANNER_CHAIN = " groq:a , openrouter:b/c:free, bogus:x ,";
+      process.env.MODEL_PLANNER_CHAIN = " bedrock:a , nvidia:b/c:free, bogus:x ,";
       expect(getRoleTargets("planner")).toEqual([
-        { provider: "groq", model: "a" },
-        { provider: "openrouter", model: "b/c:free" },
+        { provider: "bedrock", model: "a" },
+        { provider: "nvidia", model: "b/c:free" },
       ]);
       getRoleTargets("planner");
       expect(warnings.filter((w) => w.includes("bogus:x")).length).toBe(1);
 
       process.env.MODEL_TRIAGE = "anthropic:claude";
-      expect(getRoleTargets("triage")[0]).toEqual({ provider: "groq", model: "qwen/qwen3.8-27b" });
+      expect(getRoleTargets("triage")[0]).toEqual({
+        provider: "nvidia",
+        model: "nvidia/nemotron-3.5-lightning-30b-a3b",
+      });
       expect(warnings.some((w) => w.includes("anthropic:claude"))).toBe(true);
     } finally {
       console.warn = realWarn;
@@ -423,16 +435,16 @@ describe("role chains and env (M5, M7, M10, M11)", () => {
   });
 
   test("escalate on the fixer uses the coder chain", () => {
-    process.env.MODEL_CODER_CHAIN = "groq:big-coder";
-    expect(getRoleTargets("fixer", { escalate: true })).toEqual([{ provider: "groq", model: "big-coder" }]);
+    process.env.MODEL_CODER_CHAIN = "nvidia:big-coder";
+    expect(getRoleTargets("fixer", { escalate: true })).toEqual([{ provider: "nvidia", model: "big-coder" }]);
     expect(getRoleTargets("fixer")[0]?.model).toBe("nvidia/nemotron-3.5-lightning-30b-a3b");
-    expect(getRoleTargets("triage", { escalate: true })[0]?.model).toBe("qwen/qwen3.8-27b");
+    expect(getRoleTargets("triage", { escalate: true })[0]?.model).toBe("nvidia/nemotron-3.5-lightning-30b-a3b");
   });
 
   test("escalate is honoured by chatCompletion", async () => {
-    process.env.GROQ_API_KEY = "gsk_a";
-    process.env.MODEL_CODER_CHAIN = "groq:big-coder";
-    process.env.MODEL_FIXER_CHAIN = "groq:small-fixer";
+    process.env.NVIDIA_API_KEY = "nv_a";
+    process.env.MODEL_CODER_CHAIN = "nvidia:big-coder";
+    process.env.MODEL_FIXER_CHAIN = "nvidia:small-fixer";
     stubFetch(() => jsonResponse(completion("ok")));
     const res = await new MultiModelRouter().chatCompletion({
       role: "fixer",
@@ -443,27 +455,27 @@ describe("role chains and env (M5, M7, M10, M11)", () => {
   });
 
   test("ROUTER_DISABLE_FREE_TIER=1 drops :free targets", () => {
+    process.env.MODEL_PLANNER_CHAIN = "nvidia:vendor/model:free,nvidia:nvidia/nemotron-3-ultra-550b-a55b";
     expect(getRoleTargets("planner").some((t) => t.model.endsWith(":free"))).toBe(true);
     process.env.ROUTER_DISABLE_FREE_TIER = "1";
-    for (const role of ["planner", "coder", "triage", "fixer"] as const) {
-      const targets = getRoleTargets(role);
-      expect(targets.length).toBeGreaterThan(0);
-      expect(targets.some((t) => t.model.endsWith(":free"))).toBe(false);
-    }
+    const filtered = getRoleTargets("planner");
+    expect(filtered.length).toBe(1);
+    expect(filtered.some((t) => t.model.endsWith(":free"))).toBe(false);
+    expect(filtered[0]?.model).toBe("nvidia/nemotron-3-ultra-550b-a55b");
   });
 
   test("provider keys are cached, picked up when a value changes, and deduplicated", () => {
-    process.env.GROQ_API_KEY = "k1";
-    process.env.GROQ_API_KEY_2 = "k2";
-    process.env.GROQ_API_KEYS = "k2, k3";
-    expect(getProviderApiKeys("groq")).toEqual(["k1", "k2", "k3"]);
-    process.env.GROQ_API_KEY = "k9";
-    expect(getProviderApiKeys("groq")).toEqual(["k9", "k2", "k3"]);
+    process.env.NVIDIA_API_KEY = "k1";
+    process.env.NVIDIA_API_KEY_2 = "k2";
+    process.env.NVIDIA_API_KEYS = "k2, k3";
+    expect(getProviderApiKeys("nvidia")).toEqual(["k1", "k2", "k3"]);
+    process.env.NVIDIA_API_KEY = "k9";
+    expect(getProviderApiKeys("nvidia")).toEqual(["k9", "k2", "k3"]);
     // New numbered variables are found after a reset only.
-    process.env.GROQ_API_KEY_7 = "k7";
-    expect(getProviderApiKeys("groq")).toEqual(["k9", "k2", "k3"]);
+    process.env.NVIDIA_API_KEY_7 = "k7";
+    expect(getProviderApiKeys("nvidia")).toEqual(["k9", "k2", "k3"]);
     resetRouterStateForTests();
-    expect(getProviderApiKeys("groq")).toEqual(["k9", "k2", "k7", "k3"]);
+    expect(getProviderApiKeys("nvidia")).toEqual(["k9", "k2", "k7", "k3"]);
   });
 });
 
@@ -476,7 +488,7 @@ describe("message normalisation (M11, C9)", () => {
   });
 
   test("<think> blocks split across stream chunks are neither streamed nor returned", async () => {
-    process.env.GROQ_API_KEY = "gsk_a";
+    process.env.NVIDIA_API_KEY = "nv_a";
     stubFetch(() => sseResponse([delta("<thi"), delta("nk>secret plan</th"), delta("ink>\n"), delta("Hello"), delta(" world"), "[DONE]"]));
     const tokens: StreamTokenChunk[] = [];
     const res = await new MultiModelRouter().chatCompletion({
@@ -491,7 +503,7 @@ describe("message normalisation (M11, C9)", () => {
   });
 
   test("non-stream assistant messages are normalised and stripped", async () => {
-    process.env.GROQ_API_KEY = "gsk_a";
+    process.env.NVIDIA_API_KEY = "nv_a";
     stubFetch(() =>
       jsonResponse(
         completion("<think>hidden</think>Visible", { reasoning: "provider extra", refusal: null }, {
@@ -506,7 +518,7 @@ describe("message normalisation (M11, C9)", () => {
   });
 
   test("outgoing messages carry only chat-completions fields", async () => {
-    process.env.GROQ_API_KEY = "gsk_a";
+    process.env.NVIDIA_API_KEY = "nv_a";
     stubFetch(() => jsonResponse(completion("ok")));
     const withExtras = { role: "assistant", content: "x", reasoning: "leak" } as unknown as { role: "assistant"; content: string };
     await new MultiModelRouter().chatCompletion({ role: "triage", messages: [{ role: "user", content: "hi" }, withExtras] });
@@ -517,7 +529,7 @@ describe("message normalisation (M11, C9)", () => {
   });
 
   test("tool-call ids are generated when missing and unique across calls", async () => {
-    process.env.GROQ_API_KEY = "gsk_a";
+    process.env.NVIDIA_API_KEY = "nv_a";
     let n = 0;
     stubFetch(() => {
       n += 1;
@@ -558,7 +570,7 @@ describe("generateJSON (M6)", () => {
   const Schema = z.object({ title: z.string(), count: z.number() });
 
   test("parses and validates a real response through fetch", async () => {
-    process.env.GROQ_API_KEY = "gsk_a";
+    process.env.NVIDIA_API_KEY = "nv_a";
     stubFetch(() =>
       jsonResponse(completion('```json\n{"title":"t","count":2}\n```', {}, { prompt_tokens: 5, completion_tokens: 6, total_tokens: 11 })),
     );
@@ -574,7 +586,7 @@ describe("generateJSON (M6)", () => {
   });
 
   test("retries once after a schema failure and calls onStreamReset between attempts", async () => {
-    process.env.GROQ_API_KEY = "gsk_a";
+    process.env.NVIDIA_API_KEY = "nv_a";
     let n = 0;
     stubFetch(() => {
       n += 1;
@@ -598,7 +610,7 @@ describe("generateJSON (M6)", () => {
   });
 
   test("throws with router attempts after two schema failures", async () => {
-    process.env.GROQ_API_KEY = "gsk_a";
+    process.env.NVIDIA_API_KEY = "nv_a";
     stubFetch(() => jsonResponse(completion("not json at all")));
     let caught: (Error & { routerAttempts?: Array<{ status: string }> }) | undefined;
     try {
@@ -611,7 +623,7 @@ describe("generateJSON (M6)", () => {
   });
 
   test("sends json_schema for zod 4 schemas and falls back to json_object on 400, cached", async () => {
-    process.env.GROQ_API_KEY = "gsk_a";
+    process.env.NVIDIA_API_KEY = "nv_a";
     const V4Schema = z4.object({ title: z4.string(), tags: z4.array(z4.string()) });
     stubFetch((req) => {
       const rf = req.body.response_format as { type: string } | undefined;
@@ -641,12 +653,157 @@ describe("generateJSON (M6)", () => {
   });
 
   test("json_object is dropped to plain when response_format is rejected", async () => {
-    process.env.GROQ_API_KEY = "gsk_a";
+    process.env.NVIDIA_API_KEY = "nv_a";
     stubFetch((req) =>
       req.body.response_format ? new Response("response_format not allowed", { status: 400 }) : jsonResponse(completion('{"title":"p","count":1}')),
     );
     const res = await new MultiModelRouter().generateJSON({ role: "triage", schema: Schema, messages: [{ role: "user", content: "x" }] });
     expect(res.data).toEqual({ title: "p", count: 1 });
     expect(requests.at(-1)?.body.response_format).toBeUndefined();
+  });
+});
+
+describe("local gemini-cli and prod bedrock routing", () => {
+  test("uses gemini-cli in local dev when USE_GEMINI_CLI=1 and converts tool_calls JSON", async () => {
+    process.env.USE_GEMINI_CLI = "1";
+    process.env.NODE_ENV = "development";
+    expect(isGeminiCliEnabled()).toBe(true);
+    expect(getRoleTargets("coder")[0]).toEqual({ provider: "gemini-cli", model: "auto" });
+
+    let capturedStdin = "";
+    let capturedArgs: string[] = [];
+    setGeminiCliRunnerForTests(async (args, stdin) => {
+      capturedArgs = args;
+      capturedStdin = stdin;
+      return {
+        exitCode: 0,
+        stderr: "",
+        stdout: JSON.stringify({
+          response: JSON.stringify({
+            content: null,
+            tool_calls: [{ name: "writeFile", arguments: { path: "src/app/page.tsx", content: "ok" } }],
+          }),
+          stats: {
+            models: {
+              "gemini-2.5-pro": { tokens: { prompt: 120, candidates: 35, total: 155 } },
+            },
+          },
+        }),
+      };
+    });
+
+    const res = await new MultiModelRouter().chatCompletion({
+      role: "coder",
+      messages: [{ role: "user", content: "Create page.tsx" }],
+      tools: [
+        {
+          type: "function",
+          function: {
+            name: "writeFile",
+            description: "Write a file",
+            parameters: { type: "object", properties: { path: { type: "string" } } },
+          },
+        },
+      ],
+    });
+
+    expect(res.provider).toBe("gemini-cli");
+    expect(capturedArgs).toContain("--input-format");
+    expect(capturedArgs).toContain("--output-format");
+    expect(capturedArgs).toContain("stream-json");
+    expect(capturedArgs).not.toContain("--model");
+    expect(JSON.parse(capturedStdin).event).toBe("user");
+    expect(capturedStdin).toContain("writeFile");
+    expect(res.message.tool_calls?.length).toBe(1);
+    expect(res.message.tool_calls?.[0]?.function.name).toBe("writeFile");
+    expect(JSON.parse(res.message.tool_calls?.[0]?.function.arguments ?? "{}")).toEqual({
+      path: "src/app/page.tsx",
+      content: "ok",
+    });
+    expect(res.usage).toEqual({ promptTokens: 120, completionTokens: 35, totalTokens: 155 });
+  });
+
+  test("parses agy NDJSON stream-json result and passes --json-schema for generateJSON", async () => {
+    process.env.USE_GEMINI_CLI = "1";
+    process.env.NODE_ENV = "development";
+
+    let capturedArgs: string[] = [];
+    setGeminiCliRunnerForTests(async (args) => {
+      capturedArgs = args;
+      return {
+        exitCode: 0,
+        stderr: "",
+        stdout: [
+          JSON.stringify({ event: "init", conversation_id: "conv-1" }),
+          JSON.stringify({
+            event: "result",
+            result: {
+              status: "SUCCESS",
+              response: JSON.stringify({ title: "Agy Plan", count: 3 }),
+              structured_output: { title: "Agy Plan", count: 3 },
+              usage: { input_tokens: 90, output_tokens: 18, total_tokens: 108 },
+            },
+          }),
+        ].join("\n"),
+      };
+    });
+
+    const PlanSchema = z.object({ title: z.string(), count: z.number() });
+    const res = await new MultiModelRouter().generateJSON({
+      role: "planner",
+      schema: PlanSchema,
+      messages: [{ role: "user", content: "Plan something" }],
+    });
+
+    expect(res.provider).toBe("gemini-cli");
+    expect(res.data).toEqual({ title: "Agy Plan", count: 3 });
+    expect(res.totalTokens).toBe(108);
+    expect(capturedArgs).toContain("--json-schema");
+  });
+
+  test("falls back from gemini-cli to nvidia when gemini-cli fails", async () => {
+    process.env.USE_GEMINI_CLI = "1";
+    process.env.NODE_ENV = "development";
+    process.env.NVIDIA_API_KEY = "nv_a";
+
+    setGeminiCliRunnerForTests(async () => ({
+      exitCode: 1,
+      stdout: "",
+      stderr: "gemini auth expired",
+    }));
+    stubFetch(() => jsonResponse(completion("fallback from nvidia")));
+
+    const res = await new MultiModelRouter().chatCompletion({
+      role: "planner",
+      messages: [{ role: "user", content: "Plan app" }],
+    });
+
+    expect(res.provider).toBe("nvidia");
+    expect(res.message.content).toBe("fallback from nvidia");
+    expect(res.attempts?.[0]?.provider).toBe("gemini-cli");
+    expect(res.attempts?.[0]?.status).toBe("NETWORK_ERROR");
+  });
+
+  test("excludes gemini-cli in production even if USE_GEMINI_CLI=1, and routes Bedrock Mantle with AWS_BEARER_TOKEN_BEDROCK", async () => {
+    process.env.NODE_ENV = "production";
+    process.env.USE_GEMINI_CLI = "1";
+    process.env.AWS_BEARER_TOKEN_BEDROCK = "bedrock_bearer_123";
+    process.env.AWS_REGION = "us-west-2";
+
+    expect(isGeminiCliEnabled()).toBe(false);
+    expect(getProviderApiKeys("gemini-cli")).toEqual([]);
+    const targets = getRoleTargets("planner");
+    expect(targets.some((t) => t.provider === "gemini-cli")).toBe(false);
+    expect(targets[0]?.provider).toBe("bedrock");
+
+    stubFetch(() => jsonResponse(completion("hello from bedrock")));
+    const res = await new MultiModelRouter().chatCompletion({
+      role: "planner",
+      messages: [{ role: "user", content: "hi" }],
+    });
+
+    expect(res.provider).toBe("bedrock");
+    expect(requests[0]?.url).toBe("https://bedrock-mantle.us-west-2.api.aws/v1/chat/completions");
+    expect(requests[0]?.auth).toBe("Bearer bedrock_bearer_123");
   });
 });

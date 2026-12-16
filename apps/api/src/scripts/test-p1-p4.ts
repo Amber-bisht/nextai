@@ -38,7 +38,7 @@ class CapturingMockRouter extends MultiModelRouter {
   override async generateJSON<T>(params: {
     role: "planner" | "coder" | "triage" | "fixer";
     messages: ChatMessage[];
-  }): Promise<{ data: T; provider: "openrouter" | "nvidia" | "groq"; model: string; totalTokens: number }> {
+  }): Promise<{ data: T; provider: "nvidia" | "bedrock" | "gemini-cli"; model: string; totalTokens: number }> {
     this.capturedMessages.push(...params.messages);
     if (params.role === "planner") {
       return {
@@ -74,7 +74,7 @@ model Item {
     }
     return {
       data: { questions: [] } as T,
-      provider: "groq",
+      provider: "nvidia",
       model: "mock-triage",
       totalTokens: 5,
     };
@@ -88,7 +88,7 @@ model Item {
     if (params.role === "coder" && this.coderStep === 0) {
       this.coderStep++;
       return {
-        provider: "openrouter",
+        provider: "nvidia",
         model: "mock-coder",
         usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 },
         message: {
@@ -129,7 +129,7 @@ export async function GET() {
       };
     }
     return {
-      provider: "openrouter",
+      provider: "nvidia",
       model: "mock-coder",
       message: { role: "assistant", content: "Done." },
     };

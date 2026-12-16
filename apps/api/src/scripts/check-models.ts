@@ -1,3 +1,4 @@
+import { isGeminiCliEnabled } from "../harness/gemini-cli";
 import { getProviderApiKeys, getRoleTargets, type AgentRole, type ProviderId } from "../harness/router";
 
 interface ProviderModelItem {
@@ -19,17 +20,30 @@ interface ProbeResult {
   rateLimits: Record<string, string>;
 }
 
-const CHAT_ENDPOINTS: Record<ProviderId, string> = {
-  nvidia: "https://integrate.api.nvidia.com/v1/chat/completions",
-  groq: "https://api.groq.com/openai/v1/chat/completions",
-  openrouter: "https://openrouter.ai/api/v1/chat/completions",
-};
+type HttpProviderId = Exclude<ProviderId, "gemini-cli">;
 
-const MODELS_ENDPOINTS: Record<ProviderId, string> = {
-  nvidia: "https://integrate.api.nvidia.com/v1/models",
-  groq: "https://api.groq.com/openai/v1/models",
-  openrouter: "https://openrouter.ai/api/v1/models",
-};
+function resolveBedrockChatEndpoint(): string {
+  const override = process.env.BEDROCK_BASE_URL?.trim() || process.env.BEDROCK_ENDPOINT?.trim();
+  if (override) {
+    return override.endsWith("/chat/completions") ? override : `${override.replace(/\/+$/, "")}/chat/completions`;
+  }
+  const region = process.env.AWS_REGION?.trim() || process.env.BEDROCK_REGION?.trim() || "us-east-1";
+  return `https://bedrock-mantle.${region}.api.aws/v1/chat/completions`;
+}
+
+function resolveChatEndpoint(provider: HttpProviderId): string {
+  return provider === "bedrock"
+    ? resolveBedrockChatEndpoint()
+    : "https://integrate.api.nvidia.com/v1/chat/completions";
+}
+
+function resolveModelsEndpoint(provider: HttpProviderId): string {
+  if (provider === "bedrock") {
+    const region = process.env.AWS_REGION?.trim() || process.env.BEDROCK_REGION?.trim() || "us-east-1";
+    return `https://bedrock-mantle.${region}.api.aws/v1/models`;
+  }
+  return "https://integrate.api.nvidia.com/v1/models";
+}
 
 function getKey(provider: ProviderId): string | undefined {
   return getProviderApiKeys(provider)[0];
@@ -50,10 +64,10 @@ function extractRateLimitHeaders(headers: Headers): Record<string, string> {
   return out;
 }
 
-async function fetchModelList(provider: ProviderId): Promise<ProviderModelItem[]> {
+async function fetchModelList(provider: HttpProviderId): Promise<ProviderModelItem[]> {
   const key = getKey(provider);
   if (!key) return [];
-  const res = await fetch(MODELS_ENDPOINTS[provider], {
+  const res = await fetch(resolveModelsEndpoint(provider), {
     headers: { Authorization: `Bearer ${key}` },
     signal: AbortSignal.timeout(15_000),
   });
@@ -64,19 +78,20 @@ async function fetchModelList(provider: ProviderId): Promise<ProviderModelItem[]
   return json.data ?? [];
 }
 
-async function fetchOpenRouterKeyInfo(): Promise<Record<string, unknown> | null> {
-  const key = getKey("openrouter");
-  if (!key) return null;
-  const res = await fetch("https://openrouter.ai/api/v1/key", {
-    headers: { Authorization: `Bearer ${key}` },
-    signal: AbortSignal.timeout(10_000),
-  });
-  if (!res.ok) return null;
-  const json = (await res.json()) as { data?: Record<string, unknown> };
-  return json.data ?? null;
-}
-
 async function probeModel(provider: ProviderId, model: string): Promise<ProbeResult> {
+  if (provider === "gemini-cli") {
+    return {
+      provider,
+      model,
+      ok: isGeminiCliEnabled(),
+      status: isGeminiCliEnabled() ? 200 : 0,
+      latencyMs: 0,
+      reply: isGeminiCliEnabled() ? "local gemini-cli enabled" : undefined,
+      error: isGeminiCliEnabled() ? undefined : "gemini-cli disabled or not installed",
+      rateLimits: {},
+    };
+  }
+
   const key = getKey(provider);
   if (!key) {
     return {
@@ -94,14 +109,10 @@ async function probeModel(provider: ProviderId, model: string): Promise<ProbeRes
     "Content-Type": "application/json",
     Authorization: `Bearer ${key}`,
   };
-  if (provider === "openrouter") {
-    headers["HTTP-Referer"] = process.env.WEB_ORIGIN ?? "http://localhost:3000";
-    headers["X-Title"] = "nextai-model-check";
-  }
 
   const start = Date.now();
   try {
-    const res = await fetch(CHAT_ENDPOINTS[provider], {
+    const res = await fetch(resolveChatEndpoint(provider), {
       method: "POST",
       headers,
       body: JSON.stringify({
@@ -185,27 +196,20 @@ export async function mapWithConcurrency<T, R>(
 
 async function main() {
   console.log("=== ENV KEY STATUS ===");
-  for (const p of ["nvidia", "groq", "openrouter"] as const) {
+  for (const p of ["nvidia", "bedrock"] as const) {
     const count = getProviderApiKeys(p).length;
     console.log(`- ${p.toUpperCase()}: ${count > 0 ? `${count} unique key(s) configured` : "MISSING"}`);
   }
-
-  console.log("\n=== OPENROUTER KEY & QUOTA ===");
-  const orKey = await fetchOpenRouterKeyInfo().catch(() => null);
-  console.log(JSON.stringify(orKey, null, 2));
+  console.log(`- GEMINI-CLI (local): ${isGeminiCliEnabled() ? "ENABLED" : "DISABLED / NOT INSTALLED"}`);
 
   console.log("\n=== LIVE PROVIDER MODEL CATALOGS ===");
-  const [nvidiaModels, groqModels, openrouterModels] = await Promise.all([
+  const [nvidiaModels, bedrockModels] = await Promise.all([
     fetchModelList("nvidia").catch((e) => {
       console.error("nvidia catalog error:", e);
       return [] as ProviderModelItem[];
     }),
-    fetchModelList("groq").catch((e) => {
-      console.error("groq catalog error:", e);
-      return [] as ProviderModelItem[];
-    }),
-    fetchModelList("openrouter").catch((e) => {
-      console.error("openrouter catalog error:", e);
+    fetchModelList("bedrock").catch((e) => {
+      console.error("bedrock catalog error:", e);
       return [] as ProviderModelItem[];
     }),
   ]);
@@ -220,39 +224,17 @@ async function main() {
     ),
   );
 
-  console.log(`\n[GROQ] Total models: ${groqModels.length}`);
-  console.log(
-    "Groq models:",
-    JSON.stringify(
-      groqModels.map((m) => ({
-        id: m.id,
-        context_window: m.context_window,
-        owned_by: m.owned_by,
-      })),
-      null,
-      2,
-    ),
-  );
-
-  const orFree = openrouterModels.filter(
-    (m) =>
-      m.id.endsWith(":free") ||
-      (m.pricing?.prompt === "0" && m.pricing?.completion === "0"),
-  );
-  console.log(
-    `\n[OPENROUTER] Total models: ${openrouterModels.length} | Free-tier (:free) models: ${orFree.length}`,
-  );
-  console.log(
-    "OpenRouter :free models:",
-    JSON.stringify(
-      orFree.map((m) => ({
-        id: m.id,
-        context_length: m.context_length,
-      })),
-      null,
-      2,
-    ),
-  );
+  if (bedrockModels.length > 0) {
+    console.log(`\n[BEDROCK] Total models: ${bedrockModels.length}`);
+    console.log(
+      "Bedrock models:",
+      JSON.stringify(
+        bedrockModels.map((m) => m.id).sort(),
+        null,
+        2,
+      ),
+    );
+  }
 
   // Collect all configured role targets + extra top candidates to probe live
   const seen = new Set<string>();
@@ -274,16 +256,13 @@ async function main() {
     }
   }
 
-  // Probe ALL live chat models from each provider (excluding embed/whisper/tts/guard/lyria)
+  // Probe ALL live chat models from configured HTTP providers (excluding embed/whisper/tts/guard/lyria)
   const SKIP_RE = /(embed|whisper|orpheus|guard|lyria|parse|ocr|rerank|safety)/i;
   for (const m of nvidiaModels) {
     if (!SKIP_RE.test(m.id)) addTarget("nvidia", m.id, "live");
   }
-  for (const m of groqModels) {
-    if (!SKIP_RE.test(m.id)) addTarget("groq", m.id, "live");
-  }
-  for (const m of orFree) {
-    if (!SKIP_RE.test(m.id)) addTarget("openrouter", m.id, "live");
+  for (const m of bedrockModels) {
+    if (!SKIP_RE.test(m.id)) addTarget("bedrock", m.id, "live");
   }
 
   console.log("\n=== LIVE COMPLETION PROBES & RATE-LIMIT HEADERS ===");

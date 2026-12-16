@@ -38,14 +38,14 @@ describe("Session Inspector (/api/sessions & telemetry capture)", () => {
   });
 
   test("MultiModelRouter captures HTTP 429 fallback attempt chain and TTFT latency", async () => {
-    const prevGroq = process.env.GROQ_API_KEY;
+    const prevBedrock = process.env.BEDROCK_API_KEY;
     const prevNvidia = process.env.NVIDIA_API_KEY;
-    const prevOpenRouter = process.env.OPENROUTER_API_KEY;
+    const prevGeminiCli = process.env.USE_GEMINI_CLI;
     const prevFetch = globalThis.fetch;
 
-    process.env.GROQ_API_KEY = "gsk_fake_test_key_12345";
+    process.env.USE_GEMINI_CLI = "0";
+    process.env.BEDROCK_API_KEY = "bdr_fake_test_key_12345";
     process.env.NVIDIA_API_KEY = "nvapi-fake-test-key-67890";
-    delete process.env.OPENROUTER_API_KEY;
 
     let callNum = 0;
     globalThis.fetch = (async () => {
@@ -73,18 +73,19 @@ describe("Session Inspector (/api/sessions & telemetry capture)", () => {
       expect(res.usage?.totalTokens).toBe(135);
       expect(res.durationMs).toBeGreaterThanOrEqual(0);
       expect(res.attempts?.length).toBe(2);
-      expect(res.attempts?.[0]?.provider).toBe("groq");
+      expect(res.attempts?.[0]?.provider).toBe("bedrock");
       expect(res.attempts?.[0]?.status).toBe("HTTP_ERROR");
       expect(res.attempts?.[0]?.httpStatus).toBe(429);
       expect(res.attempts?.[1]?.provider).toBe("nvidia");
       expect(res.attempts?.[1]?.status).toBe("OK");
     } finally {
       globalThis.fetch = prevFetch;
-      if (prevGroq === undefined) delete process.env.GROQ_API_KEY;
-      else process.env.GROQ_API_KEY = prevGroq;
+      if (prevBedrock === undefined) delete process.env.BEDROCK_API_KEY;
+      else process.env.BEDROCK_API_KEY = prevBedrock;
       if (prevNvidia === undefined) delete process.env.NVIDIA_API_KEY;
       else process.env.NVIDIA_API_KEY = prevNvidia;
-      if (prevOpenRouter !== undefined) process.env.OPENROUTER_API_KEY = prevOpenRouter;
+      if (prevGeminiCli === undefined) delete process.env.USE_GEMINI_CLI;
+      else process.env.USE_GEMINI_CLI = prevGeminiCli;
     }
   });
 
@@ -135,7 +136,7 @@ describe("Session Inspector (/api/sessions & telemetry capture)", () => {
           ttftMs: 42,
           attempts: [
             {
-              provider: "groq",
+              provider: "bedrock",
               model: "mock-fallback-0",
               keyIndex: 1,
               status: "HTTP_ERROR",
