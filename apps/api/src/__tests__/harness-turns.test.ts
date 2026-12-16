@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { buildDesignCssBlock } from "../harness/prompts";
 import type { ChatMessage } from "../harness/router";
 import {
   appendConversationTurn,
@@ -617,5 +618,91 @@ describe("helpers", () => {
     });
     expect(asked.state.conversationTurns?.at(-1)?.answer).toBe("Yes, the home page is ready.");
     expect(asked.state.conversationTurns?.at(-1)?.answer).not.toContain("<tool_call>");
+  });
+
+  test("buildDesignCssBlock places :root.dark/.dark after :root so dark theme CSS variables override light mode", () => {
+    const css = buildDesignCssBlock({
+      multiTheme: true,
+      themeMode: "system",
+      lightTheme: { palettePreset: "modern-slate" },
+      darkTheme: { palettePreset: "rose-editorial" },
+      styleMood: "saas",
+      fontStyle: "sans",
+      palettePreset: "modern-slate",
+    });
+    const rootIdx = css.indexOf(":root {");
+    const darkIdx = css.indexOf(":root.dark,\n.dark {");
+    expect(rootIdx).toBeGreaterThan(-1);
+    expect(darkIdx).toBeGreaterThan(rootIdx);
+    expect(css).toContain("--app-bg: #FFFFFF;");
+    expect(css).toContain("--app-bg: #13070B;");
+  });
+
+  test("applyGoogleOAuthEnvSpecs & interactive Fast-Build pause show optional OAuth keys + exact callback URL", async () => {
+    const {
+      applyGoogleOAuthEnvSpecs,
+      stripPlatformOnlyProvisioningSecrets,
+      SUPABASE_GOOGLE_CLIENT_ID_KEY,
+      SUPABASE_GOOGLE_CLIENT_SECRET_KEY,
+    } = await import("../harness/run-types");
+
+    const ref = "wxpiezvakooferwxzhvp";
+    const { spec, injectedOptionalOAuthSpecs } = applyGoogleOAuthEnvSpecs(
+      {
+        ...SIMPLE_SPEC,
+        envSpecs: [{ name: "GOOGLE_CLIENT_ID", valueType: "string", required: true, description: "legacy" }],
+      },
+      {
+        hasDatabase: true,
+        supabaseProjectRef: ref,
+        envKeys: [],
+        prompt: "Build an e-commerce store with Google login and admin panel",
+      },
+    );
+    expect(injectedOptionalOAuthSpecs).toHaveLength(2);
+    expect(spec.envSpecs?.some((e) => e.name === "GOOGLE_CLIENT_ID")).toBe(false);
+    const idSpec = spec.envSpecs?.find((e) => e.name === SUPABASE_GOOGLE_CLIENT_ID_KEY);
+    expect(idSpec?.required).toBe(false);
+    expect(idSpec?.description).toContain(`https://${ref}.supabase.co/auth/v1/callback`);
+
+    expect(
+      stripPlatformOnlyProvisioningSecrets({
+        DATABASE_URL: "postgresql://db",
+        [SUPABASE_GOOGLE_CLIENT_ID_KEY]: "cid",
+        [SUPABASE_GOOGLE_CLIENT_SECRET_KEY]: "sec",
+      }),
+    ).toEqual({ DATABASE_URL: "postgresql://db" });
+
+    const fake = makeGitFakeSandbox({ files: BASE_FILES, exec: tscByMarker });
+    const router = new StubRouter({
+      json: () => SIMPLE_SPEC,
+      chat: () => reply("Done."),
+    });
+    const runner = new HarnessRunner(router, fakeProvider(fake.sandbox), { maxRepairRetries: 0 });
+    const paused = await runner.run({
+      runId: "run-google-oauth-fast-build",
+      prompt: "Build an e-commerce store with Google login",
+      supabaseProjectId: ref,
+      supabaseDbPassword: "pg-secret-password",
+      clarificationAnswers: { auth_flow: "Google + Email login" },
+      requirePlanApproval: false,
+      interactiveMode: true,
+      siteNameProvided: true,
+      design: {
+        multiTheme: false,
+        themeMode: "light",
+        lightTheme: { palettePreset: "modern-slate" },
+        styleMood: "saas",
+        fontStyle: "sans",
+        palettePreset: "modern-slate",
+      },
+      keepServerAlive: false,
+    });
+    expect(paused.state.phase).toBe("AWAITING_PLAN_APPROVAL");
+    expect(paused.state.events.at(-1)?.message).toContain(`https://${ref}.supabase.co/auth/v1/callback`);
+    expect(paused.state.appSpec?.envSpecs?.map((s) => s.name)).toEqual([
+      SUPABASE_GOOGLE_CLIENT_ID_KEY,
+      SUPABASE_GOOGLE_CLIENT_SECRET_KEY,
+    ]);
   });
 });

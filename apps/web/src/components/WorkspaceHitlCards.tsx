@@ -1,10 +1,11 @@
 "use client";
 
-import { memo, type FormEvent } from "react";
+import { memo, useState, type FormEvent } from "react";
 import {
   AlertTriangle,
   ArrowRight,
   Check,
+  Copy,
   Eye,
   EyeOff,
   HelpCircle,
@@ -565,6 +566,17 @@ export const PlanApprovalCard = memo(function PlanApprovalCard({
   const routes = editedPlan.routes ?? [];
   const dbTables = editedPlan.dbTables ?? [];
   const feedbackTooShort = planFeedback.trim().length < MIN_REPLAN_FEEDBACK_CHARS;
+  const [copiedCallbackUrl, setCopiedCallbackUrl] = useState(false);
+
+  const handleCopyCallbackUrl = async (url: string) => {
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedCallbackUrl(true);
+      setTimeout(() => setCopiedCallbackUrl(false), 2000);
+    } catch {
+      // Clipboard API unavailable
+    }
+  };
 
   return (
     <Card size="sm" className="border-primary/50 ring-primary/30 bg-card font-sans">
@@ -729,6 +741,44 @@ export const PlanApprovalCard = memo(function PlanApprovalCard({
                         {spec.description}
                       </p>
                     )}
+
+                    {spec.name === "SUPABASE_GOOGLE_CLIENT_ID" &&
+                      (() => {
+                        const cbMatch = spec.description?.match(/https:\/\/[^\s]+\/auth\/v1\/callback/);
+                        if (!cbMatch) return null;
+                        const callbackUrl = cbMatch[0];
+                        return (
+                          <div className="flex items-center justify-between gap-2 rounded border border-border/80 bg-background px-2.5 py-1.5 text-[11px]">
+                            <div className="min-w-0 flex-1">
+                              <span className="text-[10px] uppercase tracking-wider text-muted-foreground block">
+                                Authorized Redirect URI (Google Cloud Console)
+                              </span>
+                              <code className="block truncate font-mono text-primary select-all">
+                                {callbackUrl}
+                              </code>
+                            </div>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              onClick={() => handleCopyCallbackUrl(callbackUrl)}
+                              className="h-7 px-2 text-[10px] gap-1 shrink-0"
+                            >
+                              {copiedCallbackUrl ? (
+                                <>
+                                  <Check className="w-3 h-3 text-emerald-400" />
+                                  Copied
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="w-3 h-3" />
+                                  Copy URI
+                                </>
+                              )}
+                            </Button>
+                          </div>
+                        );
+                      })()}
 
                     {spec.valueType === "boolean" ? (
                       <Select

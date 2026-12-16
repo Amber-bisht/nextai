@@ -3,6 +3,8 @@ import { computeRemoteDeletions, createRepoAndPush, pushFilesToExistingRepoUrl }
 import {
   buildPostgresPoolConfigs,
   buildSupabasePostgresUrls,
+  configureSupabaseGoogleOAuth,
+  fetchSupabaseAuthProviders,
   fetchSupabaseRuntimeEnv,
   getSupabaseProject,
   isSslUnsupportedError,
@@ -248,5 +250,39 @@ describe("infra/supabase", () => {
 
     expect(isSslUnsupportedError("The server does not support SSL connections")).toBe(true);
     expect(isSslUnsupportedError("password authentication failed for user")).toBe(false);
+  });
+
+  test("configureSupabaseGoogleOAuth sends PATCH /projects/:ref/config/auth", async () => {
+    const calls = stubFetch(() => ({ external_google_enabled: true }));
+    await configureSupabaseGoogleOAuth({
+      token: "sbp_tok",
+      projectRef: REF,
+      clientId: "123.apps.googleusercontent.com",
+      clientSecret: "GOCSPX-secret",
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.method).toBe("PATCH");
+    expect(calls[0]!.url).toBe(`https://api.supabase.com/v1/projects/${REF}/config/auth`);
+    expect(calls[0]!.body).toEqual({
+      external_google_enabled: true,
+      external_google_client_id: "123.apps.googleusercontent.com",
+      external_google_secret: "GOCSPX-secret",
+    });
+  });
+
+  test("fetchSupabaseAuthProviders resolves live enabled providers and handles failures cleanly", async () => {
+    stubFetch((req) => {
+      expect(req.url).toBe(`https://${REF}.supabase.co/auth/v1/settings`);
+      return { external: { email: true, google: false, github: true } };
+    });
+    expect(await fetchSupabaseAuthProviders(`https://${REF}.supabase.co/`, "anon-k")).toEqual({
+      email: true,
+      google: false,
+      github: true,
+    });
+
+    stubFetch(() => new Response("error", { status: 500 }));
+    expect(await fetchSupabaseAuthProviders(`https://${REF}.supabase.co`, "anon-k")).toBeNull();
+    expect(await fetchSupabaseAuthProviders("", "anon-k")).toBeNull();
   });
 });

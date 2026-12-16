@@ -314,6 +314,7 @@ export async function runVerifyAndRepairLoop(p: RepairLoopParams): Promise<Repai
             agentsMd: p.agentsMd,
             designSummary: p.designSummary,
             envManifest: p.envManifest,
+            googleOAuthEnabled: p.uiPolicy?.googleOAuthEnabled,
           }),
         },
         {

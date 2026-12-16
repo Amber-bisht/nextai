@@ -361,4 +361,19 @@ export async function GET() {
     ]);
     expect(customized.some((v) => v.rule === "no-untouched-template-home")).toBe(false);
   });
+
+  test("scanAntiLegacyAndSecrets blocks Google OAuth UI calls when googleOAuthEnabled is false", () => {
+    const loginFile = [
+      {
+        path: "src/app/login/page.tsx",
+        content:
+          `export function Login() { return <button onClick={() => supabase.auth.signInWithOAuth({ provider: "google" })}>Google</button>; }\n`,
+      },
+    ];
+    const blocked = scanAntiLegacyAndSecrets(loginFile, { googleOAuthEnabled: false });
+    expect(blocked.some((v) => v.rule === "no-disabled-oauth-provider")).toBe(true);
+
+    const allowedWhenEnabled = scanAntiLegacyAndSecrets(loginFile, { googleOAuthEnabled: true });
+    expect(allowedWhenEnabled.some((v) => v.rule === "no-disabled-oauth-provider")).toBe(false);
+  });
 });

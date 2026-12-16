@@ -320,26 +320,116 @@ export async function ensureSupabaseStorageBucket(
   isPublic = true,
 ): Promise<void> {
   if (!supabaseUrl || !serviceRoleKey || !bucketName.trim()) return;
+  const baseUrl = supabaseUrl.trim().replace(/\/+$/, "");
   const safeBucket = bucketName.trim().toLowerCase().replace(/[^a-z0-9._-]/g, "-");
-  const res = await fetch(`${supabaseUrl}/storage/v1/bucket`, {
+  const headers = {
+    Authorization: `Bearer ${serviceRoleKey}`,
+    apikey: serviceRoleKey,
+    "Content-Type": "application/json",
+  };
+  const payload = JSON.stringify({
+    id: safeBucket,
+    name: safeBucket,
+    public: isPublic,
+  });
+
+  const res = await fetch(`${baseUrl}/storage/v1/bucket`, {
     method: "POST",
-    headers: {
-      Authorization: `Bearer ${serviceRoleKey}`,
-      apikey: serviceRoleKey,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      id: safeBucket,
-      name: safeBucket,
-      public: isPublic,
-    }),
+    headers,
+    body: payload,
     signal: AbortSignal.timeout(15_000),
   });
 
-  if (res.ok || res.status === 409) return;
-  const body = await res.text().catch(() => "");
-  if (body.toLowerCase().includes("already exists")) return;
+  if (res.ok) return;
+  const body = res.status === 409 ? "" : await res.text().catch(() => "");
+  if (res.status === 409 || body.toLowerCase().includes("already exists")) {
+    // A bucket pre-created as private returns 404 NoSuchBucket on /object/public/*.
+    // Upgrade existing buckets to public whenever a caller explicitly needs public access.
+    if (isPublic) {
+      const upd = await fetch(`${baseUrl}/storage/v1/bucket/${encodeURIComponent(safeBucket)}`, {
+        method: "PUT",
+        headers,
+        body: payload,
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (!upd.ok) {
+        const updBody = await upd.text().catch(() => "");
+        throw new Error(`Supabase Storage bucket "${safeBucket}" update failed (${upd.status}): ${updBody.slice(0, 200)}`);
+      }
+    }
+    return;
+  }
   throw new Error(`Supabase Storage bucket "${safeBucket}" failed (${res.status}): ${body.slice(0, 200)}`);
+}
+
+export interface SupabaseAuthProvidersStatus {
+  email: boolean;
+  google: boolean;
+  github: boolean;
+}
+
+/**
+ * Enables and configures Google OAuth on a linked Supabase project via the
+ * Supabase Management API (`PATCH /v1/projects/{ref}/config/auth`).
+ * Credentials stay strictly server-side here and must not be written into sandbox `.env.local`.
+ */
+export async function configureSupabaseGoogleOAuth(params: {
+  token: string;
+  projectRef: string;
+  clientId: string;
+  clientSecret: string;
+}): Promise<void> {
+  const safeRef = assertProjectRef(params.projectRef);
+  const clientId = params.clientId.trim();
+  const clientSecret = params.clientSecret.trim();
+  if (!clientId || !clientSecret) {
+    throw new Error("Both SUPABASE_GOOGLE_CLIENT_ID and SUPABASE_GOOGLE_CLIENT_SECRET are required.");
+  }
+  await supaFetch<unknown>(params.token, `/projects/${safeRef}/config/auth`, {
+    method: "PATCH",
+    body: JSON.stringify({
+      external_google_enabled: true,
+      external_google_client_id: clientId,
+      external_google_secret: clientSecret,
+    }),
+  });
+}
+
+/**
+ * Queries the Supabase GoTrue public settings endpoint (`/auth/v1/settings`)
+ * to inspect which auth providers are actually enabled live on the project.
+ * Returns `null` when URL/anon key are missing or the endpoint cannot be reached.
+ */
+export async function fetchSupabaseAuthProviders(
+  supabaseUrl?: string,
+  anonKey?: string,
+): Promise<SupabaseAuthProvidersStatus | null> {
+  const baseUrl = supabaseUrl?.trim().replace(/\/+$/, "");
+  const key = anonKey?.trim();
+  if (!baseUrl || !key) return null;
+  try {
+    const res = await fetch(`${baseUrl}/auth/v1/settings`, {
+      method: "GET",
+      headers: {
+        apikey: key,
+        Authorization: `Bearer ${key}`,
+      },
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json().catch(() => null)) as {
+      external?: Record<string, unknown>;
+    } | null;
+    const ext = data?.external;
+    if (!ext || typeof ext !== "object") return null;
+    return {
+      email: ext.email !== false,
+      google: ext.google === true,
+      github: ext.github === true,
+    };
+  } catch {
+    return null;
+  }
 }
 
 /**

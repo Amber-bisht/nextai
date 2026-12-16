@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { setImageGeneratorForTests } from "../harness/image-gen";
 import { executeCodingTool, syncUploadedAssetsToSandboxAndStorage } from "../harness/tools";
+import { ensureSupabaseStorageBucket } from "../infra/supabase";
 import { makeGitFakeSandbox } from "./harness-fakes";
 
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 1]);
@@ -149,5 +150,34 @@ describe("Nano Banana generateImage tool, Supabase Storage upload, and image.jso
     });
     expect(skipEntries).toEqual([{ title: "brand logo", url: "/assets/logo.png" }]);
     expect(JSON.parse(skipBox.files.get("public/assets/image.json") ?? "[]")).toEqual(skipEntries);
+  });
+
+  test("ensureSupabaseStorageBucket upgrades an existing private bucket (409) to public when isPublic=true", async () => {
+    const calls: Array<{ method: string; url: string; body: string }> = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const method = init?.method ?? "GET";
+      const url = String(input);
+      calls.push({ method, url, body: String(init?.body ?? "") });
+      if (method === "POST") {
+        return new Response(JSON.stringify({ statusCode: "409", message: "The resource already exists" }), {
+          status: 409,
+        });
+      }
+      return new Response(JSON.stringify({ message: "Successfully updated" }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    await ensureSupabaseStorageBucket("https://demo-proj.supabase.co", "sb_service_key_test", "product-images", true);
+    expect(calls).toEqual([
+      {
+        method: "POST",
+        url: "https://demo-proj.supabase.co/storage/v1/bucket",
+        body: JSON.stringify({ id: "product-images", name: "product-images", public: true }),
+      },
+      {
+        method: "PUT",
+        url: "https://demo-proj.supabase.co/storage/v1/bucket/product-images",
+        body: JSON.stringify({ id: "product-images", name: "product-images", public: true }),
+      },
+    ]);
   });
 });

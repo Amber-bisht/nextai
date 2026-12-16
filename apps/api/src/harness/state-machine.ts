@@ -3,7 +3,9 @@ import type { RunningServer, SandboxInstance, SandboxProvider } from "../infra/s
 import { captureSandboxSnapshot } from "../infra/snapshots";
 import {
   buildSupabasePostgresUrls,
+  configureSupabaseGoogleOAuth,
   ensureSupabaseStorageBucket,
+  fetchSupabaseAuthProviders,
   getSupabaseProject,
   getSupabaseProjectEnv,
   runSupabaseSql,
@@ -26,6 +28,7 @@ import {
   sanitizeAssetFilename,
   sanitizeEnvVars,
   sanitizePromptInput,
+  type UiGuardPolicy,
 } from "./guardrails";
 import {
   analyzePreflight,
@@ -35,12 +38,12 @@ import {
   type PreflightOutcome,
 } from "./preflight";
 import {
+  buildAppRuntimeEnvManifest,
   buildAskSystemPrompt,
   buildAssetsPromptBlock,
   buildCoderSystemPrompt,
   buildDesignCssBlock,
   buildDesignPromptSummary,
-  buildEnvManifestPrompt,
   buildPlannerArchitectureContract,
   formatConversationMemoryBlock,
   loadTemplateContext,
@@ -51,9 +54,14 @@ import type { ChatMessage, MultiModelRouter } from "./router";
 import {
   appendConversationTurn,
   appendRunEvent,
+  applyGoogleOAuthEnvSpecs,
   AppSpecSchema,
+  formatSupabaseAuthCallbackUrl,
   getUnconfiguredRequiredEnvSpecs,
   resolveHarnessConfig,
+  stripPlatformOnlyProvisioningSecrets,
+  SUPABASE_GOOGLE_CLIENT_ID_KEY,
+  SUPABASE_GOOGLE_CLIENT_SECRET_KEY,
   type AppSpec,
   type HarnessConfig,
   type HarnessConfigInput,
@@ -493,7 +501,29 @@ export class HarnessRunner {
     }
   }
 
-  /** PROVISION_DB: Supabase env, pooler URLs, connection check, buckets and the initial SQL. */
+  private async resolveGoogleOAuthUiPolicy(
+    uiPolicy: UiGuardPolicy,
+    env: Record<string, string>,
+    sandbox?: SandboxInstance,
+    explicitEnabled?: boolean,
+  ): Promise<UiGuardPolicy> {
+    if (explicitEnabled !== undefined) {
+      return { ...uiPolicy, googleOAuthEnabled: explicitEnabled };
+    }
+    let supabaseUrl: string | undefined = env.NEXT_PUBLIC_SUPABASE_URL;
+    let anonKey: string | undefined = env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+    if ((!supabaseUrl || !anonKey) && sandbox) {
+      const envLocal = await sandbox.readFile(".env.local").catch(() => "");
+      if (envLocal) {
+        supabaseUrl ||= /^NEXT_PUBLIC_SUPABASE_URL=["']?([^"'\r\n]+)["']?/m.exec(envLocal)?.[1];
+        anonKey ||= /^NEXT_PUBLIC_SUPABASE_ANON_KEY=["']?([^"'\r\n]+)["']?/m.exec(envLocal)?.[1];
+      }
+    }
+    const providers = await fetchSupabaseAuthProviders(supabaseUrl, anonKey);
+    return providers ? { ...uiPolicy, googleOAuthEnabled: providers.google } : uiPolicy;
+  }
+
+  /** PROVISION_DB: Supabase env, pooler URLs, connection check, auth providers, buckets and initial SQL. */
   private async provisionSupabase(p: {
     state: RunState;
     appSpec: AppSpec;
@@ -504,9 +534,14 @@ export class HarnessRunner {
     baseEnv: Record<string, string>;
     interactiveMode?: boolean;
     emit: (phase: RunPhase, msg: string) => void;
-  }): Promise<{ paused: true } | { paused: false; effectiveEnv: Record<string, string> }> {
+  }): Promise<
+    | { paused: true }
+    | { paused: false; effectiveEnv: Record<string, string>; googleOAuthEnabled?: boolean }
+  > {
     const { state, appSpec, token, projectRef, dbPassword, emit } = p;
-    let effectiveEnv: Record<string, string> = { ...p.baseEnv };
+    const googleClientId = p.baseEnv[SUPABASE_GOOGLE_CLIENT_ID_KEY]?.trim() ?? "";
+    const googleClientSecret = p.baseEnv[SUPABASE_GOOGLE_CLIENT_SECRET_KEY]?.trim() ?? "";
+    let effectiveEnv: Record<string, string> = stripPlatformOnlyProvisioningSecrets(p.baseEnv);
     const provisionDeadline = Date.now() + this.config.phaseBudgetsMs.provisionMs;
     emit("PROVISION_DB", `Checking Supabase project ${projectRef}...`);
     const proj = await getSupabaseProject(token, projectRef);
@@ -558,8 +593,15 @@ export class HarnessRunner {
 
     for (const bucket of appSpec.storageBuckets) {
       try {
-        // Default storage buckets to private unless explicitly named public
-        const isPublic = /^public[-_]/i.test(bucket);
+        // Storefront/media/avatar/product buckets need public read URLs; keep doc/private buckets private.
+        const isPrivateName = /^(?:private|doc|docs|document|documents|invoice|invoices|receipt|receipts|attachment|attachments)[-_]?/i.test(
+          bucket,
+        );
+        const isPublic =
+          !isPrivateName &&
+          /^(?:public[-_]|.*(?:image|images|photo|photos|media|asset|assets|avatar|avatars|product|products|catalog|gallery|thumb|thumbnails|brand|logo))/i.test(
+            bucket,
+          );
         await ensureSupabaseStorageBucket(
           supaEnv.NEXT_PUBLIC_SUPABASE_URL!,
           supaEnv.SUPABASE_SERVICE_ROLE_KEY!,
@@ -586,10 +628,56 @@ export class HarnessRunner {
         emit("PROVISION_DB", `Migration warning: ${state.migrationError}`);
       }
     }
+
+    let configuredGoogleOAuth = false;
+    if (googleClientId && googleClientSecret) {
+      emit("PROVISION_DB", "Configuring Google OAuth on Supabase project...");
+      try {
+        await configureSupabaseGoogleOAuth({
+          token,
+          projectRef,
+          clientId: googleClientId,
+          clientSecret: googleClientSecret,
+        });
+        configuredGoogleOAuth = true;
+        emit("PROVISION_DB", "Enabled Google OAuth provider on Supabase project.");
+      } catch (oauthErr) {
+        emit(
+          "PROVISION_DB",
+          `Google OAuth setup warning: ${redactConnectionSecrets(errorText(oauthErr))}`,
+        );
+      }
+    } else if (Boolean(googleClientId) !== Boolean(googleClientSecret)) {
+      emit(
+        "PROVISION_DB",
+        "Google OAuth skipped: provide both SUPABASE_GOOGLE_CLIENT_ID and SUPABASE_GOOGLE_CLIENT_SECRET to enable it.",
+      );
+    }
+
+    const providers = await fetchSupabaseAuthProviders(
+      supaEnv.NEXT_PUBLIC_SUPABASE_URL,
+      supaEnv.NEXT_PUBLIC_SUPABASE_ANON_KEY,
+    );
+    const googleOAuthEnabled = configuredGoogleOAuth
+      ? true
+      : providers
+        ? providers.google
+        : undefined;
+    emit(
+      "PROVISION_DB",
+      `Supabase Auth providers: Email+Password (enabled), Google OAuth (${
+        googleOAuthEnabled === true
+          ? "enabled"
+          : googleOAuthEnabled === false
+            ? "disabled"
+            : "unknown"
+      }).`,
+    );
+
     if (Date.now() > provisionDeadline) {
       emit("PROVISION_DB", `Provisioning took longer than its ${this.config.phaseBudgetsMs.provisionMs} ms budget.`);
     }
-    return { paused: false, effectiveEnv };
+    return { paused: false, effectiveEnv, googleOAuthEnabled };
   }
 
   async run(params: {
@@ -722,7 +810,7 @@ export class HarnessRunner {
       await this.telemetry.assertCreditCap(state);
 
       const templateCtx = loadTemplateContext();
-      const envManifest = buildEnvManifestPrompt(state.envKeys);
+      const envManifest = buildAppRuntimeEnvManifest(state.envKeys);
       const uiPolicy = detectUiPolicyFromContext({
         prompt: cleanPrompt,
         clarificationAnswers: state.clarificationAnswers,
@@ -807,20 +895,36 @@ export class HarnessRunner {
           ],
         });
         appSpec = finalizeSpec(planned.appSpec);
+        const oauthPlan = applyGoogleOAuthEnvSpecs(appSpec, {
+          hasDatabase,
+          supabaseProjectRef: params.supabaseProjectId ?? state.supabaseProjectId,
+          envKeys: state.envKeys,
+          prompt: cleanPrompt,
+          clarificationAnswers: state.clarificationAnswers,
+        });
+        appSpec = oauthPlan.spec;
         state.appSpec = appSpec;
         emit("PLAN", `Planned "${appSpec.appName}" via ${planned.provider}/${planned.model}`);
 
-        // 1b. PLAN APPROVAL GATE (or Fast-Build pause when required env vars are unconfigured)
+        // 1b. PLAN APPROVAL GATE (or Fast-Build pause when required env vars or optional OAuth config are unconfigured)
         const unconfiguredRequired = getUnconfiguredRequiredEnvSpecs(appSpec.envSpecs, state.envKeys);
+        const needsOptionalGooglePrompt = oauthPlan.injectedOptionalOAuthSpecs.length > 0;
         if (
-          (state.requirePlanApproval || (params.interactiveMode && unconfiguredRequired.length > 0)) &&
+          (state.requirePlanApproval ||
+            (params.interactiveMode &&
+              (unconfiguredRequired.length > 0 || needsOptionalGooglePrompt))) &&
           !state.planApproved
         ) {
+          const callbackUrl = formatSupabaseAuthCallbackUrl(
+            params.supabaseProjectId ?? state.supabaseProjectId,
+          );
           emit(
             "AWAITING_PLAN_APPROVAL",
             unconfiguredRequired.length > 0 && !state.requirePlanApproval
               ? `AI plan requires environment variable(s) (${unconfiguredRequired.map((s) => s.name).join(", ")}). Provide them below to continue.`
-              : "Plan ready for review. Approve, edit, or request revisions before provisioning DB and generating code.",
+              : needsOptionalGooglePrompt && !state.requirePlanApproval
+                ? `Google Login can be auto-configured in Supabase. Enter optional Client ID & Secret below (Authorized Redirect URI: ${callbackUrl}), or leave blank to use Email + Password only.`
+                : "Plan ready for review. Approve, edit, or request revisions before provisioning DB and generating code.",
           );
           await flushAll("OK");
           return { state };
@@ -843,7 +947,8 @@ export class HarnessRunner {
       }
 
       // 2. PROVISION_DB
-      let effectiveEnv: Record<string, string> = { ...cleanEnv };
+      let effectiveEnv: Record<string, string> = stripPlatformOnlyProvisioningSecrets(cleanEnv);
+      let googleOAuthEnabled: boolean | undefined;
       if (params.supabaseProjectId && params.supabaseToken) {
         checkBudget();
         const provisioned = await this.provisionSupabase({
@@ -862,6 +967,7 @@ export class HarnessRunner {
           return { state };
         }
         effectiveEnv = provisioned.effectiveEnv;
+        googleOAuthEnabled = provisioned.googleOAuthEnabled;
       }
 
       // 3. BOOT_SANDBOX
@@ -869,7 +975,10 @@ export class HarnessRunner {
       state.sandboxState = "BOOTING";
       emit("BOOT_SANDBOX", `Booting ${this.sandboxProvider.name} sandbox...`);
       const bootStartMs = Date.now();
-      sandbox = await this.sandboxProvider.boot(params.runId, effectiveEnv);
+      sandbox = await this.sandboxProvider.boot(
+        params.runId,
+        stripPlatformOnlyProvisioningSecrets(effectiveEnv),
+      );
       state.workDir = sandbox.workDir;
       state.sandboxState = "RUNNING";
       const bootCredits = this.telemetry.trackCredits(state, { kind: "SANDBOX_BOOT" });
@@ -939,7 +1048,13 @@ export class HarnessRunner {
       const preloadSection = templateFilesBlock
         ? `\n\n<template_files>\nPre-loaded starter files (already in the sandbox; do NOT burn steps re-reading these unless modified):\n${templateFilesBlock}\n</template_files>`
         : "";
-      const updatedEnvManifest = buildEnvManifestPrompt(state.envKeys, appSpec.envSpecs);
+      const updatedEnvManifest = buildAppRuntimeEnvManifest(state.envKeys, appSpec.envSpecs);
+      const resolvedUiPolicy = await this.resolveGoogleOAuthUiPolicy(
+        uiPolicy,
+        effectiveEnv,
+        sandbox,
+        googleOAuthEnabled,
+      );
       const pkgWarningBlock =
         provisioned.failedPackages.length > 0
           ? `\n\n<package_install_warnings>\nThe following planned npm packages failed to install and MUST NOT be imported unless you install a valid replacement with \`installPackage\`:\n${provisioned.failedPackages.map((p) => `- ${p}`).join("\n")}\n</package_install_warnings>`
@@ -968,7 +1083,7 @@ export class HarnessRunner {
         hardDeadlineMs,
         mutation: "require",
         signal: params.signal,
-        uiPolicy,
+        uiPolicy: resolvedUiPolicy,
         toolContext,
         onStreamChunk: params.onStreamChunk,
         onTool: (name, path) => emit("GENERATE_CODE", path ? `Tool: ${name} ${path}` : `Tool: ${name}`),
@@ -976,7 +1091,7 @@ export class HarnessRunner {
           const fast = await verifySandbox(sandbox!, appSpec.routes, {
             apiRoutes: appSpec.apiRoutes,
             signal: params.signal,
-            uiPolicy,
+            uiPolicy: resolvedUiPolicy,
             guardOnly: true,
           });
           return fast.passed ? null : fast.logs.slice(0, 3_000);
@@ -991,6 +1106,7 @@ export class HarnessRunner {
               maxToolCallsPerPhase: this.config.maxStepsPerPhase,
               appSpec,
               mode: "initial",
+              googleOAuthEnabled: resolvedUiPolicy.googleOAuthEnabled,
             }),
           },
           {
@@ -1028,7 +1144,7 @@ export class HarnessRunner {
         allowDestructiveSql: () =>
           destructiveSqlAllowed(activeSandbox, state.confirmDestructive, bootHash, lastCheckpoint(state)),
         signal: params.signal,
-        uiPolicy,
+        uiPolicy: resolvedUiPolicy,
         toolContext,
         onStreamChunk: params.onStreamChunk,
         onImprovement: async (checkpoint) => {
@@ -1130,7 +1246,7 @@ export class HarnessRunner {
       await this.telemetry.assertCreditCap(state);
       const hardDeadlineMs = Date.now() + this.config.phaseBudgetsMs.planMs;
       const templateCtx = loadTemplateContext();
-      const envManifest = buildEnvManifestPrompt(state.envKeys);
+      const envManifest = buildAppRuntimeEnvManifest(state.envKeys);
       const uiPolicy = detectUiPolicyFromContext({
         prompt: `${state.prompt} ${state.pendingFollowUpPrompt ?? ""} ${cleanFeedback}`,
         clarificationAnswers: state.clarificationAnswers,
@@ -1169,9 +1285,16 @@ export class HarnessRunner {
           },
         ],
       });
-      const revised = isFollowUp
+      const revisedBase = isFollowUp
         ? mergeAppSpec(previousPlan, plannedRevision.appSpec)
         : finalizeSpec(plannedRevision.appSpec);
+      const revised = applyGoogleOAuthEnvSpecs(revisedBase, {
+        hasDatabase,
+        supabaseProjectRef: state.supabaseProjectId,
+        envKeys: state.envKeys,
+        prompt: `${state.prompt}\n${state.pendingFollowUpPrompt ?? ""}\n${cleanFeedback}`,
+        clarificationAnswers: state.clarificationAnswers,
+      }).spec;
       state.appSpec = revised;
       state.planApproved = false;
 
@@ -1288,10 +1411,12 @@ export class HarnessRunner {
         mutationStarted = true;
         await params.onBeforeMutation?.();
         if (params.runtimeEnv && Object.keys(params.runtimeEnv).length > 0) {
-          const env = sanitizeEnvVars(params.runtimeEnv);
-          await sandbox.writeEnvFiles(env);
-          for (const k of Object.keys(env)) {
-            if (!state.envKeys.includes(k)) state.envKeys.push(k);
+          const env = stripPlatformOnlyProvisioningSecrets(sanitizeEnvVars(params.runtimeEnv));
+          if (Object.keys(env).length > 0) {
+            await sandbox.writeEnvFiles(env);
+            for (const k of Object.keys(env)) {
+              if (!state.envKeys.includes(k)) state.envKeys.push(k);
+            }
           }
         }
       },
@@ -1590,7 +1715,12 @@ export class HarnessRunner {
       design: state.design,
     });
     const designSummary = buildDesignPromptSummary(state.design, uiPolicy);
-    const envManifest = buildEnvManifestPrompt(state.envKeys, spec.envSpecs);
+    const resolvedUiPolicy = await this.resolveGoogleOAuthUiPolicy(
+      uiPolicy,
+      turn.runtimeEnv ?? {},
+      sandbox,
+    );
+    const envManifest = buildAppRuntimeEnvManifest(state.envKeys, spec.envSpecs);
     const files = toModelFileList(await sandbox.listFiles());
     const context = await turn.codebaseContext();
 
@@ -1612,7 +1742,7 @@ export class HarnessRunner {
       hardDeadlineMs: turn.hardDeadlineMs,
       mutation: "require",
       signal: turn.signal,
-      uiPolicy,
+      uiPolicy: resolvedUiPolicy,
       toolContext: editToolContext,
       onStreamChunk: turn.onStreamChunk,
       onTool: (name, path) => tracker.emit("GENERATE_CODE", path ? `Tool: ${name} ${path}` : `Tool: ${name}`),
@@ -1620,7 +1750,7 @@ export class HarnessRunner {
         const fast = await verifySandbox(sandbox, spec.routes, {
           apiRoutes: spec.apiRoutes,
           signal: turn.signal,
-          uiPolicy,
+          uiPolicy: resolvedUiPolicy,
           guardOnly: true,
         });
         return fast.passed ? null : fast.logs.slice(0, 3_000);
@@ -1635,6 +1765,7 @@ export class HarnessRunner {
             maxToolCallsPerPhase: this.config.maxStepsPerPhase,
             appSpec: spec,
             mode: "edit",
+            googleOAuthEnabled: resolvedUiPolicy.googleOAuthEnabled,
           }),
         },
         {
@@ -1679,7 +1810,7 @@ export class HarnessRunner {
       allowDestructiveSql: () =>
         destructiveSqlAllowed(sandbox, state.confirmDestructive, turn.baseCheckpoint, lastCheckpoint(state)),
       signal: turn.signal,
-      uiPolicy,
+      uiPolicy: resolvedUiPolicy,
       toolContext: editToolContext,
       onStreamChunk: turn.onStreamChunk,
       skipRuntime: () => !touchesRuntimeSurface([...changed]),
@@ -1793,23 +1924,38 @@ export class HarnessRunner {
           },
           {
             role: "user",
-            content: `Follow-up Request: <user_prompt>\n${turn.prompt}\n</user_prompt>${answersBlock}${turn.memoryBlock}${context ? `\n\n${context}` : ""}\n\nCurrent AppSpec:\n${JSON.stringify(state.appSpec, null, 2)}\n\nExisting Files:\n${files.join("\n")}\n\n${designSummary}\n\n${buildEnvManifestPrompt(state.envKeys)}`,
+            content: `Follow-up Request: <user_prompt>\n${turn.prompt}\n</user_prompt>${answersBlock}${turn.memoryBlock}${context ? `\n\n${context}` : ""}\n\nCurrent AppSpec:\n${JSON.stringify(state.appSpec, null, 2)}\n\nExisting Files:\n${files.join("\n")}\n\n${designSummary}\n\n${buildAppRuntimeEnvManifest(state.envKeys)}`,
           },
         ],
       });
-      const merged = mergeAppSpec(state.appSpec, plannedIter.appSpec);
+      const mergedBase = mergeAppSpec(state.appSpec, plannedIter.appSpec);
+      const oauthFeaturePlan = applyGoogleOAuthEnvSpecs(mergedBase, {
+        hasDatabase,
+        supabaseProjectRef: state.supabaseProjectId,
+        envKeys: state.envKeys,
+        prompt: `${state.prompt}\n${turn.prompt}`,
+        clarificationAnswers: state.clarificationAnswers,
+      });
+      const merged = oauthFeaturePlan.spec;
       state.appSpec = merged;
       state.planApproved = false;
       emit("PLAN", `Planned update "${merged.appName}" via ${plannedIter.provider}/${plannedIter.model}`);
 
       const unconfigured = getUnconfiguredRequiredEnvSpecs(merged.envSpecs, state.envKeys);
+      const needsOptionalGooglePrompt = oauthFeaturePlan.injectedOptionalOAuthSpecs.length > 0;
       const reviewThisTurn = state.turnRequirePlanApproval ?? state.requirePlanApproval;
-      if (reviewThisTurn || (turn.interactiveMode && unconfigured.length > 0)) {
+      if (
+        reviewThisTurn ||
+        (turn.interactiveMode && (unconfigured.length > 0 || needsOptionalGooglePrompt))
+      ) {
+        const callbackUrl = formatSupabaseAuthCallbackUrl(state.supabaseProjectId);
         emit(
           "AWAITING_PLAN_APPROVAL",
           unconfigured.length > 0 && !reviewThisTurn
             ? `Change plan requires environment variable(s) (${unconfigured.map((s) => s.name).join(", ")}). Provide them below to continue.`
-            : "Change plan ready for your review. Approve, edit, or revise before modifying code.",
+            : needsOptionalGooglePrompt && !reviewThisTurn
+              ? `Google Login can be auto-configured in Supabase. Enter optional Client ID & Secret below (Authorized Redirect URI: ${callbackUrl}), or leave blank to use Email + Password only.`
+              : "Change plan ready for your review. Approve, edit, or revise before modifying code.",
         );
         await flushAll("OK");
         return { state };
@@ -1859,7 +2005,12 @@ export class HarnessRunner {
     }
 
     await turn.beginMutation();
-    const envManifest = buildEnvManifestPrompt(state.envKeys, activeSpec.envSpecs);
+    const envManifest = buildAppRuntimeEnvManifest(state.envKeys, activeSpec.envSpecs);
+    const resolvedUiPolicy = await this.resolveGoogleOAuthUiPolicy(
+      uiPolicy,
+      turn.runtimeEnv ?? {},
+      sandbox,
+    );
     const currentDesignHash = designHash(state.design);
     const provisioned = await this.provisionWorkspace({
       sandbox,
@@ -1922,7 +2073,7 @@ export class HarnessRunner {
       hardDeadlineMs: turn.hardDeadlineMs,
       mutation: provisionedChanges ? "nudge" : "require",
       signal: turn.signal,
-      uiPolicy,
+      uiPolicy: resolvedUiPolicy,
       toolContext: featureToolContext,
       onStreamChunk: turn.onStreamChunk,
       onTool: (name, path) => emit("GENERATE_CODE", path ? `Tool: ${name} ${path}` : `Tool: ${name}`),
@@ -1930,7 +2081,7 @@ export class HarnessRunner {
         const fast = await verifySandbox(sandbox, activeSpec.routes, {
           apiRoutes: activeSpec.apiRoutes,
           signal: turn.signal,
-          uiPolicy,
+          uiPolicy: resolvedUiPolicy,
           guardOnly: true,
         });
         return fast.passed ? null : fast.logs.slice(0, 3_000);
@@ -1945,6 +2096,7 @@ export class HarnessRunner {
             maxToolCallsPerPhase: this.config.maxStepsPerPhase,
             appSpec: activeSpec,
             mode: "iterate",
+            googleOAuthEnabled: resolvedUiPolicy.googleOAuthEnabled,
           }),
         },
         {
@@ -1972,7 +2124,7 @@ export class HarnessRunner {
       allowDestructiveSql: () =>
         destructiveSqlAllowed(sandbox, state.confirmDestructive, turn.baseCheckpoint, lastCheckpoint(state)),
       signal: turn.signal,
-      uiPolicy,
+      uiPolicy: resolvedUiPolicy,
       toolContext: featureToolContext,
       onStreamChunk: turn.onStreamChunk,
     });

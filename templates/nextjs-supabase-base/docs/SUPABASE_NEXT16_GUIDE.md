@@ -68,7 +68,7 @@ export async function POST(request: Request) {
 
 ### Protecting routes & Social OAuth (`/auth/callback`)
 - `src/proxy.ts` contains a commented route-guard example (optimistic cookie check that redirects to `/login`). Always confirm the user with `supabase.auth.getUser()` in the page or Route Handler as well.
-- `/login` must ALWAYS offer working Email + Password Sign In & Sign Up (`supabase.auth.signInWithPassword` / `supabase.auth.signUp`). If social OAuth (Google, GitHub) is requested, add an optional OAuth button passing `redirectTo: `${window.location.origin}/auth/callback`` (NEVER `NEXT_PUBLIC_SUPABASE_URL`) and show a helpful inline error if that provider is not enabled in Supabase Dashboard.
+- `/login` must ALWAYS use Email + Password Sign In & Sign Up (`supabase.auth.signInWithPassword` / `supabase.auth.signUp`) as the primary auth method. Only render an optional social OAuth button (e.g. Google) if the user requested social login AND after checking `${process.env.NEXT_PUBLIC_SUPABASE_URL}/auth/v1/settings` (with `apikey: NEXT_PUBLIC_SUPABASE_ANON_KEY`) that `external?.google === true` — never let clicking OAuth redirect to `supabase.co/auth/v1/authorize?provider=google` when `external.google` is false (otherwise Supabase renders raw 400 JSON `Unsupported provider: provider is not enabled`). Passing `redirectTo: `${window.location.origin}/auth/callback`` (NEVER `NEXT_PUBLIC_SUPABASE_URL`).
 - Create `src/app/auth/callback/route.ts` with `GET(request)` exchanging `?code=` via `await supabase.auth.exchangeCodeForSession(code)` and redirecting cleanly to `next ?? "/"`.
 
 ### Remote images

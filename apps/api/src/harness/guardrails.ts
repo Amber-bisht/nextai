@@ -75,6 +75,8 @@ export interface UiGuardPolicy {
   allowEmojis?: boolean;
   allowPurple?: boolean;
   allowGradients?: boolean;
+  /** `false` when Supabase Auth Google provider is disabled so broken Google OAuth buttons are rejected. */
+  googleOAuthEnabled?: boolean;
 }
 
 // Strictly require alphanumeric start (no leading '-' CLI flags or '~' shell expansion)
@@ -1073,7 +1075,12 @@ export function detectUiPolicyFromContext(params: {
     backgroundColor?: string;
     surfaceColor?: string;
   };
-}): Required<UiGuardPolicy> {
+}): {
+  allowEmojis: boolean;
+  allowPurple: boolean;
+  allowGradients: boolean;
+  googleOAuthEnabled?: boolean;
+} {
   const combinedText = [
     params.prompt ?? "",
     ...Object.values(params.clarificationAnswers ?? {}),
@@ -1426,6 +1433,22 @@ export function scanAntiLegacyAndSecrets(
         rule: "no-prisma-v6-datasource-url",
         message:
           "Prisma 7 does not allow `url = env(...)` inside prisma/schema.prisma; datasource URL is configured in prisma.config.ts.",
+      });
+    }
+
+    if (
+      opts.googleOAuthEnabled === false &&
+      norm.startsWith("src/") &&
+      /\.(ts|tsx|js|jsx)$/i.test(norm) &&
+      /(?:signInWithOAuth\s*\([\s\S]{0,160}?provider\s*:\s*["']google["']|\/auth\/v1\/authorize\?[^"'\s]*provider=google)/.test(
+        content,
+      )
+    ) {
+      violations.push({
+        file: norm,
+        rule: "no-disabled-oauth-provider",
+        message:
+          "Google OAuth is not enabled on the connected Supabase project (SUPABASE_GOOGLE_CLIENT_ID / SUPABASE_GOOGLE_CLIENT_SECRET were not configured). Remove the Google OAuth button/handler and keep Email + Password auth only.",
       });
     }
 

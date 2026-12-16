@@ -4,7 +4,11 @@ import type { GateFailure } from "./verifier";
 import type { CompactedAttempt } from "./compaction";
 import { PROTECTED_PACKAGES, type EnvVarSpec, type UiGuardPolicy } from "./guardrails";
 import { resolveDesignThemePair, resolvePaletteTokens, type DesignPreferences } from "./preflight";
-import type { AppSpec, ConversationTurn } from "./run-types";
+import {
+  PLATFORM_PROVISIONING_ENV_KEYS,
+  type AppSpec,
+  type ConversationTurn,
+} from "./run-types";
 
 export interface TemplateContext {
   agentsMd: string;
@@ -50,10 +54,13 @@ function versionLabel(name: string, versions: Record<string, string>): string {
 
 export function buildDesignCssBlock(design?: DesignPreferences): string {
   const { multiTheme, primary, light, dark } = resolveDesignThemePair(design);
+  const customVariant = multiTheme
+    ? `\n@custom-variant dark (&:where(.dark, .dark *));\n`
+    : "";
+  const rootTokens = multiTheme ? light : primary;
   const darkOverrideBlock = multiTheme
     ? `
-@custom-variant dark (&:where(.dark, .dark *));
-
+:root.dark,
 .dark {
   --app-bg: ${dark.background};
   --app-surface: ${dark.surface};
@@ -65,10 +72,9 @@ export function buildDesignCssBlock(design?: DesignPreferences): string {
 }
 `
     : "";
-  const rootTokens = multiTheme ? light : primary;
 
   return `@import "tailwindcss";
-${darkOverrideBlock}
+${customVariant}
 :root {
   --app-bg: ${rootTokens.background};
   --app-surface: ${rootTokens.surface};
@@ -78,7 +84,7 @@ ${darkOverrideBlock}
   --app-accent: ${rootTokens.accent};
   --app-border: ${rootTokens.border};
 }
-
+${darkOverrideBlock}
 @theme inline {
   --color-background: var(--app-bg);
   --color-surface: var(--app-surface);
@@ -104,7 +110,7 @@ export function buildDesignPromptSummary(
   const tokens = primary;
   const themeLines = multiTheme
     ? [
-        `Multi-Theme Support: ENABLED (Light + Dark mode switcher required; toggle "dark" class on <html>).`,
+        `Multi-Theme Support: ENABLED (Light + Dark mode switcher required; toggle "dark" class on <html>, persist in localStorage, and on first load when defaultThemeMode="${primary.themeMode}" follow system prefers-color-scheme when "system").`,
         `Light Theme Preset: ${light.preset} | Style Mood: ${light.styleMood} | Font Style: ${light.fontStyle}`,
         `Light CSS Tokens (:root): --app-bg=${light.background}, --app-surface=${light.surface}, --app-fg=${light.foreground}, --app-muted=${light.muted}, --app-primary=${light.primary}, --app-accent=${light.accent}, --app-border=${light.border}`,
         `Dark Theme Preset: ${dark.preset}`,
@@ -196,7 +202,7 @@ export function buildPlannerArchitectureContract(
   const dbRules = hasDatabase
     ? `Database mode: a Supabase project / DATABASE_URL is attached.
 - Frontend ('use client'): ONLY Supabase Auth, Storage uploads, and fetch('/api/*'). NEVER call supabase.from() or Prisma on the client.
-- Auth / Social Login: Supabase Auth handles Email/Password and OAuth providers in the Supabase Dashboard. NEVER add \`GOOGLE_CLIENT_ID\`, \`GOOGLE_CLIENT_SECRET\`, \`GITHUB_CLIENT_ID\`, or custom \`/api/auth/google\` server OAuth routes to \`envSpecs\` / \`apiRoutes\`; use \`/auth/callback\` + Email/Password fallback on \`/login\`.
+- Auth / Social Login: Supabase Auth handles Email/Password and OAuth providers via Supabase project settings. NEVER add app-side \`GOOGLE_CLIENT_ID\`, \`GOOGLE_CLIENT_SECRET\`, \`GITHUB_CLIENT_ID\`, or custom \`/api/auth/google\` server OAuth routes to \`envSpecs\` / \`apiRoutes\`; use Email/Password on \`/login\` plus \`/auth/callback\`. Only when Google login/OAuth is requested with Supabase may you optionally include \`SUPABASE_GOOGLE_CLIENT_ID\` and \`SUPABASE_GOOGLE_CLIENT_SECRET\` (\`required: false\`) for platform-side Supabase Auth provisioning — NEVER read them from \`process.env\` in app code.
 - Backend (/api/* Route Handlers, Server Components, Server Actions): Verify auth with supabase.auth.getUser() (if auth enabled), bootstrap first user as ADMIN when using RBAC roles, and seed starter records when catalog tables are empty via Prisma 7 (getPrisma()).
 - prismaSchema: complete valid Prisma 7 schema when dbTables > 0 (else ""). Every property inside \`generator\` and \`datasource\` (and its closing \`}\`) MUST be on its own line (Prisma 7 rejects single-line blocks with P1012), and NEVER put \`url = env(...)\` inside \`datasource db\` (it lives in prisma.config.ts):
 \`\`\`prisma
@@ -244,6 +250,22 @@ export const PLANNER_FOLLOW_UP_RULES = `You are planning an incremental change t
 - packages: only packages this change newly needs.
 - Put all new app routes/components strictly under src/ (never root app/ or components/).`;
 
+export function buildAppRuntimeEnvManifest(envKeys: string[], envSpecs?: EnvVarSpec[]): string {
+  const runtimeKeys = envKeys.filter((k) => !PLATFORM_PROVISIONING_ENV_KEYS.has(k));
+  const runtimeSpecs = envSpecs?.filter((s) => !PLATFORM_PROVISIONING_ENV_KEYS.has(s.name));
+  return buildEnvManifestPrompt(runtimeKeys, runtimeSpecs);
+}
+
+export function buildAuthProvidersPromptSummary(googleOAuthEnabled?: boolean): string {
+  if (googleOAuthEnabled === true) {
+    return `Supabase Auth Providers (verified live): Email + Password (ENABLED), Google OAuth (ENABLED). You may render a "Continue with Google" button using \`supabase.auth.signInWithOAuth({ provider: "google", options: { redirectTo: window.location.origin + "/auth/callback" } })\` alongside Email + Password, plus \`src/app/auth/callback/route.ts\`.`;
+  }
+  if (googleOAuthEnabled === false) {
+    return `Supabase Auth Providers (verified live): Email + Password (ENABLED), Google OAuth (DISABLED). Do NOT render a "Continue with Google" button or call \`signInWithOAuth({ provider: "google" })\` — render clean Email + Password Sign In & Sign Up only so users never hit an "Unsupported provider: provider is not enabled" error.`;
+  }
+  return `Supabase Auth Providers: Use Email + Password as the primary auth flow, and only show social OAuth buttons if \`\${NEXT_PUBLIC_SUPABASE_URL}/auth/v1/settings\` reports that provider enabled (plus \`src/app/auth/callback/route.ts\`).`;
+}
+
 export function buildAssetsPromptBlock(
   assets: string[],
   registryEntries: Array<{ title: string; url: string }> = [],
@@ -276,6 +298,7 @@ export function buildCoderSystemPrompt(params: {
   maxToolCallsPerPhase: number;
   appSpec: AppSpec;
   mode: "initial" | "iterate" | "edit";
+  googleOAuthEnabled?: boolean;
 }): string {
   const { versions } = loadTemplateContext();
   const stable = `${CODER_ROLE}
@@ -305,6 +328,8 @@ You have at most ${params.maxToolCallsPerPhase} model steps in this phase; plan 
 
 ${params.designSummary}
 
+${buildAuthProvidersPromptSummary(params.googleOAuthEnabled)}
+
 ${params.envManifest}`;
 }
 
@@ -312,6 +337,7 @@ export function buildFixerSystemPrompt(params: {
   agentsMd: string;
   designSummary: string;
   envManifest: string;
+  googleOAuthEnabled?: boolean;
 }): string {
   const { versions } = loadTemplateContext();
   return `You are a Next.js 16 repair specialist working inside a sandboxed project through tools. Read the target files first, then fix ONLY the reported failures using applyPatch, writeFile or deleteFile. Never use pages/, next/router, Unicode emojis, or unrequested purple gradients. When done, reply with one sentence on what you changed.
@@ -321,6 +347,8 @@ ${params.agentsMd}
 ${buildToolRules(versions)}
 
 ${params.designSummary}
+
+${buildAuthProvidersPromptSummary(params.googleOAuthEnabled)}
 
 ${params.envManifest}`;
 }

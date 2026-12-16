@@ -101,6 +101,122 @@ export const AppSpecSchema = z.object({
 
 export type AppSpec = z.infer<typeof AppSpecSchema>;
 
+export const SUPABASE_GOOGLE_CLIENT_ID_KEY = "SUPABASE_GOOGLE_CLIENT_ID";
+export const SUPABASE_GOOGLE_CLIENT_SECRET_KEY = "SUPABASE_GOOGLE_CLIENT_SECRET";
+
+/** Keys consumed strictly server-side by platform provisioning (never written to sandbox `.env.local`). */
+export const PLATFORM_PROVISIONING_ENV_KEYS = new Set([
+  SUPABASE_GOOGLE_CLIENT_ID_KEY,
+  SUPABASE_GOOGLE_CLIENT_SECRET_KEY,
+]);
+
+export function stripPlatformOnlyProvisioningSecrets(
+  env: Record<string, string>,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(env)) {
+    if (!PLATFORM_PROVISIONING_ENV_KEYS.has(k)) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+export function formatSupabaseAuthCallbackUrl(projectRef?: string): string {
+  const ref = projectRef?.trim();
+  return ref
+    ? `https://${ref}.supabase.co/auth/v1/callback`
+    : "https://<your-project-ref>.supabase.co/auth/v1/callback";
+}
+
+const GOOGLE_OAUTH_INTENT_RE =
+  /\b(google\s+(login|auth|oauth|sign[\s-]?in)|sign[\s-]?in\s+with\s+google|continue\s+with\s+google|login\s+with\s+google|oauth|social\s+login)\b/i;
+
+export function wantsGoogleOAuthFromContext(
+  prompt: string,
+  clarificationAnswers?: Record<string, string>,
+  appSpec?: Pick<AppSpec, "summary" | "routes" | "apiRoutes" | "implementationPlan">,
+): boolean {
+  const parts = [
+    prompt,
+    ...Object.values(clarificationAnswers ?? {}),
+    appSpec?.summary ?? "",
+    ...(appSpec?.routes ?? []),
+    ...(appSpec?.apiRoutes ?? []),
+    ...(appSpec?.implementationPlan ?? []),
+  ];
+  return GOOGLE_OAUTH_INTENT_RE.test(parts.join("\n"));
+}
+
+export function buildGoogleOAuthEnvSpecs(
+  supabaseProjectRef?: string,
+): NonNullable<AppSpec["envSpecs"]> {
+  const callbackUrl = formatSupabaseAuthCallbackUrl(supabaseProjectRef);
+  return [
+    {
+      name: SUPABASE_GOOGLE_CLIENT_ID_KEY,
+      valueType: "string",
+      required: false,
+      description: `Optional Google OAuth Client ID. In Google Cloud Console, add this Authorized redirect URI: ${callbackUrl} — fill both fields to enable Supabase Google Login automatically, or leave blank for Email + Password only.`,
+      example: "1234567890-abc.apps.googleusercontent.com",
+    },
+    {
+      name: SUPABASE_GOOGLE_CLIENT_SECRET_KEY,
+      valueType: "secret",
+      required: false,
+      description: `Optional Google OAuth Client Secret (sent securely to Supabase Management API only; callback URI: ${callbackUrl}). Leave blank to use Email + Password auth.`,
+      example: "GOCSPX-your-google-client-secret",
+    },
+  ];
+}
+
+const LEGACY_APP_GOOGLE_ENV_NAMES = new Set(["GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"]);
+
+/**
+ * When the user requests Google login/OAuth with a Supabase project, ensures optional
+ * `SUPABASE_GOOGLE_CLIENT_ID` + `SUPABASE_GOOGLE_CLIENT_SECRET` envSpecs with the exact
+ * Supabase callback URL are declared so the user can either supply them (auto-configuring
+ * Supabase Auth) or leave them blank (falling back cleanly to Email + Password only).
+ */
+export function applyGoogleOAuthEnvSpecs(
+  spec: AppSpec,
+  opts: {
+    hasDatabase: boolean;
+    supabaseProjectRef?: string;
+    envKeys: string[];
+    prompt: string;
+    clarificationAnswers?: Record<string, string>;
+  },
+): {
+  spec: AppSpec;
+  injectedOptionalOAuthSpecs: NonNullable<AppSpec["envSpecs"]>;
+} {
+  if (!opts.hasDatabase || !wantsGoogleOAuthFromContext(opts.prompt, opts.clarificationAnswers, spec)) {
+    return { spec, injectedOptionalOAuthSpecs: [] };
+  }
+
+  const oauthSpecs = buildGoogleOAuthEnvSpecs(opts.supabaseProjectRef);
+  const existing = (spec.envSpecs ?? []).filter(
+    (item) =>
+      !LEGACY_APP_GOOGLE_ENV_NAMES.has(item.name) &&
+      item.name !== SUPABASE_GOOGLE_CLIENT_ID_KEY &&
+      item.name !== SUPABASE_GOOGLE_CLIENT_SECRET_KEY,
+  );
+  const mergedSpecs = [...existing, ...oauthSpecs];
+  const configuredSet = new Set(opts.envKeys);
+  const needsOptionalPrompt =
+    !configuredSet.has(SUPABASE_GOOGLE_CLIENT_ID_KEY) ||
+    !configuredSet.has(SUPABASE_GOOGLE_CLIENT_SECRET_KEY);
+
+  return {
+    spec: {
+      ...spec,
+      envSpecs: mergedSpecs,
+    },
+    injectedOptionalOAuthSpecs: needsOptionalPrompt ? oauthSpecs : [],
+  };
+}
+
 export type RunPhase =
   | "QUEUED"
   | "AWAITING_DB_SETUP"

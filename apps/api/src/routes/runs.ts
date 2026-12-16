@@ -16,6 +16,11 @@ import { DesignPreferencesSchema, type DesignPreferences } from "../harness/pref
 import { MultiModelRouter } from "../harness/router";
 import { syncUploadedAssetsToSandboxAndStorage } from "../harness/tools";
 import {
+  stripPlatformOnlyProvisioningSecrets,
+  SUPABASE_GOOGLE_CLIENT_ID_KEY,
+  SUPABASE_GOOGLE_CLIENT_SECRET_KEY,
+} from "../harness/run-types";
+import {
   AppSpecSchema,
   appendRunEvent,
   HarnessRunner,
@@ -79,6 +84,7 @@ import {
 } from "../infra/snapshots";
 import {
   buildSupabasePostgresUrls,
+  configureSupabaseGoogleOAuth,
   fetchSupabaseRuntimeEnv,
   getSupabaseProject,
   runSupabaseSql,
@@ -791,8 +797,9 @@ export async function ensureLiveSandbox(
     }
     // User-entered values (for example a custom DATABASE_URL) win over the fetched ones.
     runtimeEnv = { ...supabaseEnv, ...userEnv };
-    if (Object.keys(runtimeEnv).length > 0) {
-      await booted.writeEnvFiles(runtimeEnv);
+    const sandboxEnv = stripPlatformOnlyProvisioningSecrets(runtimeEnv);
+    if (Object.keys(sandboxEnv).length > 0) {
+      await booted.writeEnvFiles(sandboxEnv);
     }
   } catch (err) {
     await booted.destroy().catch(() => {});
@@ -1835,7 +1842,10 @@ export async function applyApprovedPlanSubmission(params: {
       await updateProjectByRunId(runId, { envKeys: entry.state.envKeys });
     }
     if (entry.sandbox) {
-      await entry.sandbox.writeEnvFiles(mergedEnv);
+      const sandboxEnv = stripPlatformOnlyProvisioningSecrets(mergedEnv);
+      if (Object.keys(sandboxEnv).length > 0) {
+        await entry.sandbox.writeEnvFiles(sandboxEnv);
+      }
     }
   }
 
@@ -1894,6 +1904,32 @@ runsRoute.post("/:id/approve-plan", async (c) => {
   const supabaseToken = await resolveRunSupabaseToken(c, entry.state.id, session.googleUser.email);
 
   if (entry.state.pendingFollowUpMode && entry.state.pendingFollowUpPrompt) {
+    const googleClientId = applied.mergedEnv[SUPABASE_GOOGLE_CLIENT_ID_KEY]?.trim();
+    const googleClientSecret = applied.mergedEnv[SUPABASE_GOOGLE_CLIENT_SECRET_KEY]?.trim();
+    if (
+      googleClientId &&
+      googleClientSecret &&
+      entry.state.supabaseProjectId &&
+      supabaseToken &&
+      (parsed.data.envVars?.[SUPABASE_GOOGLE_CLIENT_ID_KEY] ||
+        parsed.data.envVars?.[SUPABASE_GOOGLE_CLIENT_SECRET_KEY])
+    ) {
+      try {
+        await configureSupabaseGoogleOAuth({
+          token: supabaseToken,
+          projectRef: entry.state.supabaseProjectId,
+          clientId: googleClientId,
+          clientSecret: googleClientSecret,
+        });
+        emitRunEvent(entry, "PLAN", "Enabled Google OAuth on Supabase project via Management API.");
+      } catch (oauthErr) {
+        emitRunEvent(
+          entry,
+          "PLAN",
+          `Warning: Failed to auto-configure Supabase Google OAuth (${redactConnectionSecrets(oauthErr instanceof Error ? oauthErr.message : String(oauthErr))}).`,
+        );
+      }
+    }
     try {
       await resumePausedFollowUp(entry, {
         followUpPrompt: entry.state.pendingFollowUpPrompt,
