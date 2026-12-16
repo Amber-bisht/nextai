@@ -50,7 +50,7 @@ interface GroupedStep {
 }
 
 function classifyToolMessage(msg: string): { kind: StepKind; groupTag: string; singular: string; plural: (n: number) => string } | null {
-  const m = /^(?:Repair tool|Tool):\s*(\w+)$/i.exec(msg.trim());
+  const m = /^(?:Repair tool|Read tool|Tool):\s*(\w+)$/i.exec(msg.trim());
   if (!m) return null;
   const tool = m[1]!;
   switch (tool) {

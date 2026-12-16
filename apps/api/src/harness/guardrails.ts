@@ -1384,6 +1384,18 @@ export function scanAntiLegacyAndSecrets(
       });
     }
 
+    if (
+      norm === "src/app/page.tsx" &&
+      content.includes("Next.js App Router + Tailwind v4 + Supabase SSR base template")
+    ) {
+      violations.push({
+        file: norm,
+        rule: "no-untouched-template-home",
+        message:
+          "src/app/page.tsx still renders the base template placeholder ('App Ready'). Replace src/app/page.tsx with the actual home page for the user's app.",
+      });
+    }
+
     if (/from\s+["']next\/router["']/.test(content)) {
       violations.push({
         file: norm,

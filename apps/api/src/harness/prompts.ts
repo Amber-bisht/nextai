@@ -175,7 +175,7 @@ const PROTECTED_FILES_RULE =
 /** Fixed tool rules shared by the coder, iterate, edit and fixer prompts (stable for prompt caching). */
 function buildToolRules(versions: Record<string, string>): string {
   return `Tool rules:
-- Inspect before editing: \`readFile\` (pass startLine/endLine for long files), \`grep\`, \`listFiles\`, \`listDocs\`. Several read-only calls in one step run in parallel, so batch them.
+- Inspect before editing: check \`<template_files>\` first when provided; use \`readFile\` (pass startLine/endLine for long files), \`grep\`, \`listFiles\`, \`listDocs\`. Several read-only calls in one step run in parallel, so batch them. You do NOT have a \`shell\` / bash tool — Prisma generate and builds run automatically after your changes.
 - Change existing files with \`applyPatch\` using \`edits: [{ "search": "...", "replace": "..." }, ...]\` (all edits apply or none; exact match first, whitespace-tolerant fallback). Use \`writeFile\` for new files or full rewrites. Keep each write small enough to finish in one reply: split large files into smaller files or add the rest with applyPatch.
 - Read tool results to the end. A \`Note:\` line means a UI policy hit (emoji, purple class or gradient) was auto-fixed in the written file — keep the fixed version. A \`Warning:\` line means the file was written but Gate 0.5 will fail until you fix the listed issue.
 - \`lucide-react\` imports are checked when you write: an unknown icon name is rejected with the nearest valid names; use one of those.
@@ -194,7 +194,8 @@ export function buildPlannerArchitectureContract(
   const dbRules = hasDatabase
     ? `Database mode: a Supabase project / DATABASE_URL is attached.
 - Frontend ('use client'): ONLY Supabase Auth, Storage uploads, and fetch('/api/*'). NEVER call supabase.from() or Prisma on the client.
-- Backend (/api/* Route Handlers, Server Components, Server Actions): Verify auth with supabase.auth.getUser() (if auth enabled), then query Postgres via Prisma 7 (getPrisma()).
+- Auth / Social Login: Supabase Auth handles Email/Password and OAuth providers in the Supabase Dashboard. NEVER add \`GOOGLE_CLIENT_ID\`, \`GOOGLE_CLIENT_SECRET\`, \`GITHUB_CLIENT_ID\`, or custom \`/api/auth/google\` server OAuth routes to \`envSpecs\` / \`apiRoutes\`; use \`/auth/callback\` + Email/Password fallback on \`/login\`.
+- Backend (/api/* Route Handlers, Server Components, Server Actions): Verify auth with supabase.auth.getUser() (if auth enabled), bootstrap first user as ADMIN when using RBAC roles, and seed starter records when catalog tables are empty via Prisma 7 (getPrisma()).
 - prismaSchema: complete valid Prisma 7 schema when dbTables > 0 (else ""). Every property inside \`generator\` and \`datasource\` (and its closing \`}\`) MUST be on its own line (Prisma 7 rejects single-line blocks with P1012), and NEVER put \`url = env(...)\` inside \`datasource db\` (it lives in prisma.config.ts):
 \`\`\`prisma
 generator client {
@@ -274,7 +275,7 @@ ${buildToolRules(versions)}`;
 
   const modeRules =
     params.mode === "initial"
-      ? `Task: build the planned app. Write all required pages (${params.appSpec.routes.join(", ")}) and API routes (${params.appSpec.apiRoutes.join(", ")}).`
+      ? `Task: build the planned app. Replace \`src/app/page.tsx\` FIRST (never leave the "App Ready" base template placeholder!) and implement every required route (${params.appSpec.routes.join(", ")}) and API route (${params.appSpec.apiRoutes.join(", ")}). Core starter files are pre-loaded in <template_files> so you can start writing files right away.`
       : params.mode === "iterate"
         ? `Task: apply the approved follow-up change to this existing, verified project. Prefer applyPatch on existing files; never create duplicate parallel routes or root app/ or components/ folders outside src/. Keep every existing route working: ${params.appSpec.routes.join(", ")}.`
         : `Task: make the small, focused edit the user asked for in this existing, verified project. Change only what the request needs, prefer applyPatch, and do not touch prisma/schema.prisma or supabase/ (schema changes need a planned feature turn). Keep every existing route working: ${params.appSpec.routes.join(", ")}.`;

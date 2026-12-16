@@ -573,4 +573,49 @@ describe("helpers", () => {
     expect(new Set(ids).size).toBe(25);
     expect(ids.at(-1)).toBe("turn-30");
   });
+
+  test("initial coder prompt pre-loads starter template files to save tool steps", async () => {
+    const { router } = await buildReadyRun({ runId: "run-preload-check" });
+    const coderUser = router.chatCalls
+      .filter((c) => c.role === "coder")[0]!
+      .messages.find((m) => m.role === "user")!.content ?? "";
+    expect(coderUser).toContain("<template_files>");
+    expect(coderUser).toContain('<file path="src/app/globals.css">');
+  });
+
+  test("ask turn strips raw <tool_call> XML text and nudges for a prose answer", async () => {
+    const fake = makeGitFakeSandbox({ files: BASE_FILES, exec: tscByMarker });
+    let askStep = 0;
+    const router = new StubRouter({
+      json: (p) =>
+        p.role === "triage"
+          ? { intent: "ask", destructive: false, reason: "question" }
+          : SIMPLE_SPEC,
+      chat: (p) => {
+        if (p.role === "coder" && p.messages.some((m) => (m.content ?? "").includes("Question:"))) {
+          askStep++;
+          if (askStep === 1) {
+            return reply(
+              "<tool_call>readFile<arg_key>path</arg_key><arg_value>src/app/page.tsx</arg_value></tool_call>",
+            );
+          }
+          return reply("Yes, the home page is ready.");
+        }
+        return p.messages.some((m) => (m.content ?? "").includes("<user_prompt>"))
+          ? reply(null, [toolCall("writeFile", { path: "src/app/page.tsx", content: PAGE_OK })])
+          : reply("Done.");
+      },
+    });
+    const runner = new HarnessRunner(router, fakeProvider(fake.sandbox), { maxRepairRetries: 0 });
+    const first = await runner.run({ runId: "run-xml-nudge-init", prompt: "Build", keepServerAlive: false });
+    expect(first.state.phase).toBe("READY");
+    const asked = await runner.iterate({
+      state: first.state,
+      sandbox: fake.sandbox,
+      followUpPrompt: "all done ?",
+      keepServerAlive: false,
+    });
+    expect(asked.state.conversationTurns?.at(-1)?.answer).toBe("Yes, the home page is ready.");
+    expect(asked.state.conversationTurns?.at(-1)?.answer).not.toContain("<tool_call>");
+  });
 });

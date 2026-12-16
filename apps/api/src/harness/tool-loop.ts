@@ -175,6 +175,14 @@ export interface ToolLoopResult {
   steps: number;
 }
 
+const XML_TOOL_CALL_RE = /<tool_call>[\s\S]*?<\/tool_call>|<tool_call>[\s\S]*$/gi;
+const XML_TOOL_FORMAT_NOTE =
+  "Do not write <tool_call> XML tags in plain text. Either invoke the tool using structured tool_calls or respond directly in prose/Markdown.";
+
+function stripXmlToolTags(text: string | null | undefined): string {
+  return (text ?? "").replace(XML_TOOL_CALL_RE, "").trim();
+}
+
 /**
  * Runs one bounded model + tool loop. Within a step, consecutive read-only tool
  * calls run in parallel; results are appended in call order. Tool calls whose
@@ -186,6 +194,7 @@ export async function runToolLoop(p: ToolLoopParams): Promise<ToolLoopResult> {
   let loggedCount = 0;
   let mutatedFiles = false;
   let nudged = false;
+  let xmlNudged = false;
   let lengthNudges = 0;
   let finalMessage = "";
   let hitBudget = false;
@@ -298,11 +307,19 @@ export async function runToolLoop(p: ToolLoopParams): Promise<ToolLoopResult> {
       ...(res.message.tool_calls?.length ? { tool_calls: res.message.tool_calls } : {}),
     };
     history.push(assistant);
-    if (assistant.content?.trim()) finalMessage = assistant.content.trim();
+    const cleanedText = stripXmlToolTags(assistant.content);
+    if (cleanedText) finalMessage = cleanedText;
 
     const cutOff = res.finishReason === "length";
     const calls = offerTools ? assistant.tool_calls : undefined;
+    const emittedXmlToolCall =
+      (!calls || calls.length === 0) && /<tool_call>/i.test(assistant.content ?? "");
     if (!calls || calls.length === 0) {
+      if (emittedXmlToolCall && !xmlNudged && !lastStep) {
+        xmlNudged = true;
+        history.push({ role: "user", content: XML_TOOL_FORMAT_NOTE });
+        continue;
+      }
       if (cutOff && lengthNudges < MAX_LENGTH_NUDGES && !lastStep) {
         lengthNudges++;
         history.push({ role: "user", content: TRUNCATED_OUTPUT_NOTE });

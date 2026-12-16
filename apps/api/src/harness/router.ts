@@ -110,7 +110,7 @@ const PROVIDER_ENV_PREFIX: Record<ProviderId, string> = {
 };
 
 const ROLE_TIMEOUT_MS: Record<AgentRole, number> = {
-  planner: 45_000,
+  planner: 75_000,
   triage: 45_000,
   coder: 180_000,
   fixer: 90_000,
@@ -223,19 +223,22 @@ function getRotatedProviderKeys(provider: ProviderId): string[] {
 const DEFAULT_CHAINS: Record<AgentRole, ModelTarget[]> = {
   planner: [
     { provider: "nvidia", model: "nvidia/nemotron-3-ultra-550b-a55b" },
-    { provider: "nvidia", model: "mistralai/mistral-large-4-1t-a52b" },
+    { provider: "nvidia", model: "nvidia/nemotron-3.5-super-vl-120b-a12b" },
+    { provider: "nvidia", model: "poolside/laguna-xs-2.1" },
     { provider: "openrouter", model: "nvidia/nemotron-3-ultra-550b-a55b:free" },
+    { provider: "openrouter", model: "nvidia/nemotron-3.5-super-vl:free" },
     { provider: "groq", model: "openai/gpt-oss-120b" },
   ],
   coder: [
     { provider: "nvidia", model: "poolside/laguna-xs-2.1" },
     { provider: "nvidia", model: "nvidia/nemotron-3-ultra-550b-a55b" },
+    { provider: "nvidia", model: "qwen/qwen4-35b-a3b" },
     { provider: "openrouter", model: "nvidia/nemotron-3-ultra-550b-a55b:free" },
     { provider: "groq", model: "qwen/qwen3.8-27b" },
   ],
   triage: [
     { provider: "groq", model: "qwen/qwen3.8-27b" },
-    { provider: "nvidia", model: "nvidia/nemotron-3.5-bolt-e4b" },
+    { provider: "nvidia", model: "nvidia/nemotron-3.5-lightning-30b-a3b" },
     { provider: "groq", model: "openai/gpt-oss-20b" },
     { provider: "openrouter", model: "nvidia/nemotron-3.5-lightning:free" },
   ],
@@ -898,12 +901,18 @@ export class MultiModelRouter {
 
     let streamDirty = false;
     let attemptsMade = 0;
+    const oversizedTargets = new Set<string>();
 
     const tryItem = async (item: PlanItem): Promise<RouterCompletionResult | null> => {
       if (params.signal?.aborted) throw new CancelledError();
       if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
         errors.push("deadline reached before the next attempt");
         return fail("Router deadline reached");
+      }
+      const targetKey = `${item.target.provider}\u0000${item.target.model}`;
+      if (oversizedTargets.has(targetKey)) {
+        errors.push(`${item.target.provider}/${item.target.model} (key #${item.keyIndex}): skipped (prompt exceeds target limit: 413)`);
+        return null;
       }
       if (this.health.isDropped(item.target) || this.health.isKeyDead(item.target.provider, item.apiKey)) {
         return null;
@@ -989,12 +998,17 @@ export class MultiModelRouter {
       const http = outcome.httpStatus;
       if (http === 429) {
         this.health.setCooldown(target, item.apiKey, outcome.retryAfterMs ?? COOLDOWN_429_MS);
+      } else if (http === 413) {
+        // Request payload/TPM limit belongs to the target model, so retrying other keys for this call won't fit either.
+        oversizedTargets.add(targetKey);
       } else if (http !== undefined && http >= 500) {
         this.health.setCooldown(target, item.apiKey, outcome.retryAfterMs ?? COOLDOWN_5XX_MS);
       } else if (http === 404 || http === 410) {
         this.health.drop(target);
       } else if (http === 401 || http === 403) {
         this.health.markKeyDead(target.provider, item.apiKey);
+      } else if (http === 400 && /DEGRADED|cannot be invoked/i.test(outcome.error)) {
+        this.health.drop(target);
       } else if (outcome.status === "NETWORK_ERROR" && outcome.abortReason !== "deadline") {
         this.health.setCooldown(target, item.apiKey, COOLDOWN_NETWORK_MS);
       }

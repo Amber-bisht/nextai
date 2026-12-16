@@ -70,7 +70,8 @@ function AssistantTurnItem({ turn }: { turn: ConversationTurnRecord }) {
               markdown
               className="bg-transparent p-0 text-xs text-neutral-200 leading-relaxed max-w-none [&_p]:my-1.5 [&_ul]:my-1.5 [&_ol]:my-1.5 [&_pre]:my-2"
             >
-              {turn.answer}
+              {turn.answer.replace(/<tool_call>[\s\S]*?(?:<\/tool_call>|$)/gi, "").trim() ||
+                "Answered your question (no formatted summary was returned)."}
             </MessageContent>
           ) : (
             <MessageContent className="bg-transparent p-0 text-xs text-neutral-200 leading-relaxed max-w-none space-y-2">

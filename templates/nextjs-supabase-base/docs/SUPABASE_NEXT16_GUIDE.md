@@ -66,8 +66,10 @@ export async function POST(request: Request) {
 ```
 - Env: add new variables to the schemas in `src/lib/env.ts`, then read them with `getServerEnv()` (server) or `getPublicEnv()` (`NEXT_PUBLIC_*` only). zod v4 errors are in `error.issues` (not `error.errors`).
 
-### Protecting routes
+### Protecting routes & Social OAuth (`/auth/callback`)
 - `src/proxy.ts` contains a commented route-guard example (optimistic cookie check that redirects to `/login`). Always confirm the user with `supabase.auth.getUser()` in the page or Route Handler as well.
+- `/login` must ALWAYS offer working Email + Password Sign In & Sign Up (`supabase.auth.signInWithPassword` / `supabase.auth.signUp`). If social OAuth (Google, GitHub) is requested, add an optional OAuth button passing `redirectTo: `${window.location.origin}/auth/callback`` (NEVER `NEXT_PUBLIC_SUPABASE_URL`) and show a helpful inline error if that provider is not enabled in Supabase Dashboard.
+- Create `src/app/auth/callback/route.ts` with `GET(request)` exchanging `?code=` via `await supabase.auth.exchangeCodeForSession(code)` and redirecting cleanly to `next ?? "/"`.
 
 ### Remote images
 - `next/image` only allows Supabase Storage (`*.supabase.co`, `*.supabase.in`). For any other remote image use a plain `<img>` or `<Image unoptimized />`.

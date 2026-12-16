@@ -274,12 +274,12 @@ describe("health memory (M3)", () => {
     const first = await router.chatCompletion({ role: "triage", messages: [{ role: "user", content: "hi" }] });
     expect(Date.now() - started).toBeLessThan(500);
     expect(first.provider).toBe("nvidia");
-    expect(requests.map((r) => r.body.model)).toEqual(["qwen/qwen3.8-27b", "nvidia/nemotron-3.5-bolt-e4b"]);
+    expect(requests.map((r) => r.body.model)).toEqual(["qwen/qwen3.8-27b", "nvidia/nemotron-3.5-lightning-30b-a3b"]);
 
     requests = [];
     const second = await router.chatCompletion({ role: "triage", messages: [{ role: "user", content: "hi" }] });
     expect(second.provider).toBe("nvidia");
-    expect(requests.map((r) => r.body.model)).toEqual(["nvidia/nemotron-3.5-bolt-e4b"]);
+    expect(requests.map((r) => r.body.model)).toEqual(["nvidia/nemotron-3.5-lightning-30b-a3b"]);
 
     // A separate instance has its own memory.
     requests = [];
@@ -303,6 +303,22 @@ describe("health memory (M3)", () => {
     requests = [];
     await router.chatCompletion({ role: "triage", messages: [{ role: "user", content: "hi" }] });
     expect(requests.map((r) => r.body.model)).toEqual(["live-model"]);
+  });
+
+  test("413 skips remaining keys of the oversized target for the same call", async () => {
+    process.env.GROQ_API_KEYS = "gsk_a,gsk_b,gsk_c";
+    process.env.MODEL_PLANNER_CHAIN = "groq:small-tpm-model,groq:bigger-model";
+    stubFetch((req) => {
+      if (req.body.model === "small-tpm-model") {
+        return new Response("Request too large (TPM limit)", { status: 413 });
+      }
+      return jsonResponse(completion("ok"));
+    });
+
+    const router = new MultiModelRouter();
+    const res = await router.chatCompletion({ role: "planner", messages: [{ role: "user", content: "hi" }] });
+    expect(res.model).toBe("bigger-model");
+    expect(requests.map((r) => r.body.model)).toEqual(["small-tpm-model", "bigger-model"]);
   });
 
   test("401 marks the key dead for every target of that provider", async () => {

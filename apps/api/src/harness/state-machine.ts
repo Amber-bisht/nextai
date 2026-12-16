@@ -10,7 +10,12 @@ import {
   verifyPostgresConnection,
   waitForSupabaseProjectReady,
 } from "../infra/supabase";
-import { buildCodebaseContext, diffPrismaModels, toModelFileList } from "./codebase-context";
+import {
+  buildCodebaseContext,
+  diffPrismaModels,
+  readSandboxFiles,
+  toModelFileList,
+} from "./codebase-context";
 import { classifyFollowUp, type FollowUpIntent } from "./followup-triage";
 import {
   analyzeSqlSafety,
@@ -888,6 +893,28 @@ export class HarnessRunner {
       emit("GENERATE_CODE", "Generating Next.js App Router code...");
       const agentsMd = await sandbox.readFile("AGENTS.md").catch(() => templateCtx.agentsMd);
       const fileTree = toModelFileList(await sandbox.listFiles()).join("\n");
+      // Pre-inline core template files so coder starts writing app code immediately instead of wasting steps reading boilerplate.
+      const preloadedEntries = await readSandboxFiles(sandbox, [
+        "prisma/schema.prisma",
+        "src/lib/prisma.ts",
+        "src/lib/supabase/client.ts",
+        "src/lib/supabase/server.ts",
+        "src/lib/env.ts",
+        "src/lib/validation.ts",
+        "src/app/globals.css",
+        "src/app/layout.tsx",
+        "src/proxy.ts",
+      ]).catch(() => []);
+      const templateFilesBlock = preloadedEntries
+        .flatMap((f) =>
+          typeof f.content === "string" && f.content.trim().length > 0
+            ? [`<file path="${f.path}">\n${f.content.slice(0, 4_000)}\n</file>`]
+            : [],
+        )
+        .join("\n");
+      const preloadSection = templateFilesBlock
+        ? `\n\n<template_files>\nPre-loaded starter files (already in the sandbox; do NOT burn steps re-reading these unless modified):\n${templateFilesBlock}\n</template_files>`
+        : "";
       const updatedEnvManifest = buildEnvManifestPrompt(state.envKeys, appSpec.envSpecs);
       const pkgWarningBlock =
         provisioned.failedPackages.length > 0
@@ -927,7 +954,7 @@ export class HarnessRunner {
           },
           {
             role: "user",
-            content: `<user_prompt>\n${cleanPrompt}\n</user_prompt>${answersBlock}${assetsBlock}${formatConversationMemoryBlock(state.conversationTurns)}${pkgWarningBlock}\n\nAppSpec:\n${JSON.stringify(appSpec, null, 2)}\n\nExisting Files:\n${fileTree}`,
+            content: `<user_prompt>\n${cleanPrompt}\n</user_prompt>${answersBlock}${assetsBlock}${formatConversationMemoryBlock(state.conversationTurns)}${pkgWarningBlock}\n\nAppSpec:\n${JSON.stringify(appSpec, null, 2)}\n\nExisting Files:\n${fileTree}${preloadSection}`,
           },
         ],
       });

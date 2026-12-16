@@ -292,7 +292,7 @@ export type HarnessConfigInput = Partial<Omit<HarnessConfig, "phaseBudgetsMs">> 
 };
 
 export const DEFAULT_PHASE_BUDGETS: PhaseBudgets = {
-  planMs: 120_000,
+  planMs: 150_000,
   provisionMs: 300_000,
   generateMs: 600_000,
   repairAttemptMs: 300_000,
@@ -301,7 +301,7 @@ export const DEFAULT_PHASE_BUDGETS: PhaseBudgets = {
 
 export const DEFAULT_CONFIG: HarnessConfig = {
   maxRepairRetries: 4,
-  maxStepsPerPhase: 25,
+  maxStepsPerPhase: 40,
   maxWallTimeMs: 1_200_000,
   maxLoopContextChars: 110_000,
   phaseBudgetsMs: DEFAULT_PHASE_BUDGETS,

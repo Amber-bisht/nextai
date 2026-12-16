@@ -2113,10 +2113,13 @@ runsRoute.post("/:id/retry", async (c) => {
       return sandboxErrorResponse(c, err);
     }
 
+    const plannedRoutes = entry.state.appSpec?.routes?.length
+      ? ` Implement all planned routes (replacing src/app/page.tsx if still the base template): ${entry.state.appSpec.routes.join(", ")}.`
+      : "";
     const resumePrompt =
       entry.state.pendingFollowUpPrompt ||
       entry.pendingFollowUpPrompt ||
-      "Resume the interrupted build, fix any remaining TypeScript or build errors, and verify the app runs cleanly.";
+      `Resume and complete building the app for: "${entry.state.prompt}".${plannedRoutes} Fix any remaining TypeScript or build errors and verify the app runs cleanly.`;
     entry.state.error = undefined;
     entry.state.finishedAt = undefined;
     entry.state.confirmDestructive = false;

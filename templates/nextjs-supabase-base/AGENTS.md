@@ -11,12 +11,15 @@ You operate offline: read `docs/SUPABASE_NEXT16_GUIDE.md` or use `listDocs` + `r
 2. **Network Boundary (`proxy.ts`)**: In Next.js 16, `middleware.ts` is replaced by `src/proxy.ts` (`export async function proxy(request: NextRequest)`). `src/proxy.ts` is already pre-wired — customize it instead of creating `middleware.ts`.
 3. **Async Request APIs**: `params`, `searchParams`, `cookies()`, and `headers()` are strictly async (`await params`, `await cookies()`).
 4. **Navigation**: Import `useRouter`, `usePathname`, `useSearchParams` from `next/navigation` (never `next/router`).
-5. **Server-Only Database via Prisma 7**:
+5. **Server-Only Database via Prisma 7 & Starter Seed / RBAC Bootstrap**:
    - **All Postgres database reads/writes MUST run on the server** (`/api/*` Route Handlers, Server Components, Server Actions) via `getPrisma()` in `src/lib/prisma.ts`.
    - **NEVER call `supabase.from(...)` or import `@/lib/prisma` inside `'use client'` files.**
-   - Edit `prisma/schema.prisma` models only — NEVER put `url = env(...)` in `schema.prisma` (Prisma 7 uses `prisma.config.ts`). Store `userId String` as a plain string column (do not declare Prisma `@relation` across schemas to `auth.users`).
-6. **Supabase Auth & Storage Only**:
-   - Use `src/lib/supabase/client.ts` (`createBrowserClient`) for Auth (`signInWithPassword`, `signUp`, `signOut`) and direct/signed-URL Storage uploads (`supabase.storage.from(bucket).upload(...)`).
+   - Edit `prisma/schema.prisma` models only using multi-line blocks — NEVER put `url = env(...)` in `schema.prisma` (Prisma 7 uses `prisma.config.ts`). Store `userId String` as a plain string column (do not declare Prisma `@relation` across schemas to `auth.users`).
+   - **No Empty Starter Catalogs or Locked Admin Panels**: For catalog/storefront apps, add an idempotent helper (`ensureSeedData()` when table count is `0`) so `/` and listings show realistic initial items immediately. For RBAC (`UserRole` / admin panels), automatically grant `"ADMIN"` to the first signed-up/signed-in user (`count === 0`) so the owner can immediately log in and manage content.
+6. **Supabase Auth & Storage Only (Email + Password Always Included)**:
+   - Use `src/lib/supabase/client.ts` (`createBrowserClient`) for Auth (`signInWithPassword`, `signUp`, `signInWithOAuth`, `signOut`) and Storage uploads (`supabase.storage.from(bucket).upload(...)`).
+   - **Always include working Email + Password Sign In / Sign Up on `/login`** even when social login (e.g. Google) is requested — OAuth providers may not yet be enabled in the project's Supabase dashboard, so show OAuth errors inline without locking users out.
+   - For Supabase OAuth: set `redirectTo` to `${window.location.origin}/auth/callback` (NEVER `NEXT_PUBLIC_SUPABASE_URL`) and add `src/app/auth/callback/route.ts` using `supabase.auth.exchangeCodeForSession(code)`. NEVER invent custom `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` env vars or `/api/auth/google` OAuth endpoints.
    - Use `src/lib/supabase/server.ts` (`createServerClient`) and `supabase.auth.getUser()` inside `/api/*` and Server Components to verify the authenticated user before calling `getPrisma()`.
 7. **Client vs Server Secrets**: Never reference a non-`NEXT_PUBLIC_*` env var (`DATABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `STRIPE_SECRET_KEY`, ...) inside `'use client'` files.
 8. **Pre-Installed `lucide-react` & zod v4 + Custom Packages**:

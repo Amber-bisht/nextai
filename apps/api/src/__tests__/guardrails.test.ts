@@ -345,4 +345,20 @@ export async function GET() {
     ].join("\n");
     expect(normalizePrismaSchema(alreadyMultiLine)).toBe(alreadyMultiLine);
   });
+
+  test("scanAntiLegacyAndSecrets flags untouched base template src/app/page.tsx", () => {
+    const untouched = scanAntiLegacyAndSecrets([
+      {
+        path: "src/app/page.tsx",
+        content:
+          "export default function HomePage() { return <p>Next.js App Router + Tailwind v4 + Supabase SSR base template.</p>; }\n",
+      },
+    ]);
+    expect(untouched.some((v) => v.rule === "no-untouched-template-home")).toBe(true);
+
+    const customized = scanAntiLegacyAndSecrets([
+      { path: "src/app/page.tsx", content: "export default function HomePage() { return <main>Shop</main>; }\n" },
+    ]);
+    expect(customized.some((v) => v.rule === "no-untouched-template-home")).toBe(false);
+  });
 });
