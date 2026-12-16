@@ -215,6 +215,7 @@ Output strict JSON with keys:
   - appName (kebab-case)
   - summary (1-2 concise sentences describing what the product does for end users — NEVER repeat raw palette names like "midnight-amber", "SVG logo", or internal CSS token names)
   - implementationPlan (3-6 concise build steps describing pages, APIs, auth/storage, and schema)
+  - featureChecklist (3-8 concise verifiable assertions such as clickable flows, auth/seed behavior, or CRUD operations, e.g. "Product cards on / link to /products/[slug] with working Add to Cart")
   - routes (array starting with '/')
   - apiRoutes (array including '/api/health')
   - dbTables (array of model/table names)
@@ -281,9 +282,14 @@ ${buildToolRules(versions)}`;
         ? `Task: apply the approved follow-up change to this existing, verified project. Prefer applyPatch on existing files; never create duplicate parallel routes or root app/ or components/ folders outside src/. Keep every existing route working: ${params.appSpec.routes.join(", ")}.`
         : `Task: make the small, focused edit the user asked for in this existing, verified project. Change only what the request needs, prefer applyPatch, and do not touch prisma/schema.prisma or supabase/ (schema changes need a planned feature turn). Keep every existing route working: ${params.appSpec.routes.join(", ")}.`;
 
+  const checklistBlock =
+    params.appSpec.featureChecklist && params.appSpec.featureChecklist.length > 0
+      ? `\nRequired Verifiable Features (implement every item cleanly — zero broken links or dead buttons):\n${params.appSpec.featureChecklist.map((c) => `- ${c}`).join("\n")}`
+      : "";
+
   return `${stable}
 
-${modeRules}
+${modeRules}${checklistBlock}
 UI Copy vs. Build Instructions: <user_prompt>, design tokens, and AppSpec metadata are build instructions for YOU — NEVER echo meta-descriptions (such as "A minimal landing page...", "custom SVG logo", palette names like "midnight-amber", "light/dark theme", or "pre-configured CSS tokens") into visible headings, subtitles, or body copy on the website. Write natural, product-appropriate end-user copy instead.
 You have at most ${params.maxToolCallsPerPhase} model steps in this phase; plan efficiently. When you finish, reply with two or three sentences describing what you changed.
 

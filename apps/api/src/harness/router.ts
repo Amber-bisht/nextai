@@ -39,6 +39,7 @@ export interface TokenUsage {
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;
+  cacheReadTokens?: number;
 }
 
 export interface StreamTokenChunk {
@@ -1140,6 +1141,7 @@ export class MultiModelRouter {
               promptTokens: result.promptTokens,
               completionTokens: result.completionTokens,
               totalTokens: result.totalTokens,
+              ...(result.cacheReadTokens !== undefined ? { cacheReadTokens: result.cacheReadTokens } : {}),
             },
           },
         };

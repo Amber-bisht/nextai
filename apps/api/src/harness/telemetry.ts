@@ -47,6 +47,7 @@ export interface UsageParams {
   promptTokens?: number;
   completionTokens?: number;
   totalTokens?: number;
+  cacheReadTokens?: number;
   usageEstimated?: boolean;
   metadata?: Record<string, unknown>;
 }
@@ -103,6 +104,7 @@ export class RunTelemetry {
       promptTokens: p,
       completionTokens: c,
       totalTokens: t,
+      cacheReadTokens: params.cacheReadTokens,
     });
     const metadata =
       params.usageEstimated || params.metadata

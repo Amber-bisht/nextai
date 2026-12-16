@@ -52,6 +52,7 @@ export interface GeminiCliCallResult {
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;
+  cacheReadTokens?: number;
   ttftMs?: number;
   rawModel?: string;
 }
@@ -395,6 +396,7 @@ interface StreamTurnResult {
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;
+  cacheReadTokens?: number;
   ttftMs?: number;
   rawModel?: string;
 }
@@ -580,11 +582,13 @@ async function readStreamJsonTurn(opts: {
           const promptTokens = Number(usage?.input_tokens ?? usage?.prompt_tokens ?? 0) || 0;
           const completionTokens = Number(usage?.output_tokens ?? usage?.completion_tokens ?? 0) || 0;
           const totalTokens = Number(usage?.total_tokens ?? 0) || promptTokens + completionTokens;
+          const cacheReadTokens = Number(usage?.cache_read_tokens ?? 0) || 0;
           return {
             responseText,
             promptTokens,
             completionTokens,
             totalTokens,
+            ...(cacheReadTokens > 0 ? { cacheReadTokens } : {}),
             ttftMs: firstTokenMs,
           };
         }
@@ -914,6 +918,7 @@ export async function runGeminiCliAttempt(
           promptTokens: streamResult.promptTokens,
           completionTokens: streamResult.completionTokens,
           totalTokens: streamResult.totalTokens,
+          ...(streamResult.cacheReadTokens !== undefined ? { cacheReadTokens: streamResult.cacheReadTokens } : {}),
           ttftMs: streamResult.ttftMs,
           rawModel: streamResult.rawModel,
         };
@@ -947,6 +952,7 @@ export async function runGeminiCliAttempt(
     promptTokens: streamResult.promptTokens,
     completionTokens: streamResult.completionTokens,
     totalTokens: streamResult.totalTokens,
+    ...(streamResult.cacheReadTokens !== undefined ? { cacheReadTokens: streamResult.cacheReadTokens } : {}),
     ttftMs: streamResult.ttftMs,
     rawModel: streamResult.rawModel,
   };

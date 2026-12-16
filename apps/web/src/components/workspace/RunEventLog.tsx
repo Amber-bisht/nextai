@@ -50,25 +50,27 @@ interface GroupedStep {
 }
 
 function classifyToolMessage(msg: string): { kind: StepKind; groupTag: string; singular: string; plural: (n: number) => string } | null {
-  const m = /^(?:Repair tool|Read tool|Tool):\s*(\w+)$/i.exec(msg.trim());
+  const m = /^(?:Repair tool|Read tool|Tool):\s*(\w+)(?:\s+(.+))?$/i.exec(msg.trim());
   if (!m) return null;
   const tool = m[1]!;
+  const target = m[2]?.trim();
+  const suffix = target ? ` ${target}` : " file";
   switch (tool) {
     case "readFile":
-      return { kind: "read", groupTag: "readFile", singular: "Read file", plural: (n) => `Read ${n} files` };
+      return { kind: "read", groupTag: "readFile", singular: target ? `Read ${target}` : "Read file", plural: (n) => `Read ${n} files` };
     case "writeFile":
-      return { kind: "write", groupTag: "writeFile", singular: "Created / updated file", plural: (n) => `Updated ${n} files` };
+      return { kind: "write", groupTag: "writeFile", singular: target ? `Updated ${target}` : "Created / updated file", plural: (n) => `Updated ${n} files` };
     case "applyPatch":
-      return { kind: "write", groupTag: "applyPatch", singular: "Patched file", plural: (n) => `Patched ${n} files` };
+      return { kind: "write", groupTag: "applyPatch", singular: `Patched${suffix}`, plural: (n) => `Patched ${n} files` };
     case "deleteFile":
-      return { kind: "delete", groupTag: "deleteFile", singular: "Removed file", plural: (n) => `Removed ${n} files` };
+      return { kind: "delete", groupTag: "deleteFile", singular: `Removed${suffix}`, plural: (n) => `Removed ${n} files` };
     case "listFiles":
     case "grep":
       return { kind: "search", groupTag: "scan", singular: "Inspected codebase", plural: (n) => `Inspected codebase (${n}×)` };
     case "runTypecheck":
       return { kind: "check", groupTag: "runTypecheck", singular: "Ran TypeScript check", plural: (n) => `Ran TypeScript check (${n}×)` };
     case "installPackage":
-      return { kind: "install", groupTag: "installPackage", singular: "Installed package", plural: (n) => `Installed ${n} packages` };
+      return { kind: "install", groupTag: "installPackage", singular: target ? `Installed ${target}` : "Installed package", plural: (n) => `Installed ${n} packages` };
     default:
       return { kind: "info", groupTag: tool, singular: `Ran ${tool}`, plural: (n) => `Ran ${tool} (${n}×)` };
   }

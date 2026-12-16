@@ -303,7 +303,7 @@ export async function runVerifyAndRepairLoop(p: RepairLoopParams): Promise<Repai
       signal: p.signal,
       uiPolicy: p.uiPolicy,
       onStreamChunk: p.onStreamChunk,
-      onTool: (name) => emit("REPAIR", `Repair tool: ${name}`),
+      onTool: (name, path) => emit("REPAIR", path ? `Repair tool: ${name} ${path}` : `Repair tool: ${name}`),
       messages: [
         {
           role: "system",

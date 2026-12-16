@@ -46,6 +46,7 @@ export function mergeAppSpec(existing: AppSpec | undefined, planned: AppSpec): A
     envSpecs: Array.from(envByName.values()),
     packages: union(existing.packages, planned.packages),
     implementationPlan: planned.implementationPlan,
+    featureChecklist: union(existing.featureChecklist ?? [], planned.featureChecklist ?? []),
   });
 }
 

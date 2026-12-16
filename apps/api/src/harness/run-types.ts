@@ -93,6 +93,8 @@ export const AppSpecSchema = z.object({
   envSpecs: z.array(EnvVarSpecSchema).default([]),
   packages: z.array(z.string()).default([]),
   implementationPlan: z.array(z.string()).default([]),
+  /** Verifiable end-user feature requirements (route flows, seeding, UI actions). */
+  featureChecklist: z.array(z.string()).optional(),
   /** Follow-up plans only: routes / API routes this change removes (merged away, then dropped). */
   removedRoutes: z.array(z.string()).optional(),
 });

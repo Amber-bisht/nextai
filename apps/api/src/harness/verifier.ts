@@ -43,6 +43,8 @@ export interface VerifyOptions {
   skipRuntime?: boolean;
   /** Run Gate 0.5 + Prisma + tsc only (skip slow `next build` and runtime checks). */
   staticOnly?: boolean;
+  /** Run Gate 0.5 + planned-route completeness only (zero subprocess/tsc cost, 1ms). */
+  guardOnly?: boolean;
 }
 
 const SCRIPT_SRC_RE = /<script[^>]+src=["']([^"']*\/_next\/static\/[^"']+)["']/gi;
@@ -427,6 +429,45 @@ async function runLocalPlaywrightSmoke(
                 route,
                 message: `Blank screen detected on ${route}`,
               });
+            } else if (route === "/" && failures.length === 0) {
+              const targetHref = await page
+                .evaluate(() => {
+                  const links = Array.from(document.querySelectorAll("a[href]")) as HTMLAnchorElement[];
+                  for (const a of links) {
+                    const href = a.getAttribute("href") ?? "";
+                    if (
+                      href.startsWith("/") &&
+                      href !== "/" &&
+                      !href.startsWith("/login") &&
+                      !href.startsWith("/admin") &&
+                      !href.startsWith("/api")
+                    ) {
+                      return href;
+                    }
+                  }
+                  return null;
+                })
+                .catch(() => null);
+              if (targetHref) {
+                const navRes = await page.goto(`${previewUrl}${targetHref}`, {
+                  waitUntil: "domcontentloaded",
+                  timeout: 10_000,
+                });
+                await page.waitForTimeout(300);
+                if (!navRes || navRes.status() >= 400) {
+                  failures.push({
+                    kind: "route",
+                    route: targetHref,
+                    message: `Interactive navigation from / to ${targetHref} returned HTTP ${navRes?.status() ?? "no response"}`,
+                  });
+                } else if (pageErrors.length > 0) {
+                  failures.push({
+                    kind: "console",
+                    route: targetHref,
+                    message: `Console/Hydration error on ${targetHref}: ${pageErrors[0]}`,
+                  });
+                }
+              }
             }
           } catch (err) {
             failures.push({
@@ -483,6 +524,58 @@ export async function verifySandbox(
   }
 }
 
+function appFileToRoute(relPath: string, kind: "page" | "route"): string | null {
+  const clean = relPath.replace(/^\.\//, "");
+  const match =
+    kind === "page"
+      ? /^src\/app\/(?:(.*)\/)?page\.(?:tsx|ts|jsx|js)$/.exec(clean)
+      : /^src\/app\/(?:(.*)\/)?route\.(?:tsx|ts|jsx|js)$/.exec(clean);
+  if (!match) return null;
+  const rawSegments = (match[1] ?? "")
+    .split("/")
+    .filter((seg) => seg && !(seg.startsWith("(") && seg.endsWith(")")));
+  return rawSegments.length === 0 ? "/" : `/${rawSegments.join("/")}`;
+}
+
+export function findMissingPlannedRoutes(
+  allFiles: string[],
+  routes: string[],
+  apiRoutes: string[] = [],
+): GuardViolation[] {
+  const existingPages = new Set<string>();
+  const existingApiRoutes = new Set<string>();
+  for (const f of allFiles) {
+    const p = appFileToRoute(f, "page");
+    if (p) existingPages.add(p);
+    const a = appFileToRoute(f, "route");
+    if (a) existingApiRoutes.add(a);
+  }
+  const missing: GuardViolation[] = [];
+  for (const r of Array.from(new Set(routes.map(normaliseRoute)))) {
+    if (!existingPages.has(r)) {
+      const expected = r === "/" ? "src/app/page.tsx" : `src/app${r}/page.tsx`;
+      missing.push({
+        rule: "missing-planned-route",
+        file: expected,
+        message: `Planned page route "${r}" is missing (${expected}).`,
+      });
+    }
+  }
+  for (const a of Array.from(new Set(apiRoutes.map(normaliseRoute)))) {
+    // /api/health belongs to the protected base template (verified at runtime by Gate 2) and is absent in minimal test sandboxes.
+    if (a === "/api/health") continue;
+    if (!existingApiRoutes.has(a)) {
+      const expected = `src/app${a}/route.ts`;
+      missing.push({
+        rule: "missing-planned-route",
+        file: expected,
+        message: `Planned API route "${a}" is missing (${expected}).`,
+      });
+    }
+  }
+  return missing;
+}
+
 async function runGates(
   sandbox: SandboxInstance,
   routes: string[],
@@ -517,10 +610,13 @@ async function runGates(
     throw new InfraFailure("GATE_0_GUARD", `could not read any of ${sourcePaths.length} source files`);
   }
 
-  const violations = scanAntiLegacyAndSecrets(loaded, {
-    allowDestructiveSql: opts.allowDestructiveSql,
-    ...(opts.uiPolicy ?? {}),
-  });
+  const violations = [
+    ...scanAntiLegacyAndSecrets(loaded, {
+      allowDestructiveSql: opts.allowDestructiveSql,
+      ...(opts.uiPolicy ?? {}),
+    }),
+    ...findMissingPlannedRoutes(allFiles, routes, opts.apiRoutes ?? []),
+  ];
   if (violations.length > 0) {
     const summary = violations
       .map((v) => `[${v.rule}] ${v.file}: ${v.message}`)
@@ -537,6 +633,15 @@ async function runGates(
         file: v.file,
         message: `[${v.rule}] ${v.message}`,
       })),
+    };
+  }
+
+  if (opts.guardOnly) {
+    return {
+      passed: true,
+      logs: "Gate 0.5 guards and planned routes passed.",
+      durationMs: Date.now() - start,
+      usedPlaywright: false,
     };
   }
 

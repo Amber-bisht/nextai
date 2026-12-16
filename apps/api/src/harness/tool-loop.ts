@@ -186,8 +186,10 @@ export interface ToolLoopParams {
   escalate?: boolean;
   signal?: AbortSignal;
   uiPolicy?: UiGuardPolicy;
-  onTool?: (name: string) => void;
+  onTool?: (name: string, path?: string) => void;
   onStreamChunk?: StreamCallback;
+  /** Optional fast static check run once before `coder` concludes so type/route errors are fixed inside the warm loop. */
+  verifyBeforeFinish?: () => Promise<string | null>;
 }
 
 export interface ToolLoopResult {
@@ -244,6 +246,7 @@ export async function runToolLoop(p: ToolLoopParams): Promise<ToolLoopResult> {
   let xmlNudged = false;
   let lengthNudges = 0;
   let consecutiveReadOnlySteps = 0;
+  let preFinishChecked = false;
   let finalMessage = "";
   let hitBudget = false;
   let hitStepCap = false;
@@ -348,6 +351,7 @@ export async function runToolLoop(p: ToolLoopParams): Promise<ToolLoopResult> {
       promptTokens: res.usage?.promptTokens ?? 0,
       completionTokens: res.usage?.completionTokens ?? 0,
       totalTokens: res.usage?.totalTokens ?? 0,
+      cacheReadTokens: res.usage?.cacheReadTokens,
       usageEstimated: res.usageEstimated,
     });
     p.telemetry.recordSpan(p.state, {
@@ -408,6 +412,17 @@ export async function runToolLoop(p: ToolLoopParams): Promise<ToolLoopResult> {
       }
       if (p.mutation === "require" && !mutatedFiles) {
         throw new Error("Coder agent finished without creating or modifying any files.");
+      }
+      if (p.verifyBeforeFinish && mutatedFiles && !preFinishChecked && !lastStep) {
+        preFinishChecked = true;
+        const errSummary = await p.verifyBeforeFinish().catch(() => null);
+        if (errSummary) {
+          history.push({
+            role: "user",
+            content: `Before concluding, fix these fast static/type errors found in the workspace:\n${errSummary}`,
+          });
+          continue;
+        }
       }
       return { hitStepCap: false, hitBudget: false, mutatedFiles, finalMessage, changedPaths: [...changedPaths], steps };
     }
@@ -478,7 +493,8 @@ async function executeStepCalls(
       }
       safety.readCount += 1;
     }
-    p.onTool?.(name);
+    const toolTargetPath = pathFromArgs(rawArgs);
+    p.onTool?.(name, toolTargetPath);
     const startMs = Date.now();
     const output = await executeCodingTool(p.sandbox, name, rawArgs, p.signal, p.uiPolicy);
     const failed = /^error:/i.test(output);

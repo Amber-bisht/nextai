@@ -22,21 +22,24 @@ function roundCredits(val: number): number {
 
 /**
  * Computes LLM usage credits (the daily cap in checkCreditCap is enforced on the sum of these).
- * Weighted tokens: 1 credit per 1,000 weighted tokens (input * 1 + output * 3).
+ * Weighted tokens: 1 credit per 1,000 weighted tokens (uncached input * 1 + cached input * 0.1 + output * 3).
  */
 export function calculateLlmCredits(usage?: {
   promptTokens?: number;
   completionTokens?: number;
   totalTokens?: number;
+  cacheReadTokens?: number;
 }): number {
   if (!usage) return 0;
   const prompt = Math.max(0, usage.promptTokens ?? 0);
+  const cached = Math.min(prompt, Math.max(0, usage.cacheReadTokens ?? 0));
+  const uncachedPrompt = Math.max(0, prompt - cached);
   const completion = Math.max(0, usage.completionTokens ?? 0);
   const total = Math.max(0, usage.totalTokens ?? prompt + completion);
   if (prompt === 0 && completion === 0) {
     return total > 0 ? Math.max(0.001, roundCredits(total / 1000)) : 0;
   }
-  const weighted = prompt + completion * 3;
+  const weighted = uncachedPrompt + cached * 0.1 + completion * 3;
   return Math.max(0.001, roundCredits(weighted / 1000));
 }
 
@@ -45,6 +48,7 @@ export function computeUsageCredits(params: {
   promptTokens?: number;
   completionTokens?: number;
   totalTokens?: number;
+  cacheReadTokens?: number;
   credits?: number;
 }): number {
   let credits = params.credits;
@@ -56,6 +60,7 @@ export function computeUsageCredits(params: {
         promptTokens: params.promptTokens,
         completionTokens: params.completionTokens,
         totalTokens: params.totalTokens,
+        cacheReadTokens: params.cacheReadTokens,
       });
     }
   }

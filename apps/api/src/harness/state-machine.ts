@@ -82,7 +82,7 @@ import {
   touchesRuntimeSurface,
 } from "./turn-helpers";
 import { installValidatedPackage } from "./tools";
-import { PRISMA_MARKER_PATH } from "./verifier";
+import { PRISMA_MARKER_PATH, verifySandbox } from "./verifier";
 
 export {
   appendConversationTurn,
@@ -944,7 +944,16 @@ export class HarnessRunner {
         signal: params.signal,
         uiPolicy,
         onStreamChunk: params.onStreamChunk,
-        onTool: (name) => emit("GENERATE_CODE", `Tool: ${name}`),
+        onTool: (name, path) => emit("GENERATE_CODE", path ? `Tool: ${name} ${path}` : `Tool: ${name}`),
+        verifyBeforeFinish: async () => {
+          const fast = await verifySandbox(sandbox!, appSpec.routes, {
+            apiRoutes: appSpec.apiRoutes,
+            signal: params.signal,
+            uiPolicy,
+            guardOnly: true,
+          });
+          return fast.passed ? null : fast.logs.slice(0, 3_000);
+        },
         messages: [
           {
             role: "system",
@@ -1502,7 +1511,7 @@ export class HarnessRunner {
       forceAnswerOnLastStep: true,
       signal: turn.signal,
       onStreamChunk: turn.onStreamChunk,
-      onTool: (name) => tracker.emit("PLAN", `Read tool: ${name}`),
+      onTool: (name, path) => tracker.emit("PLAN", path ? `Read tool: ${name} ${path}` : `Read tool: ${name}`),
       messages: [
         { role: "system", content: buildAskSystemPrompt(agentsMd) },
         {
@@ -1576,7 +1585,16 @@ export class HarnessRunner {
       signal: turn.signal,
       uiPolicy,
       onStreamChunk: turn.onStreamChunk,
-      onTool: (name) => tracker.emit("GENERATE_CODE", `Tool: ${name}`),
+      onTool: (name, path) => tracker.emit("GENERATE_CODE", path ? `Tool: ${name} ${path}` : `Tool: ${name}`),
+      verifyBeforeFinish: async () => {
+        const fast = await verifySandbox(sandbox, spec.routes, {
+          apiRoutes: spec.apiRoutes,
+          signal: turn.signal,
+          uiPolicy,
+          guardOnly: true,
+        });
+        return fast.passed ? null : fast.logs.slice(0, 3_000);
+      },
       messages: [
         {
           role: "system",
@@ -1874,7 +1892,16 @@ export class HarnessRunner {
       signal: turn.signal,
       uiPolicy,
       onStreamChunk: turn.onStreamChunk,
-      onTool: (name) => emit("GENERATE_CODE", `Tool: ${name}`),
+      onTool: (name, path) => emit("GENERATE_CODE", path ? `Tool: ${name} ${path}` : `Tool: ${name}`),
+      verifyBeforeFinish: async () => {
+        const fast = await verifySandbox(sandbox, activeSpec.routes, {
+          apiRoutes: activeSpec.apiRoutes,
+          signal: turn.signal,
+          uiPolicy,
+          guardOnly: true,
+        });
+        return fast.passed ? null : fast.logs.slice(0, 3_000);
+      },
       messages: [
         {
           role: "system",

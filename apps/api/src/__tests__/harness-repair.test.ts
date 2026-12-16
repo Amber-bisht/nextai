@@ -9,6 +9,7 @@ import {
   makeGitFakeSandbox,
   PAGE_OK,
   reply,
+  SIMPLE_SPEC,
   StubRouter,
   toolCall,
   tscByMarker,
@@ -484,5 +485,69 @@ describe("telemetry, streaming and credit cap", () => {
     expect(prismaRank).toBeLessThan(tscRank);
     expect(tscRank).toBeLessThan(buildRank);
     expect(buildRank).toBeLessThan(runtimeRank);
+  });
+
+  test("P2: findMissingPlannedRoutes catches missing dynamic [slug] routes and honors route groups", async () => {
+    const { findMissingPlannedRoutes } = await import("../harness/verifier");
+    const missing = findMissingPlannedRoutes(
+      ["src/app/page.tsx", "src/app/api/health/route.ts"],
+      ["/", "/products/[slug]", "/cart"],
+      ["/api/health", "/api/products"],
+    );
+    expect(missing.map((m) => m.file).sort()).toEqual([
+      "src/app/api/products/route.ts",
+      "src/app/cart/page.tsx",
+      "src/app/products/[slug]/page.tsx",
+    ]);
+
+    const okWithGroup = findMissingPlannedRoutes(
+      [
+        "src/app/page.tsx",
+        "src/app/(store)/products/[slug]/page.tsx",
+        "src/app/api/health/route.ts",
+      ],
+      ["/", "/products/[slug]"],
+      ["/api/health"],
+    );
+    expect(okWithGroup).toEqual([]);
+  });
+
+  test("P2: verifyBeforeFinish catches missing planned routes inside coder before REPAIR and discounts cacheReadTokens", async () => {
+    const { calculateLlmCredits } = await import("../infra/credits");
+    const { runEvalSuite } = await import("../scripts/run-evals");
+
+    expect(
+      calculateLlmCredits({ promptTokens: 12_000, cacheReadTokens: 10_000, completionTokens: 1_000 }),
+    ).toBe(6); // (2000 + 10000*0.1 + 1000*3) / 1000 = 6.0
+
+    const fake = makeGitFakeSandbox({ files: BASE_FILES, exec: tscByMarker });
+    let coderCalls = 0;
+    const router = new StubRouter({
+      json: (p) =>
+        p.role === "planner"
+          ? { ...SIMPLE_SPEC, routes: ["/", "/products/[slug]"], apiRoutes: ["/api/health"] }
+          : { questions: [] },
+      chat: (params) => {
+        if (params.role !== "coder") return reply("Done.");
+        coderCalls++;
+        if (coderCalls === 1) return reply(null, [toolCall("writeFile", { path: "src/app/page.tsx", content: PAGE_OK })]);
+        if (coderCalls === 2) return reply("Initial pass complete.");
+        if (coderCalls === 3) {
+          return reply(null, [
+            toolCall("writeFile", { path: "src/app/products/[slug]/page.tsx", content: PAGE_OK }),
+          ]);
+        }
+        return reply("Added missing product route before finishing.");
+      },
+    });
+    const runner = new HarnessRunner(router, fakeProvider(fake.sandbox), { maxRepairRetries: 2 });
+    const { state } = await runner.run({ runId: "run-pre-finish-guard", prompt: "Build", keepServerAlive: false });
+    expect(state.phase).toBe("READY");
+    expect(router.chatCalls.some((c) => c.role === "fixer")).toBe(false);
+    expect(state.attempts.length).toBe(0);
+
+    const mockEval = await runEvalSuite({ mock: true });
+    expect(mockEval.passAt1).toBe(1);
+    expect(mockEval.results.length).toBe(3);
   });
 });

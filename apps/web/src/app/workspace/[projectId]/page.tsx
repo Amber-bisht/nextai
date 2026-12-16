@@ -159,7 +159,11 @@ export default function WorkspacePage() {
 
       // Files / checkpoints / diff / traces only reload when something they depend on changed,
       // not on every sync (W4).
-      const hasCode = snap.phase === "READY" || Boolean(snap.snapshot);
+      const hasCode =
+        snap.phase === "READY" ||
+        Boolean(snap.snapshot) ||
+        (snap.sandboxState === "RUNNING" &&
+          (snap.phase === "GENERATE_CODE" || snap.phase === "GATE_CHECK" || snap.phase === "REPAIR"));
       const terminal = snap.phase === "READY" || snap.phase === "FAILED";
       const signature = [
         snap.phase,
@@ -195,6 +199,25 @@ export default function WorkspacePage() {
     syncNow,
     openStream,
   } = conn;
+
+  // Live refresh of Generated Code file list as write/patch/delete tool events arrive during active builds.
+  const loadLiveFiles = inspector.loadFiles;
+  const lastWriteRefreshCount = useRef(0);
+  useEffect(() => {
+    if (!runId || (currentPhase !== "GENERATE_CODE" && currentPhase !== "REPAIR")) return;
+    let writeCount = 0;
+    for (const evt of events) {
+      if (/^(?:Repair tool|Tool):\s*(?:writeFile|applyPatch|deleteFile)\b/i.test(evt.message)) {
+        writeCount += 1;
+      }
+    }
+    if (writeCount <= lastWriteRefreshCount.current) return;
+    lastWriteRefreshCount.current = writeCount;
+    const timer = setTimeout(() => {
+      void loadLiveFiles();
+    }, 700);
+    return () => clearTimeout(timer);
+  }, [runId, currentPhase, events, loadLiveFiles]);
 
   // Auth
   useEffect(() => {
