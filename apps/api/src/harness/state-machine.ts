@@ -1169,6 +1169,11 @@ export class HarnessRunner {
         mode: "initial",
         prompt: cleanPrompt,
         summary: buildTurnSummary({
+          mode: "initial",
+          appName: appSpec.appName,
+          routes: appSpec.routes,
+          featureChecklist: appSpec.featureChecklist,
+          dbTables: appSpec.dbTables,
           files: diffForTurn?.files,
           finalMessage: genRes.finalMessage,
           fallback: appSpec.summary,
@@ -1618,6 +1623,9 @@ export class HarnessRunner {
       mode: params.mode,
       prompt: turn.prompt,
       summary: buildTurnSummary({
+        mode: params.mode,
+        appName: state.appSpec?.appName,
+        routes: params.routes,
         files: diff?.files,
         finalMessage: params.finalMessage,
         fallback: params.summaryFallback,

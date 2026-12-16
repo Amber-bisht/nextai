@@ -2,7 +2,12 @@ import type { DiffFileEntry, SandboxInstance } from "../infra/sandbox";
 import { readSandboxFiles } from "./codebase-context";
 import { scanAntiLegacyAndSecrets } from "./guardrails";
 import type { DesignPreferences } from "./preflight";
-import { normalizePlannedEnvSpecs, type AppSpec, type ConversationTurn } from "./run-types";
+import {
+  normalizePlannedEnvSpecs,
+  type AppSpec,
+  type ConversationTurn,
+  type TurnMode,
+} from "./run-types";
 
 function union(a: string[], b: string[]): string[] {
   return Array.from(new Set([...a, ...b].map((s) => s.trim()).filter(Boolean)));
@@ -132,35 +137,89 @@ export function diffPaths(files: DiffFileEntry[] | undefined): string[] {
   return (files ?? []).map((f) => f.path);
 }
 
-/** C3 / MD2: a short turn summary from the git diff plus the coder's closing message. */
+const NARROW_FILE_PATCH_RE =
+  /^(?:I\s+|We\s+)?(?:Replaced|Fixed|Updated|Added|Deleted|Removed|Patched|Read|Wrote|Created|Modified)\s+[`'" ]?(?:src|prisma|public|supabase)\/\S+/i;
+
+function takeUpToSentences(text: string, maxChars: number): string {
+  const cleaned = text
+    .replace(/<tool_call>[\s\S]*?(?:<\/tool_call>|$)/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return "";
+  const sentences = cleaned.match(/[^.!?]+[.!?]+/g) ?? [cleaned];
+  let out = "";
+  for (const s of sentences) {
+    if ((out + s).length > maxChars) break;
+    out += s;
+  }
+  return (out || cleaned.slice(0, maxChars)).trim();
+}
+
+/** C3 / MD2: formats a readable Markdown build summary without raw git stat dumps. */
 export function buildTurnSummary(params: {
+  mode?: TurnMode;
+  appName?: string;
+  routes?: string[];
+  featureChecklist?: string[];
+  dbTables?: string[];
   files?: DiffFileEntry[];
   finalMessage?: string;
   fallback: string;
 }): string {
+  const mode = params.mode ?? "iterate";
   const files = params.files ?? [];
-  const parts: string[] = [];
-  const message = (params.finalMessage ?? "").replace(/\s+/g, " ").trim();
-  if (message) {
-    const sentences = message.match(/[^.!?]+[.!?]+/g) ?? [message];
-    let text = "";
-    for (const s of sentences) {
-      if ((text + s).length > 240) break;
-      text += s;
+  const cleanMessage = takeUpToSentences(params.finalMessage ?? "", 280);
+  const cleanFallback = takeUpToSentences(params.fallback ?? "", 280);
+  const isNarrowPatch = NARROW_FILE_PATCH_RE.test(cleanMessage);
+
+  if (mode === "initial") {
+    const headlineBase =
+      cleanMessage && !isNarrowPatch && cleanMessage.length >= 24
+        ? cleanMessage
+        : cleanFallback || cleanMessage || "Application built and verified.";
+    const appName = params.appName?.trim();
+    const headline =
+      appName && !headlineBase.toLowerCase().includes(appName.toLowerCase())
+        ? `**${appName}** — ${headlineBase}`
+        : headlineBase;
+
+    const bullets: string[] = [];
+    const routes = (params.routes ?? []).filter(Boolean);
+    if (routes.length > 0) {
+      const shownRoutes = routes.slice(0, 6).map((r) => `\`${r}\``).join(", ");
+      bullets.push(`- **Pages:** ${shownRoutes}${routes.length > 6 ? ` (+${routes.length - 6} more)` : ""}`);
     }
-    parts.push((text || message.slice(0, 240)).trim());
+    const tables = (params.dbTables ?? []).filter(Boolean);
+    if (tables.length > 0) {
+      const shownTables = tables.slice(0, 6).join(", ");
+      bullets.push(`- **Models:** ${shownTables}${tables.length > 6 ? ` (+${tables.length - 6} more)` : ""}`);
+    }
+    const features = (params.featureChecklist ?? []).filter(Boolean);
+    if (features.length > 0) {
+      for (const feat of features.slice(0, 3)) {
+        bullets.push(`- ${feat}`);
+      }
+    }
+
+    const out = bullets.length > 0 ? `${headline}\n\n${bullets.join("\n")}` : headline;
+    return out.slice(0, 900);
   }
+
+  const parts: string[] = [];
+  if (cleanMessage) {
+    parts.push(cleanMessage);
+  } else if (cleanFallback) {
+    parts.push(cleanFallback);
+  }
+
   if (files.length > 0) {
-    const adds = files.reduce((n, f) => n + f.additions, 0);
-    const dels = files.reduce((n, f) => n + f.deletions, 0);
-    const letter = (s: DiffFileEntry["status"]) => (s === "added" ? "A" : s === "deleted" ? "D" : "M");
-    const shown = files.slice(0, 6).map((f) => `${letter(f.status)} ${f.path}`);
-    parts.push(
-      `[${files.length} file(s), +${adds}/-${dels}: ${shown.join(", ")}${files.length > 6 ? `, +${files.length - 6} more` : ""}]`,
-    );
+    const label = mode === "edit" ? "Updated" : "Changed files";
+    const shown = files.slice(0, 4).map((f) => `\`${f.path}\``).join(", ");
+    parts.push(`- **${label}:** ${shown}${files.length > 4 ? ` (+${files.length - 4} more)` : ""}`);
   }
-  const summary = parts.join(" ");
-  return (summary || params.fallback).slice(0, 500);
+
+  const out = parts.join("\n\n").trim();
+  return (out || params.fallback).slice(0, 600);
 }
 
 const REMOVAL_VERB_RE = /\b(?:remove|delete|drop|get\s+rid\s+of|deprecate|eliminate)\b/i;

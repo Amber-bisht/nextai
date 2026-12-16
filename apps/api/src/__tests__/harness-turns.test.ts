@@ -705,4 +705,36 @@ describe("helpers", () => {
       SUPABASE_GOOGLE_CLIENT_SECRET_KEY,
     ]);
   });
+
+  test("buildTurnSummary produces clean Markdown product summaries without raw git diff dumps", async () => {
+    const { buildTurnSummary } = await import("../harness/turn-helpers");
+
+    const initial = buildTurnSummary({
+      mode: "initial",
+      appName: "Lumiere Store",
+      routes: ["/", "/products", "/admin", "/login"],
+      dbTables: ["Product", "Category", "Order"],
+      featureChecklist: ["Admin can upload products & banners", "Cart checkout flow"],
+      files: [{ path: "src/app/admin/page.tsx", status: "added", additions: 320, deletions: 0, patch: "" }],
+      finalMessage: "Replaced src/app/auth/callback/route.ts with src/app/auth/callback/page.",
+      fallback: "Full-stack storefront with category browsing and admin product management.",
+    });
+
+    expect(initial).toContain("**Lumiere Store**");
+    expect(initial).toContain("Full-stack storefront");
+    expect(initial).toContain("**Pages:** `/`, `/products`, `/admin`, `/login`");
+    expect(initial).toContain("**Models:** Product, Category, Order");
+    expect(initial).not.toContain("+320/-0");
+    expect(initial).not.toContain("Replaced src/app/auth/callback/route.ts");
+
+    const edit = buildTurnSummary({
+      mode: "edit",
+      files: [{ path: "src/components/Banner.tsx", status: "modified", additions: 12, deletions: 4, patch: "" }],
+      finalMessage: "Done: updated the page.",
+      fallback: "Edit banner",
+    });
+    expect(edit).toContain("Done: updated the page.");
+    expect(edit).toContain("src/components/Banner.tsx");
+    expect(edit).not.toContain("+12/-4");
+  });
 });

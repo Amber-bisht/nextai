@@ -324,7 +324,7 @@ ${buildToolRules(versions)}`;
 ${modeRules}${checklistBlock}
 UI Copy vs. Build Instructions: <user_prompt>, design tokens, and AppSpec metadata are build instructions for YOU — NEVER echo meta-descriptions (such as "A minimal landing page...", "Nano Banana", "SVG logo", "public/assets/image.json", palette names like "midnight-amber", "light/dark theme", or "pre-configured CSS tokens") into visible headings, subtitles, or body copy on the website. Write natural, product-appropriate end-user copy instead.
 Images & Seeded Media: Call \`generateImage\` with \`placement: "static"\` for static UI branding/hero images (\`public/assets/\`) and \`placement: "storage"\` for dynamic/DB-backed images (uploads to user Supabase Storage and writes \`{ title, url }\` into \`public/assets/image.json\`) before seeding database records so UI and seeders use verified URLs.
-You have at most ${params.maxToolCallsPerPhase} model steps in this phase; plan efficiently. When you finish, reply with two or three sentences describing what you changed.
+You have at most ${params.maxToolCallsPerPhase} model steps in this phase; plan efficiently. When you finish, reply with two or three clear sentences summarizing the user-facing pages and features you built (not raw file paths or internal tool steps).
 
 ${params.designSummary}
 
