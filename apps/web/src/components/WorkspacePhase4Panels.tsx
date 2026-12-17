@@ -477,7 +477,7 @@ export const DiffAndCheckpointsPanel = memo(function DiffAndCheckpointsPanel({
             <GitBranch className="w-3.5 h-3.5 text-[#FFC900]" />
             Git Checkpoints ({checkpoints.length})
           </span>
-          {!sandboxLive && (
+          {checkpoints.length > 0 && !sandboxLive && (
             <span className="text-[11px] text-amber-300">
               Hibernated to snapshot — send a follow-up prompt to rehydrate live rollback.
             </span>

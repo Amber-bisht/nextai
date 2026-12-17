@@ -5,6 +5,7 @@ import {
   Activity,
   CheckCircle2,
   Code2,
+  Database,
   ExternalLink,
   Eye,
   FileDiff,
@@ -48,16 +49,15 @@ export const WorkspaceTabBar = memo(function WorkspaceTabBar({
   onSelectTab: (id: WorkspaceTabId) => void;
 }) {
   return (
-    <div className="shrink-0 border-b border-[#252526] px-4 py-2 flex items-center justify-between gap-3 bg-[#1F1F1F]">
+    <div className="shrink-0 min-w-0 max-w-full overflow-x-hidden border-b border-white/[0.08] px-3 sm:px-4 py-2 flex items-center justify-between gap-2 bg-[#14171F]">
       <Tabs
         value={tab}
         onValueChange={(v) => onSelectTab(v as WorkspaceTabId)}
-        className="min-w-0"
+        className="min-w-0 flex-1"
       >
         <TabsList
           aria-label="Workspace Output Views"
-          variant="line"
-          className="h-auto bg-transparent p-0 gap-1 overflow-x-auto no-scrollbar flex-nowrap"
+          className="h-auto w-full justify-start bg-transparent p-0 gap-1 overflow-x-auto no-scrollbar flex-nowrap"
         >
           {WORKSPACE_TABS.map((t) => {
             const count =
@@ -73,7 +73,7 @@ export const WorkspaceTabBar = memo(function WorkspaceTabBar({
                 key={t.id}
                 id={`ws-tab-${t.id}`}
                 value={t.id}
-                className="shrink-0 text-xs px-3 py-1.5 rounded-md gap-1.5 text-[#858585] hover:text-[#CCCCCC] data-active:bg-[#2D2D30] data-active:text-white after:bg-primary"
+                className="shrink-0 text-xs px-2.5 sm:px-3 py-1.5 rounded-lg border border-transparent gap-1.5 text-[#8B919E] hover:text-[#E5E7EB] hover:bg-white/[0.04] data-active:bg-[#232732] data-active:text-white data-active:border-[#FFC900]/45"
               >
                 {t.id === "preview" && <Eye className="w-3.5 h-3.5" />}
                 {t.id === "code" && <Code2 className="w-3.5 h-3.5" />}
@@ -83,7 +83,7 @@ export const WorkspaceTabBar = memo(function WorkspaceTabBar({
                 {count !== null && (
                   <Badge
                     variant="secondary"
-                    className="h-4 px-1.5 text-[10px] tabular-nums bg-[#252526] text-[#CCCCCC]"
+                    className="h-4 px-1.5 text-[10px] tabular-nums bg-white/[0.07] text-[#CCCCCC]"
                   >
                     {count}
                   </Badge>
@@ -118,12 +118,11 @@ export const ExportedRepoBanner = memo(function ExportedRepoBanner({
       <CardHeader>
         <CardTitle className="flex items-center gap-2 text-emerald-400 text-sm">
           <CheckCircle2 className="w-4 h-4" />
-          Exported to Your Private GitHub Repo! Idle VM Snapshot Saved.
+          App Code Exported &amp; Snapshot Saved
         </CardTitle>
         <CardDescription className="text-xs">
-          Your generated Next.js 16 + Prisma + Supabase code is safely pushed to your private
-          repository. Click Deploy on Vercel whenever you want to ship live, or switch to Generated
-          Code to inspect files. After a follow-up change, use Push Update to send the new code.
+          Your generated full-stack app code is safely synced to your repository. Click Publish
+          Live whenever you want to ship, or inspect files in Generated Code.
         </CardDescription>
       </CardHeader>
       <CardFooter className="bg-transparent border-t-0 pt-0 flex flex-wrap gap-3">
@@ -137,7 +136,7 @@ export const ExportedRepoBanner = memo(function ExportedRepoBanner({
           <Button size="sm" asChild>
             <a href={vercelDeployUrl} target="_blank" rel="noopener noreferrer">
               <Rocket className="w-3.5 h-3.5" />
-              Deploy to Vercel (with Env Keys)
+              Publish Live
             </a>
           </Button>
         )}
@@ -185,12 +184,12 @@ export const PreviewPanel = memo(function PreviewPanel({
   const destroyedWithSnapshot = sandboxState === "DESTROYED" && hasSnapshot;
 
   return (
-    <div className="flex-1 bg-[#181818] relative min-h-[420px] lg:min-h-0">
+    <div className="flex-1 bg-[#111318] relative min-h-[420px] lg:min-h-0">
       {previewUrl ? (
         <iframe
           key={`${previewUrl}#${reloadKey}`}
           src={previewUrl}
-          title="Live Next.js Preview"
+          title="Live App Preview"
           sandbox={sandboxAttr}
           className="w-full h-full border-0 bg-white"
         />
@@ -210,29 +209,39 @@ export const PreviewPanel = memo(function PreviewPanel({
       ) : (
         <div className="h-full flex flex-col items-center justify-center text-center p-8 space-y-3">
           {currentPhase === "FAILED" ? (
-            <XCircle className="w-8 h-8 text-rose-400" />
+            <div className="w-11 h-11 rounded-2xl border border-rose-500/30 bg-rose-500/10 flex items-center justify-center">
+              <XCircle className="w-5 h-5 text-rose-400" />
+            </div>
+          ) : currentPhase === "AWAITING_DB_SETUP" ? (
+            <div className="w-11 h-11 rounded-2xl border border-[#FFC900]/30 bg-[#FFC900]/10 flex items-center justify-center">
+              <Database className="w-5 h-5 text-[#FFC900]" />
+            </div>
           ) : isWaitingHuman ? (
-            <HelpCircle className="w-8 h-8 text-primary" />
+            <div className="w-11 h-11 rounded-2xl border border-[#FFC900]/30 bg-[#FFC900]/10 flex items-center justify-center">
+              <HelpCircle className="w-5 h-5 text-[#FFC900]" />
+            </div>
           ) : (
-            <CheckCircle2 className="w-8 h-8 text-emerald-400" />
+            <div className="w-11 h-11 rounded-2xl border border-emerald-500/30 bg-emerald-500/10 flex items-center justify-center">
+              <CheckCircle2 className="w-5 h-5 text-emerald-400" />
+            </div>
           )}
           <p className="text-sm font-medium text-foreground">
             {currentPhase === "AWAITING_DB_SETUP"
-              ? "Connect Supabase to get started..."
+              ? "Connect a database to start building"
               : currentPhase === "AWAITING_PLAN_APPROVAL"
-                ? "Review and approve your plan on the left..."
+                ? "Review and approve your architecture plan"
                 : currentPhase === "AWAITING_CLARIFICATION"
-                  ? "Answer the quick questions on the left..."
+                  ? "Answer a few quick questions to tailor your app"
                   : currentPhase === "AWAITING_CONFIRMATION"
-                    ? "Confirm the action on the left to continue..."
+                    ? "Confirm the action in the builder panel to continue"
                     : destroyedWithSnapshot
-                      ? "Preview paused after inactivity (your files are saved)."
-                      : "Build stopped — check the error details on the left."}
+                      ? "Preview paused after inactivity (your app files are saved)"
+                      : "Build stopped — inspect the details in the assistant panel"}
           </p>
-          <p className="text-xs text-muted-foreground max-w-md">
+          <p className="text-xs text-muted-foreground max-w-md leading-relaxed">
             {destroyedWithSnapshot
-              ? "Browse files in Generated Code, export to GitHub, or send a follow-up message to restart the preview."
-              : "Complete the step on the left and your app build will resume automatically."}
+              ? "Browse files in Generated Code, export code, or send a follow-up request to wake your live preview."
+              : "Complete the setup step in the assistant panel and your full-stack app build will start automatically."}
           </p>
         </div>
       )}

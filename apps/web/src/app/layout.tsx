@@ -7,8 +7,9 @@ import { cn } from "@/lib/utils";
 const geist = Geist({subsets:['latin'],variable:'--font-sans'});
 
 export const metadata: Metadata = {
-  title: "nextai — Self-Healing Next.js 16 + Supabase Harness",
-  description: "Build, verify, and ship full-stack Next.js 16 apps to your own GitHub & Vercel.",
+  title: "nextAi — Full-Stack AI App Builder",
+  description:
+    "Describe any product and build a complete full-stack web application with accounts, database, media storage, live preview, and one-click publishing.",
 };
 
 export const viewport: Viewport = {

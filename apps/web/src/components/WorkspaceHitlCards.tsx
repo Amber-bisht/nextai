@@ -6,6 +6,7 @@ import {
   ArrowRight,
   Check,
   Copy,
+  Database,
   Eye,
   EyeOff,
   HelpCircle,
@@ -15,7 +16,6 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
-import { SupabaseLogoIcon } from "@/components/BrandLogo";
 import { getVariantPreviewColors, paletteLabel } from "@/components/ThemeStyleDialog";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -115,21 +115,20 @@ export const DbSetupBannerCard = memo(function DbSetupBannerCard({
   onOpenPopup: () => void;
 }) {
   return (
-    <Card size="sm" className="border-primary/45 ring-primary/30 bg-card font-sans">
+    <Card size="sm" className="border-white/10 bg-[#12151E] font-sans">
       <CardHeader>
         <CardTitle className="flex items-center gap-2 text-xs text-foreground">
-          <SupabaseLogoIcon size={16} />
-          Step 1: Connect Supabase
+          <Database className="w-4 h-4 text-[#FFC900]" />
+          Connect Database &amp; Storage
         </CardTitle>
         <CardDescription className="text-xs leading-relaxed">
-          Connect Supabase for this project + enter your DB password (encrypted at rest via
-          AES-256-GCM) for Postgres, Auth, and Storage.
+          Link a database to unlock user accounts, saved app data, and file uploads.
         </CardDescription>
       </CardHeader>
       <CardContent>
         <Button type="button" size="sm" onClick={onOpenPopup} className="w-full">
-          <SupabaseLogoIcon size={14} />
-          Open Supabase Setup
+          <Database className="w-3.5 h-3.5" />
+          Open Database Setup
         </Button>
       </CardContent>
     </Card>
@@ -675,8 +674,7 @@ export const PlanApprovalCard = memo(function PlanApprovalCard({
               Environment Vault (Name : Value)
             </legend>
             <p className="text-[11px] text-muted-foreground">
-              AI declared these typed keys for your planned architecture. Values are encrypted at
-              rest with AES-256-GCM before sandbox injection.
+              Keys declared for your planned app features. Values are encrypted at rest before setup.
             </p>
 
             <div className="space-y-3">

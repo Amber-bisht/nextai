@@ -25,7 +25,7 @@ function ChatContainerRoot({
 }: ChatContainerRootProps) {
   return (
     <StickToBottom
-      className={cn("flex overflow-y-auto no-scrollbar-deep", className)}
+      className={cn("flex min-w-0 max-w-full overflow-y-auto overflow-x-hidden no-scrollbar-deep", className)}
       resize="smooth"
       initial="instant"
       role="log"
@@ -43,7 +43,7 @@ function ChatContainerContent({
 }: ChatContainerContentProps) {
   return (
     <StickToBottom.Content
-      className={cn("flex w-full flex-col", className)}
+      className={cn("flex w-full min-w-0 max-w-full flex-col", className)}
       {...props}
     >
       {children}

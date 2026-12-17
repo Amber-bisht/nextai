@@ -134,31 +134,31 @@ export const DbSetupDialog = memo(function DbSetupDialog({
         if (!nextOpen) onMinimize();
       }}
     >
-      <DialogContent className="sm:max-w-[34rem] border-border bg-card p-6 gap-5">
-        <DialogHeader>
+      <DialogContent className="w-[calc(100vw-2rem)] sm:max-w-[34rem] max-h-[90dvh] overflow-x-hidden overflow-y-auto border-border bg-card p-4 sm:p-6 gap-4 sm:gap-5">
+        <DialogHeader className="pr-7">
           <DialogTitle className="flex items-center gap-2 text-base">
             <SupabaseLogoIcon size={18} />
-            Supabase Setup
+            Database &amp; Storage Setup
           </DialogTitle>
           <DialogDescription className="text-xs leading-relaxed">
             {step === "connect" &&
-              "Step 1: Connect a Supabase account to link a database, auth, and storage to this project."}
+              "Step 1: Link your database provider to enable user accounts, data tables, and media storage."}
             {step === "choose" &&
-              "Step 2: Pick an existing Supabase project or create a new one."}
+              "Step 2: Choose an existing project or create a fresh one for this app."}
             {step === "password" &&
-              "Step 3: Your Supabase project is linked — enter the database password to finish."}
+              "Step 3: Your database project is linked — enter or generate a password to finish."}
           </DialogDescription>
         </DialogHeader>
 
-        {/* Clean 3-Step Indicator */}
-        <div className="flex items-center gap-2 text-[11px]">
+        {/* Clean Responsive 3-Step Indicator */}
+        <div className="grid grid-cols-3 gap-1.5 sm:gap-2 text-[11px]">
           {STEP_LABELS.map((s, idx) => {
             const done = supabaseConnected && (idx === 0 || currentStepIdx > idx);
             const active = currentStepIdx === idx;
             return (
-              <div key={s.id} className="flex items-center gap-2 flex-1 min-w-0">
+              <div key={s.id} className="min-w-0">
                 <div
-                  className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border w-full transition ${
+                  className={`flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-lg border w-full min-w-0 transition ${
                     active
                       ? "border-primary/50 bg-primary/10 text-primary font-medium"
                       : done
@@ -176,17 +176,17 @@ export const DbSetupDialog = memo(function DbSetupDialog({
           })}
         </div>
 
-        {/* STEP 1: Connect Supabase */}
+        {/* STEP 1: Connect Database Provider */}
         {step === "connect" && (
-          <div className="rounded-xl border border-emerald-500/30 bg-background p-5 text-center space-y-4">
+          <div className="rounded-xl border border-emerald-500/30 bg-background p-4 sm:p-5 text-center space-y-4">
             <div className="w-11 h-11 rounded-full bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-center mx-auto">
               <SupabaseLogoIcon size={24} />
             </div>
             <div className="space-y-1">
-              <p className="text-sm font-semibold text-foreground">Connect Supabase</p>
+              <p className="text-sm font-semibold text-foreground">Connect Database Account</p>
               <p className="text-xs text-muted-foreground max-w-sm mx-auto leading-relaxed">
-                Required for Postgres, Auth, and Storage (logos &amp; file uploads). Connect
-                your Supabase account to pick an existing project or create a new one.
+                Required for user sign-in, persistent app data, and file uploads. Link your
+                account to pick an existing project or create a new one.
               </p>
             </div>
             <Button size="lg" className="w-full" asChild>
@@ -480,7 +480,7 @@ export const ExportGithubDialog = memo(function ExportGithubDialog({
         if (!nextOpen && !publishing) onClose();
       }}
     >
-      <DialogContent className="sm:max-w-[28rem] border-border bg-card p-6 gap-5">
+      <DialogContent className="w-[calc(100vw-2rem)] sm:max-w-[28rem] overflow-x-hidden border-border bg-card p-4 sm:p-6 gap-4 sm:gap-5">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-base">
             <Github className="w-4 h-4 text-primary" />
@@ -568,7 +568,7 @@ export const RollbackConfirmDialog = memo(function RollbackConfirmDialog({
         if (!nextOpen && !rollingBack) onClose();
       }}
     >
-      <DialogContent className="sm:max-w-[28rem] border-border bg-card p-6 gap-5">
+      <DialogContent className="w-[calc(100vw-2rem)] sm:max-w-[28rem] overflow-x-hidden border-border bg-card p-4 sm:p-6 gap-4 sm:gap-5">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-base">
             <RotateCcw className="w-4 h-4 text-primary" />

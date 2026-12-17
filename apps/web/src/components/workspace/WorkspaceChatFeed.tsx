@@ -26,15 +26,15 @@ const ACTIVE_PHASE_COPY: Record<string, string> = {
   QUEUED: "Preparing workspace...",
   PREFLIGHT: "Understanding your request...",
   PLAN: "Designing architecture plan...",
-  PROVISION_DB: "Setting up Supabase database & schema...",
-  BOOT_SANDBOX: "Starting sandbox environment...",
-  GENERATE_CODE: "Writing your application code...",
-  GATE_CHECK: "Running typecheck & build verification...",
-  REPAIR: "Fixing issues found during verification...",
+  PROVISION_DB: "Setting up your app database & storage...",
+  BOOT_SANDBOX: "Starting preview environment...",
+  GENERATE_CODE: "Building your application...",
+  GATE_CHECK: "Verifying pages & flows...",
+  REPAIR: "Refining issues found during checks...",
 };
 
 const PAUSE_PHASE_COPY: Record<string, string> = {
-  AWAITING_DB_SETUP: "Connect Supabase to set up your database, auth, and storage.",
+  AWAITING_DB_SETUP: "Link your app database below to enable accounts, data, and uploads.",
   AWAITING_CLARIFICATION: "Answer a few quick questions below so I can tailor your app.",
   AWAITING_PLAN_APPROVAL: "Review the architecture plan below before I start coding.",
   AWAITING_CONFIRMATION: "Confirm the database action below to proceed.",
@@ -247,8 +247,8 @@ export const WorkspaceChatFeed = memo(function WorkspaceChatFeed({
     ) : null;
 
   return (
-    <ChatContainerRoot className="flex-1 min-h-0 px-3.5 py-4 overflow-x-hidden no-scrollbar">
-      <ChatContainerContent className="space-y-4">
+    <ChatContainerRoot className="flex-1 min-w-0 max-w-full min-h-0 px-3.5 py-4 overflow-x-hidden no-scrollbar">
+      <ChatContainerContent className="space-y-4 min-w-0 max-w-full">
         {showStreamBanner && (
           <Alert role="status" className="py-1.5 px-2.5 bg-card border-border">
             {streamStatus === "reconnecting" ? (
@@ -290,12 +290,12 @@ export const WorkspaceChatFeed = memo(function WorkspaceChatFeed({
               </MessageContent>
             </Message>
 
-            <Message className="items-start gap-2.5">
+            <Message className="items-start gap-2.5 min-w-0 max-w-full">
               <MessageAvatar
                 src="/logo-icon.png"
                 alt="nextai"
                 fallback="N"
-                className="h-6 w-6 mt-0.5 border border-border bg-card"
+                className="h-6 w-6 mt-0.5 border border-border bg-card shrink-0"
               />
               <div className="flex-1 min-w-0 space-y-3">
                 <BuildActivityReasoning
@@ -319,12 +319,12 @@ export const WorkspaceChatFeed = memo(function WorkspaceChatFeed({
         )}
 
         {showAssistantWorkingTurn && (
-          <Message className="items-start gap-2.5">
+          <Message className="items-start gap-2.5 min-w-0 max-w-full">
             <MessageAvatar
               src="/logo-icon.png"
               alt="nextai"
               fallback="N"
-              className="h-6 w-6 mt-0.5 border border-border bg-card"
+              className="h-6 w-6 mt-0.5 border border-border bg-card shrink-0"
             />
             <div className="flex-1 min-w-0 space-y-3">
               {isActiveBuild ? (

@@ -18,6 +18,23 @@ import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import type { ProjectRecord } from "@/lib/types";
 
+const PHASE_LABEL: Record<string, string> = {
+  QUEUED: "Starting",
+  PREFLIGHT: "Understanding",
+  PLAN: "Planning",
+  AWAITING_DB_SETUP: "Setup Needed",
+  AWAITING_CLARIFICATION: "Questions",
+  AWAITING_PLAN_APPROVAL: "Plan Review",
+  AWAITING_CONFIRMATION: "Confirm Action",
+  PROVISION_DB: "Preparing DB",
+  BOOT_SANDBOX: "Starting Preview",
+  GENERATE_CODE: "Building",
+  GATE_CHECK: "Verifying",
+  REPAIR: "Refining",
+  READY: "Live",
+  FAILED: "Stopped",
+};
+
 export const WorkspaceHeader = memo(function WorkspaceHeader({
   project,
   title,
@@ -55,18 +72,19 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
   onOpenExport: () => void;
   onPushUpdate: () => void;
 }) {
-  const phaseBadgeClass =
+  const phaseLabel = PHASE_LABEL[currentPhase] ?? currentPhase.replaceAll("_", " ");
+  const statusDotClass =
     currentPhase === "READY"
-      ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+      ? "bg-emerald-400"
       : currentPhase === "FAILED"
-        ? "border-rose-500/40 bg-rose-500/10 text-rose-300"
-        : isWaitingHuman
-          ? "border-[#FFC900]/50 bg-[#FFC900]/15 text-[#FFC900]"
-          : "border-[#FFC900]/40 bg-[#FFC900]/10 text-[#FFC900]";
+        ? "bg-rose-400"
+        : isWaitingHuman || isActiveBuild
+          ? "bg-[#FFC900]"
+          : "bg-neutral-400";
 
   return (
-    <header className="shrink-0 border-b border-border bg-background/80 backdrop-blur-md px-5 py-3 flex flex-wrap items-center justify-between gap-3">
-      <div className="flex items-center gap-3 min-w-0">
+    <header className="shrink-0 border-b border-white/[0.08] bg-[#0B0D12]/90 backdrop-blur-md px-3.5 py-2.5 sm:px-5 sm:py-3 flex flex-wrap items-center justify-between gap-2.5 sm:gap-3">
+      <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
         <Tooltip>
           <TooltipTrigger asChild>
             <Button variant="outline" size="icon-sm" asChild aria-label="Back to dashboard">
@@ -82,19 +100,24 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
 
         <div className="min-w-0">
           <h1 className="text-sm font-semibold text-foreground truncate">{title}</h1>
-          <p className="text-xs text-muted-foreground truncate max-w-md">{project?.prompt}</p>
+          <p className="hidden sm:block text-xs text-muted-foreground truncate max-w-md">
+            {project?.prompt}
+          </p>
         </div>
       </div>
 
       <div className="flex flex-wrap items-center gap-2">
         <Tooltip>
           <TooltipTrigger asChild>
-            <Badge variant="outline" className="h-7 px-2.5 gap-1.5 bg-card text-neutral-300 font-normal">
+            <Badge
+              variant="outline"
+              className="h-7 px-2.5 gap-1.5 bg-white/[0.03] border-white/10 text-neutral-300 font-normal"
+            >
               <CreditsCoinIcon size={14} />
               <span className="tabular-nums">{displayCredits.toFixed(2)} cr</span>
             </Badge>
           </TooltipTrigger>
-          <TooltipContent>Usage credits consumed on this run (informational only)</TooltipContent>
+          <TooltipContent>Usage credits consumed on this app</TooltipContent>
         </Tooltip>
 
         {isAdmin && project?.runId && (
@@ -117,14 +140,18 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
           </Button>
         )}
 
-        <Badge variant="outline" className={`h-7 px-2.5 rounded-md ${phaseBadgeClass}`}>
-          {currentPhase.replaceAll("_", " ")}
+        <Badge
+          variant="outline"
+          className="h-7 px-2.5 rounded-md border-white/10 bg-white/[0.04] text-neutral-200 gap-1.5 font-medium"
+        >
+          <span className={`w-1.5 h-1.5 rounded-full ${statusDotClass}`} />
+          <span>{phaseLabel}</span>
         </Badge>
 
         {currentPhase === "AWAITING_DB_SETUP" && (
           <Button size="sm" onClick={onOpenDbSetup}>
             <Database className="w-3.5 h-3.5" />
-            Configure DB &amp; Password
+            Connect Database
           </Button>
         )}
 
@@ -137,7 +164,7 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
             className="border-amber-500/40 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20 hover:text-amber-200"
           >
             <Database className="w-3.5 h-3.5" />
-            {migrating ? "Pushing Schema..." : "Push Prisma Schema"}
+            {migrating ? "Syncing Database..." : "Sync Database"}
           </Button>
         )}
 
@@ -158,18 +185,18 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
                     ) : (
                       <UploadCloud className="w-3.5 h-3.5" />
                     )}
-                    {publishing ? "Pushing..." : "Push Update"}
+                    {publishing ? "Syncing..." : "Push Update"}
                   </Button>
                 </TooltipTrigger>
                 <TooltipContent>
-                  Push the current workspace code to your existing GitHub repository
+                  Sync current workspace changes to your repository
                 </TooltipContent>
               </Tooltip>
             )}
             <Button variant="outline" size="sm" asChild>
               <a href={project.repoUrl} target="_blank" rel="noopener noreferrer">
                 <Github className="w-3.5 h-3.5" />
-                GitHub Repo
+                Repository
                 <ExternalLink className="w-3 h-3" />
               </a>
             </Button>
@@ -177,7 +204,7 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
               <Button size="sm" asChild>
                 <a href={project.vercelDeployUrl} target="_blank" rel="noopener noreferrer">
                   <Rocket className="w-3.5 h-3.5" />
-                  Deploy on Vercel
+                  Publish Live
                 </a>
               </Button>
             )}
@@ -186,16 +213,21 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
           <Tooltip>
             <TooltipTrigger asChild>
               <span>
-                <Button size="sm" onClick={onOpenExport} disabled={!canExportGithub}>
+                <Button
+                  size="sm"
+                  variant={canExportGithub ? "default" : "outline"}
+                  onClick={onOpenExport}
+                  disabled={!canExportGithub}
+                >
                   <Github className="w-3.5 h-3.5" />
-                  Export to GitHub
+                  Export Code
                 </Button>
               </span>
             </TooltipTrigger>
             <TooltipContent>
               {canExportGithub
-                ? "Export verified app cleanly to your private GitHub repository"
-                : "Available once the app is Ready"}
+                ? "Export verified app code to your repository"
+                : "Available once your app preview is live"}
             </TooltipContent>
           </Tooltip>
         )}

@@ -4,12 +4,11 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
-  ArrowUp,
   CheckCircle2,
   ChevronDown,
   ExternalLink,
-  FolderGit2,
   Github,
+  Layers,
   LogOut,
   RefreshCw,
   Search,
@@ -18,7 +17,9 @@ import {
   X,
 } from "lucide-react";
 import { BrandLogo, CreditsCoinIcon } from "@/components/BrandLogo";
+import { BuilderPromptComposer } from "@/components/BuilderPromptComposer";
 import { apiFetch, apiUrl, fetchAuthStatus, type AuthStatus } from "@/lib/api";
+import { consumeDraftBuilderPrompt } from "@/lib/builder-templates";
 import { useModalDialog } from "@/lib/hooks";
 import { MIN_PROJECT_PROMPT_CHARS, type ProjectRecord } from "@/lib/types";
 
@@ -66,7 +67,10 @@ function formatRelativeTime(iso: string): string {
 function getThumbnailTheme(design?: DesignPreferences) {
   if (design?.primaryColor || design?.accentColor || design?.backgroundColor) {
     const bg = design.backgroundColor || (design.themeMode === "dark" ? "#0B0E14" : "#F8FAFC");
-    const isDark = design.themeMode === "dark" || bg.toLowerCase().startsWith("#0") || bg.toLowerCase().startsWith("#1");
+    const isDark =
+      design.themeMode === "dark" ||
+      bg.toLowerCase().startsWith("#0") ||
+      bg.toLowerCase().startsWith("#1");
     return {
       bg,
       surface: isDark ? "#141821" : "#FFFFFF",
@@ -80,7 +84,7 @@ function getThumbnailTheme(design?: DesignPreferences) {
   if (design?.themeMode === "light") {
     return { bg: "#F8FAFC", surface: "#FFFFFF", accent: "#0F172A", dark: false };
   }
-  return { bg: "#12151C", surface: "#1B1F2A", accent: "#FFC900", dark: true };
+  return { bg: "#11141C", surface: "#181C26", accent: "#FFC900", dark: true };
 }
 
 function getStatusBadge(status: string): { label: string; tone: string } | null {
@@ -88,16 +92,16 @@ function getStatusBadge(status: string): { label: string; tone: string } | null 
     case "DEPLOYED":
       return {
         label: "Published",
-        tone: "bg-black/75 text-white border-white/15",
+        tone: "bg-black/80 text-white border-white/15",
       };
     case "READY":
       return {
-        label: "Ready",
-        tone: "bg-emerald-950/85 text-emerald-300 border-emerald-500/30",
+        label: "Live Preview",
+        tone: "bg-emerald-950/90 text-emerald-300 border-emerald-500/35",
       };
     case "AWAITING_DB_SETUP":
       return {
-        label: "DB Setup",
+        label: "Setup Needed",
         tone: "bg-amber-950/90 text-[#FFC900] border-[#FFC900]/35",
       };
     case "AWAITING_CLARIFICATION":
@@ -117,13 +121,13 @@ function getStatusBadge(status: string): { label: string; tone: string } | null 
       };
     case "FAILED":
       return {
-        label: "Needs Fix",
+        label: "Needs Attention",
         tone: "bg-rose-950/90 text-rose-300 border-rose-500/35",
       };
     default:
       return {
-        label: status.replaceAll("_", " "),
-        tone: "bg-black/70 text-[#FFC900] border-[#FFC900]/25",
+        label: "Building",
+        tone: "bg-black/75 text-[#FFC900] border-[#FFC900]/30",
       };
   }
 }
@@ -139,6 +143,7 @@ export default function DashboardPage() {
 
   // Hero composer state
   const [prompt, setPrompt] = useState("");
+  const [requirePlanApproval, setRequirePlanApproval] = useState(true);
   const [creating, setCreating] = useState(false);
   const [composerError, setComposerError] = useState<string | null>(null);
   const [listError, setListError] = useState<string | null>(null);
@@ -195,6 +200,14 @@ export default function DashboardPage() {
       setDeletingProjectId(null);
     }
   }
+
+  useEffect(() => {
+    const draft = consumeDraftBuilderPrompt();
+    if (draft) {
+      setPrompt(draft.prompt);
+      setRequirePlanApproval(draft.requirePlanApproval);
+    }
+  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -258,7 +271,7 @@ export default function DashboardPage() {
       const res = await apiFetch<{ project?: ProjectRecord }>("/api/projects", {
         json: {
           prompt: trimmedPrompt,
-          requirePlanApproval: true,
+          requirePlanApproval,
           requireDbSetup: true,
           githubVisibility: "private",
         },
@@ -305,26 +318,24 @@ export default function DashboardPage() {
 
   return (
     <div className="min-h-screen bg-[#08090B] text-[#F5F3EF] flex flex-col">
-      {/* Ambient Hero + Top Navigation */}
+      {/* Ambient Studio Hero + Top Navigation */}
       <div className="relative border-b border-[#1B1E24]">
-        {/* Atmospheric cobalt-to-magenta radial mesh fading into #08090B */}
         <div
           aria-hidden="true"
           className="pointer-events-none absolute inset-0 overflow-hidden"
           style={{
             background:
-              "radial-gradient(ellipse 68% 58% at 15% 42%, rgba(37, 99, 235, 0.56), transparent 65%), radial-gradient(ellipse 65% 58% at 86% 42%, rgba(56, 114, 240, 0.48), transparent 65%), radial-gradient(ellipse 80% 62% at 50% 96%, rgba(236, 72, 153, 0.52), transparent 66%), linear-gradient(180deg, #08090B 0%, rgba(12, 14, 22, 0.72) 55%, #08090B 100%)",
+              "radial-gradient(ellipse 68% 58% at 18% 36%, rgba(37, 99, 235, 0.45), transparent 65%), radial-gradient(ellipse 65% 55% at 84% 38%, rgba(255, 201, 0, 0.14), transparent 64%), radial-gradient(ellipse 80% 62% at 50% 96%, rgba(236, 72, 153, 0.36), transparent 66%), linear-gradient(180deg, #08090B 0%, rgba(12, 14, 22, 0.72) 55%, #08090B 100%)",
           }}
         />
 
         {/* Header Bar */}
-        <header className="sticky top-0 z-30 border-b border-white/[0.08] bg-[#08090B]/65 backdrop-blur-xl">
+        <header className="sticky top-0 z-30 border-b border-white/[0.08] bg-[#08090B]/70 backdrop-blur-xl">
           <div
             aria-hidden="true"
             className="h-px w-full bg-gradient-to-r from-transparent via-[#FFC900]/45 to-transparent"
           />
           <div className="max-w-6xl mx-auto px-6 h-16 flex items-center justify-between gap-6">
-            {/* Left: Brand */}
             <div className="flex items-center gap-4 min-w-0">
               <Link
                 href="/dashboard"
@@ -334,12 +345,11 @@ export default function DashboardPage() {
               </Link>
             </div>
 
-            {/* Right: Credits + Connection Status + Account Dropdown */}
             <div className="flex items-center gap-2.5 shrink-0">
               {auth.isAdmin && (
                 <Link
                   href="/session"
-                  title="View all sessions, prompts, models, latency & code diffs"
+                  title="Inspect sessions, latency & traces"
                   className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg border border-white/10 bg-white/[0.04] text-xs font-medium text-neutral-300 hover:border-[#FFC900]/50 hover:text-[#FFC900] transition"
                 >
                   <Terminal className="w-3.5 h-3.5 text-[#FFC900]" />
@@ -349,32 +359,20 @@ export default function DashboardPage() {
 
               <div
                 title={`${(usage?.totalCreditsUsed ?? 0).toFixed(2)} credits used (${(usage?.totalTokensUsed ?? 0).toLocaleString()} tokens across all runs)`}
-                className="h-9 inline-flex items-center gap-2 px-2 text-xs"
+                className="h-9 inline-flex items-center gap-2 px-2.5 rounded-lg bg-white/[0.03] border border-white/[0.07] text-xs"
               >
-                <CreditsCoinIcon size={18} />
-                <div className="flex items-baseline gap-1 leading-none">
-                  <span className="tabular-nums font-semibold text-[#F5F3EF]">
-                    {(usage?.totalCreditsUsed ?? 0).toFixed(2)}
-                  </span>
-                  <span className="text-[11px] text-neutral-400">credits</span>
-                </div>
-                {(usage?.totalTokensUsed ?? 0) > 0 && (
-                  <>
-                    <span className="h-3 w-px bg-white/10 hidden sm:inline-block" />
-                    <span className="hidden sm:inline text-[11px] tabular-nums text-neutral-400">
-                      {usage!.totalTokensUsed >= 1000
-                        ? `${(usage!.totalTokensUsed / 1000).toFixed(1)}k tok`
-                        : `${usage!.totalTokensUsed} tok`}
-                    </span>
-                  </>
-                )}
+                <CreditsCoinIcon size={16} />
+                <span className="tabular-nums font-semibold text-[#F5F3EF]">
+                  {(usage?.totalCreditsUsed ?? 0).toFixed(2)}
+                </span>
+                <span className="text-[11px] text-neutral-400 hidden sm:inline">credits</span>
               </div>
 
               {auth.githubConnected ? (
                 <button
                   type="button"
                   onClick={() => setShowConnectModal(true)}
-                  title={`GitHub connected as @${auth.githubUser} — click to manage`}
+                  title={`Connected as @${auth.githubUser} — click to manage`}
                   className="h-9 inline-flex items-center gap-2 px-3 rounded-lg border border-emerald-500/25 bg-emerald-500/[0.07] text-xs font-medium text-emerald-200 hover:border-emerald-500/40 hover:bg-emerald-500/[0.12] transition"
                 >
                   <Github className="w-3.5 h-3.5" />
@@ -384,14 +382,14 @@ export default function DashboardPage() {
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
                 </button>
               ) : (
-                <a
-                  href={apiUrl("/api/auth/github?returnTo=/dashboard")}
-                  title="Connect your GitHub account"
+                <button
+                  type="button"
+                  onClick={() => setShowConnectModal(true)}
                   className="h-9 inline-flex items-center gap-2 px-3 rounded-lg border border-white/12 bg-white/[0.04] text-xs font-medium text-neutral-200 hover:border-white/25 hover:bg-white/[0.08] hover:text-white transition"
                 >
                   <Github className="w-3.5 h-3.5 text-neutral-300" />
-                  <span className="hidden sm:inline">GitHub</span>
-                </a>
+                  <span className="hidden sm:inline">Connect Code Sync</span>
+                </button>
               )}
 
               {/* Account Dropdown */}
@@ -466,71 +464,38 @@ export default function DashboardPage() {
         </header>
 
         {/* Prompt-First Centered Hero Composer */}
-        <section className="relative z-10 px-6 pt-14 pb-18 sm:pt-20 sm:pb-24">
-          <div className="max-w-4xl mx-auto text-center space-y-7">
-            <h1 className="text-3xl sm:text-5xl font-semibold tracking-tight text-white drop-shadow-sm">
-              What&apos;s on your mind, {firstName}?
-            </h1>
+        <section className="relative z-10 px-6 pt-12 pb-14 sm:pt-16 sm:pb-18">
+          <div className="max-w-4xl mx-auto text-center space-y-6">
+            <div className="space-y-2.5">
+              <h1 className="text-3xl sm:text-5xl font-semibold tracking-tight text-white drop-shadow-sm">
+                What will you build today, {firstName}?
+              </h1>
+              <p className="text-sm sm:text-base text-neutral-300 max-w-xl mx-auto">
+                Describe your full-stack app — pages, user accounts, database, and design — and watch it come alive.
+              </p>
+            </div>
 
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                void submitHeroPrompt();
+            <BuilderPromptComposer
+              value={prompt}
+              onChange={(next) => {
+                setPrompt(next);
+                if (composerError) setComposerError(null);
               }}
-              className="text-left"
-            >
-              <div className="rounded-[28px] border border-white/15 bg-[#15171D]/92 shadow-[0_24px_80px_rgba(0,0,0,0.65)] backdrop-blur-xl px-6 py-5 flex items-end gap-4 focus-within:border-[#FFC900]/60 transition">
-                <label htmlFor="hero-prompt" className="sr-only">
-                  Describe the product or app you want to build
-                </label>
-                <textarea
-                  id="hero-prompt"
-                  rows={4}
-                  value={prompt}
-                  onChange={(e) => {
-                    setPrompt(e.target.value);
-                    if (composerError) setComposerError(null);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                      e.preventDefault();
-                      if (!creating) void submitHeroPrompt();
-                    }
-                  }}
-                  placeholder="Describe the product you want to build — e.g. A client booking and invoicing portal where teams manage projects, track payments, and share files..."
-                  className="flex-1 min-w-0 min-h-[112px] bg-transparent text-base sm:text-[17px] text-[#F5F3EF] placeholder:text-neutral-400 resize-none focus:outline-none leading-relaxed"
-                />
-
-                <button
-                  type="submit"
-                  disabled={creating}
-                  aria-label="Start building project"
-                  className={`w-11 h-11 shrink-0 rounded-full flex items-center justify-center transition disabled:opacity-50 ${
-                    prompt.trim().length >= 3
-                      ? "bg-[#FFC900] text-[#08090B] hover:brightness-110 shadow-md"
-                      : "bg-white/15 text-neutral-300 hover:bg-white/25"
-                  }`}
-                >
-                  <ArrowUp className="w-5 h-5" />
-                </button>
-              </div>
-
-              {composerError && (
-                <p
-                  role="alert"
-                  className="mt-2.5 text-xs text-rose-300 bg-rose-950/70 border border-rose-500/30 rounded-lg px-3 py-2"
-                >
-                  {composerError}
-                </p>
-              )}
-            </form>
+              onSubmit={() => void submitHeroPrompt()}
+              requirePlanApproval={requirePlanApproval}
+              onTogglePlanApproval={setRequirePlanApproval}
+              submitting={creating}
+              error={composerError}
+              submitLabel="Create app"
+            />
           </div>
         </section>
       </div>
 
-      {/* Sleek Dark Projects Grid */}
+      {/* Projects Workspace */}
       <main id="your-projects" className="flex-1 bg-[#08090B] px-6 py-10 scroll-mt-16">
-        <div className="max-w-6xl mx-auto space-y-6">
+        {/* Section 1: Recent Projects */}
+        <section className="max-w-6xl mx-auto space-y-6">
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div className="flex items-center gap-3">
               <h2 className="text-lg font-semibold text-[#F5F3EF]">Your Projects</h2>
@@ -543,6 +508,8 @@ export default function DashboardPage() {
               <div className="relative">
                 <Search className="w-3.5 h-3.5 text-neutral-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
+                  id="search-projects"
+                  name="search"
                   type="search"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
@@ -598,15 +565,14 @@ export default function DashboardPage() {
 
           {filteredProjects.length === 0 ? (
             <div className="rounded-2xl border border-dashed border-[#1B1E24] bg-[#0F1115]/70 p-12 text-center space-y-3">
-              <FolderGit2 className="w-8 h-8 text-neutral-600 mx-auto" />
+              <Layers className="w-8 h-8 text-neutral-600 mx-auto" />
               <p className="text-sm font-medium text-[#F5F3EF]">
                 {projects.length === 0
-                  ? "No projects yet — type what you want to build above"
+                  ? "No projects yet — describe an app above or pick a starter category"
                   : "No matching projects found"}
               </p>
-              <p className="text-xs text-neutral-400 max-w-md mx-auto">
-                Each app opens directly in your workspace where you configure your Supabase DB
-                password, answer tailored questions, approve the plan, and export to GitHub.
+              <p className="text-xs text-neutral-400 max-w-md mx-auto leading-relaxed">
+                Each app opens inside your workspace where you can review the plan, configure accounts &amp; database, preview live changes, and publish when ready.
               </p>
             </div>
           ) : (
@@ -614,7 +580,7 @@ export default function DashboardPage() {
               {filteredProjects.map((proj) => {
                 const theme = getThumbnailTheme(proj.design);
                 const badge = getStatusBadge(proj.status);
-                const hasMock = proj.status === "DEPLOYED" || proj.status === "READY";
+                const isReady = proj.status === "DEPLOYED" || proj.status === "READY";
 
                 return (
                   <article key={proj.id} className="group relative flex flex-col">
@@ -622,107 +588,127 @@ export default function DashboardPage() {
                       href={`/workspace/${proj.id}`}
                       className="block rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FFC900]"
                     >
-                      {/* Thumbnail Canvas */}
+                      {/* Clean Cohesive 16:10 Mini-Browser Preview */}
                       <div
-                        className="relative aspect-[16/10] rounded-xl overflow-hidden border border-[#1B1E24] group-hover:border-[#FFC900]/45 transition shadow-sm"
+                        className="relative aspect-[16/10] rounded-xl overflow-hidden border border-[#1B1E24] group-hover:border-[#FFC900]/45 transition shadow-sm flex flex-col"
                         style={{ backgroundColor: theme.bg }}
                       >
-                        {hasMock ? (
-                          <div className="h-full w-full p-3.5 flex flex-col justify-between">
-                            {/* Mini nav */}
-                            <div className="flex items-center justify-between gap-2">
-                              <div className="flex items-center gap-1.5">
-                                <span
-                                  className="w-2.5 h-2.5 rounded-sm"
-                                  style={{ backgroundColor: theme.accent }}
-                                />
-                                <span
-                                  className={`text-[10px] font-semibold truncate max-w-[120px] ${
-                                    theme.dark ? "text-neutral-200" : "text-neutral-800"
-                                  }`}
-                                >
-                                  {proj.name}
-                                </span>
-                              </div>
-                              <div className="flex gap-1">
-                                <span
-                                  className={`h-1.5 w-6 rounded-full ${
-                                    theme.dark ? "bg-white/15" : "bg-black/10"
-                                  }`}
-                                />
-                                <span
-                                  className="h-1.5 w-4 rounded-full"
-                                  style={{ backgroundColor: theme.accent }}
-                                />
-                              </div>
-                            </div>
+                        {/* Window Chrome */}
+                        <div
+                          className={`px-3 py-2 border-b flex items-center justify-between ${
+                            theme.dark
+                              ? "border-white/[0.07] bg-black/25"
+                              : "border-black/[0.07] bg-black/[0.03]"
+                          }`}
+                        >
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              className={`w-2 h-2 rounded-full ${
+                                theme.dark ? "bg-white/20" : "bg-black/15"
+                              }`}
+                            />
+                            <span
+                              className={`w-2 h-2 rounded-full ${
+                                theme.dark ? "bg-white/20" : "bg-black/15"
+                              }`}
+                            />
+                            <span
+                              className={`w-2 h-2 rounded-full ${
+                                theme.dark ? "bg-white/20" : "bg-black/15"
+                              }`}
+                            />
+                          </div>
+                          <span
+                            className="h-1.5 w-8 rounded-full opacity-80"
+                            style={{ backgroundColor: theme.accent }}
+                          />
+                        </div>
 
-                            {/* Mini hero content */}
-                            <div className="space-y-1.5 my-auto">
-                              <p
-                                className={`text-xs font-bold leading-snug line-clamp-2 ${
-                                  theme.dark ? "text-white" : "text-neutral-900"
+                        {/* Abstract App Layout Mockup (clean, no duplicate prompt/title noise) */}
+                        <div className="flex-1 p-3.5 grid grid-cols-12 gap-2.5 items-stretch">
+                          <div
+                            className="col-span-4 rounded-lg border p-2 flex flex-col justify-between"
+                            style={{
+                              backgroundColor: theme.surface,
+                              borderColor: theme.dark
+                                ? "rgba(255,255,255,0.08)"
+                                : "rgba(0,0,0,0.08)",
+                            }}
+                          >
+                            <div className="space-y-1.5">
+                              <span
+                                className="block h-1.5 w-8 rounded-full"
+                                style={{ backgroundColor: theme.accent }}
+                              />
+                              <span
+                                className={`block h-1.5 w-10 rounded-full ${
+                                  theme.dark ? "bg-white/15" : "bg-black/10"
                                 }`}
-                              >
-                                {proj.name}
-                              </p>
-                              <p
-                                className={`text-[10px] line-clamp-2 leading-tight ${
-                                  theme.dark ? "text-neutral-400" : "text-neutral-600"
+                              />
+                              <span
+                                className={`block h-1.5 w-7 rounded-full ${
+                                  theme.dark ? "bg-white/10" : "bg-black/10"
                                 }`}
-                              >
-                                {proj.prompt}
-                              </p>
+                              />
                             </div>
+                            <span
+                              className={`block h-3 w-full rounded ${
+                                theme.dark ? "bg-white/[0.06]" : "bg-black/[0.05]"
+                              }`}
+                            />
+                          </div>
 
-                            {/* Mini cards */}
-                            <div className="grid grid-cols-2 gap-2">
+                          <div className="col-span-8 flex flex-col gap-2">
+                            <div
+                              className="flex-1 rounded-lg border p-2.5 flex items-center justify-between"
+                              style={{
+                                backgroundColor: theme.surface,
+                                borderColor: theme.dark
+                                  ? "rgba(255,255,255,0.08)"
+                                  : "rgba(0,0,0,0.08)",
+                              }}
+                            >
+                              <div className="space-y-1.5 w-2/3">
+                                <span
+                                  className={`block h-2 w-4/5 rounded-full ${
+                                    theme.dark ? "bg-white/25" : "bg-black/20"
+                                  }`}
+                                />
+                                <span
+                                  className={`block h-1.5 w-3/5 rounded-full ${
+                                    theme.dark ? "bg-white/12" : "bg-black/10"
+                                  }`}
+                                />
+                              </div>
+                              <span
+                                className={`w-6 h-6 rounded-md shrink-0 ${
+                                  isReady ? "opacity-90" : "opacity-45"
+                                }`}
+                                style={{ backgroundColor: theme.accent }}
+                              />
+                            </div>
+                            <div className="grid grid-cols-2 gap-2 h-8">
                               <div
-                                className="h-7 rounded-md border p-1.5 flex items-center gap-1.5"
+                                className="rounded-md border"
                                 style={{
                                   backgroundColor: theme.surface,
                                   borderColor: theme.dark
                                     ? "rgba(255,255,255,0.08)"
                                     : "rgba(0,0,0,0.08)",
                                 }}
-                              >
-                                <span
-                                  className="w-2 h-2 rounded-full shrink-0"
-                                  style={{ backgroundColor: theme.accent }}
-                                />
-                                <span
-                                  className={`h-1.5 flex-1 rounded-full ${
-                                    theme.dark ? "bg-white/15" : "bg-black/10"
-                                  }`}
-                                />
-                              </div>
+                              />
                               <div
-                                className="h-7 rounded-md border p-1.5 flex items-center gap-1.5"
+                                className="rounded-md border"
                                 style={{
                                   backgroundColor: theme.surface,
                                   borderColor: theme.dark
                                     ? "rgba(255,255,255,0.08)"
                                     : "rgba(0,0,0,0.08)",
                                 }}
-                              >
-                                <span
-                                  className={`h-1.5 flex-1 rounded-full ${
-                                    theme.dark ? "bg-white/15" : "bg-black/10"
-                                  }`}
-                                />
-                              </div>
+                              />
                             </div>
                           </div>
-                        ) : (
-                          <div className="h-full w-full flex flex-col items-center justify-center gap-2 p-4 bg-[#17181D]">
-                            <div className="w-9 h-9 rounded-xl bg-white/5 border border-white/10 flex items-center justify-center">
-                              <Terminal className="w-4 h-4 text-neutral-500" />
-                            </div>
-                            <p className="text-[11px] text-neutral-400 line-clamp-2 text-center max-w-[85%]">
-                              {proj.prompt}
-                            </p>
-                          </div>
-                        )}
+                        </div>
 
                         {badge && (
                           <span
@@ -733,17 +719,17 @@ export default function DashboardPage() {
                         )}
                       </div>
 
-                      {/* Card Footer */}
-                      <div className="mt-3 flex items-center justify-between gap-2.5">
+                      {/* Clean Single-Row Footer */}
+                      <div className="mt-3 flex items-center justify-between gap-2.5 pr-8">
                         <div className="flex items-center gap-2.5 min-w-0">
-                          <span className="w-8 h-8 rounded-full bg-orange-600/90 text-white text-xs font-semibold flex items-center justify-center shrink-0">
+                          <span className="w-8 h-8 rounded-full bg-gradient-to-br from-[#FF9900] to-[#EA580C] text-white text-xs font-semibold flex items-center justify-center shrink-0">
                             {userInitial}
                           </span>
                           <div className="min-w-0">
                             <h3 className="text-sm font-medium text-[#F5F3EF] truncate group-hover:text-[#FFC900] transition">
                               {proj.name}
                             </h3>
-                            <p className="text-xs text-neutral-500">
+                            <p className="text-xs text-neutral-500 truncate">
                               {formatRelativeTime(proj.updatedAt ?? proj.createdAt ?? "")} ·{" "}
                               {(proj.creditsUsed ?? 0).toFixed(2)} cr
                             </p>
@@ -758,20 +744,20 @@ export default function DashboardPage() {
                       onClick={() => void handleDeleteProject(proj.id, proj.name)}
                       title="Delete project to free a slot"
                       aria-label={`Delete ${proj.name}`}
-                      className="absolute bottom-3 right-1 p-1.5 rounded-md text-neutral-500 hover:text-rose-400 hover:bg-rose-950/40 transition disabled:opacity-40"
+                      className="absolute bottom-2.5 right-1 z-10 p-1.5 rounded-md text-neutral-500 hover:text-rose-400 hover:bg-rose-950/40 transition disabled:opacity-40"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>
 
-                    {/* Sibling GitHub Repo Quick Link (outside <Link> for clean HTML) */}
+                    {/* Sibling Quick External Link (outside <Link> for valid HTML) */}
                     {proj.repoUrl && (
                       <a
                         href={proj.repoUrl}
                         target="_blank"
                         rel="noopener noreferrer"
-                        title="Open exported GitHub repository"
-                        aria-label={`Open ${proj.name} on GitHub`}
-                        className="absolute top-2.5 right-2.5 px-2 py-1 rounded-md bg-black/70 border border-white/15 text-[11px] text-neutral-200 hover:text-white hover:border-white/35 flex items-center gap-1 opacity-85 group-hover:opacity-100 transition"
+                        title="Open connected repository"
+                        aria-label={`Open ${proj.name} repository`}
+                        className="absolute top-1.5 right-2 z-10 px-2 py-0.5 rounded-md bg-black/75 border border-white/15 text-[10px] text-neutral-200 hover:text-white hover:border-white/35 inline-flex items-center gap-1 opacity-85 group-hover:opacity-100 transition"
                       >
                         <Github className="w-3 h-3" />
                         <ExternalLink className="w-2.5 h-2.5" />
@@ -782,10 +768,10 @@ export default function DashboardPage() {
               })}
             </div>
           )}
-        </div>
+        </section>
       </main>
 
-      {/* Native Connect GitHub Dialog */}
+      {/* Native Account Connection Dialog */}
       <dialog
         ref={connectDialogRef}
         aria-labelledby="connect-accounts-title"
@@ -794,12 +780,12 @@ export default function DashboardPage() {
         <div className="w-[min(92vw,28rem)] rounded-2xl border border-[#1B1E24] bg-[#0F1115] p-6 space-y-5 shadow-2xl">
           <div className="flex items-center justify-between">
             <h1 id="connect-accounts-title" className="text-base font-semibold text-[#F5F3EF]">
-              GitHub Account
+              Code Sync Account
             </h1>
             <button
               type="button"
               onClick={() => setShowConnectModal(false)}
-              aria-label="Close GitHub modal"
+              aria-label="Close modal"
               className="text-neutral-500 hover:text-[#F5F3EF] p-1"
             >
               <X className="w-4 h-4" />
@@ -807,9 +793,8 @@ export default function DashboardPage() {
           </div>
 
           <p className="text-xs text-neutral-400 leading-relaxed">
-            nextai pushes generated repositories directly to <strong className="text-[#F5F3EF]">your</strong>{" "}
-            GitHub account. Database &amp; Supabase credentials are configured per project inside each
-            workspace.
+            Sync generated projects directly to <strong className="text-[#F5F3EF]">your</strong>{" "}
+            connected code repository. Database and app settings are managed inside each project workspace.
           </p>
 
           <div className="space-y-3">
@@ -819,7 +804,7 @@ export default function DashboardPage() {
             >
               <span className="flex items-center gap-2.5 text-sm font-medium text-[#F5F3EF]">
                 <Github className="w-4 h-4" />
-                {auth.githubConnected ? `GitHub (@${auth.githubUser})` : "Connect GitHub"}
+                {auth.githubConnected ? `Connected (@${auth.githubUser})` : "Connect Repository"}
               </span>
               {auth.githubConnected ? (
                 <CheckCircle2 className="w-4 h-4 text-[#FFC900]" />

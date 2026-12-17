@@ -243,6 +243,8 @@ export const SpanWaterfallView = memo(function SpanWaterfallView({
         <div className="relative flex items-center w-full sm:w-56">
           <Search className="w-3 h-3 text-[#858585] absolute left-2.5 pointer-events-none" />
           <input
+            id="trace-span-filter"
+            name="spanFilter"
             type="text"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
@@ -281,9 +283,13 @@ export const SpanWaterfallView = memo(function SpanWaterfallView({
               <th scope="col" className="px-3 py-2 font-semibold w-[31%]">
                 <div className="flex items-center justify-between text-[10px] font-mono font-normal normal-case tracking-normal text-[#6E7681]">
                   <span>0ms</span>
-                  <span>{formatSpanDuration(totalMs * 0.25)}</span>
-                  <span>{formatSpanDuration(totalMs * 0.5)}</span>
-                  <span>{formatSpanDuration(totalMs * 0.75)}</span>
+                  {totalMs >= 10 && (
+                    <>
+                      <span>{formatSpanDuration(totalMs * 0.25)}</span>
+                      <span>{formatSpanDuration(totalMs * 0.5)}</span>
+                      <span>{formatSpanDuration(totalMs * 0.75)}</span>
+                    </>
+                  )}
                   <span>{formatSpanDuration(totalMs)}</span>
                 </div>
               </th>

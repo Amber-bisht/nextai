@@ -58,6 +58,8 @@ export const FollowUpComposer = memo(function FollowUpComposer({
         className="rounded-2xl border-[#2D2D30] bg-[#181818] px-3 py-2.5 shadow-none focus-within:border-[#FFC900]/55 transition-colors"
       >
         <PromptInputTextarea
+          id="follow-up-prompt"
+          name="followUpPrompt"
           disabled={!canFollowUp || iterating}
           aria-label="Follow-up request"
           aria-describedby={tooShort ? "follow-up-hint" : undefined}

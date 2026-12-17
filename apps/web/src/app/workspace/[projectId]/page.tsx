@@ -139,8 +139,10 @@ export default function WorkspacePage() {
       }
       if (snap.design) setClarifyDesign((prev) => ({ ...prev, ...snap.design }));
 
-      if (snap.phase === "AWAITING_DB_SETUP") setDbModalDismissed(false);
-      else setShowDbModal(false);
+      if (snap.phase !== "AWAITING_DB_SETUP") {
+        setShowDbModal(false);
+        setDbModalDismissed(false);
+      }
 
       if (snap.clarifyingQuestions) {
         const questions = snap.clarifyingQuestions;
@@ -713,7 +715,7 @@ export default function WorkspacePage() {
   }
 
   return (
-    <div className="min-h-screen lg:h-screen lg:overflow-hidden bg-[#08090B] text-[#F5F3EF] flex flex-col">
+    <div className="min-h-screen lg:h-screen overflow-x-hidden lg:overflow-hidden bg-[#090B0F] text-[#F5F3EF] flex flex-col">
       <WorkspaceHeader
         project={project}
         title={project?.name ?? "Loading project..."}
@@ -735,8 +737,8 @@ export default function WorkspacePage() {
       />
 
       {/* Main Split Body */}
-      <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 lg:grid-rows-[minmax(0,1fr)] min-h-0 lg:overflow-hidden">
-        <aside className="lg:col-span-4 border-r border-[#1B1E24] flex flex-col min-h-0 lg:h-full lg:overflow-hidden bg-[#08090B]">
+      <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 lg:grid-rows-[minmax(0,1fr)] min-w-0 min-h-0 lg:overflow-hidden">
+        <aside className="lg:col-span-4 min-w-0 border-b lg:border-b-0 lg:border-r border-white/[0.08] flex flex-col min-h-0 lg:h-full lg:overflow-hidden bg-[#0B0D12]">
           <WorkspaceChatFeed
             project={project}
             runState={runState}
@@ -823,7 +825,7 @@ export default function WorkspacePage() {
         </aside>
 
         {/* Right: Live Preview / Code Explorer / Diff Viewer / Traces */}
-        <section className="lg:col-span-8 flex flex-col min-h-0 lg:h-full lg:overflow-hidden">
+        <section className="lg:col-span-8 min-w-0 flex flex-col min-h-0 lg:h-full lg:overflow-hidden bg-[#111318]">
           <WorkspaceTabBar
             tab={tab}
             fileCount={inspector.files.length}
