@@ -6,12 +6,23 @@ import {
   classifyPageError,
   classifyResponse,
 } from "./console-classifier";
+import {
+  AUDIT_VIEWPORTS,
+  collectUiLayoutIssuesInPage,
+  DISABLE_ANIMATIONS_CSS,
+  MAX_SCREENSHOT_BYTES,
+  MAX_SCREENSHOT_ROUTES,
+  type AuditViewport,
+  type UiScreenshotRecord,
+} from "./ui-layout-audit";
 
 export interface RuntimeVerifyInput {
   baseUrl: string;
   routes: string[];
   apiRoutes?: string[];
   timeoutMs?: number;
+  /** Capture desktop & mobile PNG screenshots (default: true). */
+  captureScreenshots?: boolean;
 }
 
 export interface RuntimeVerifyFailure {
@@ -26,6 +37,7 @@ export interface RuntimeVerifyResult {
   durationMs: number;
   checkedRoutes: string[];
   failures: RuntimeVerifyFailure[];
+  screenshots?: UiScreenshotRecord[];
 }
 
 const NAV_TIMEOUT_MS = 15_000;
@@ -69,6 +81,12 @@ export function formatFailure(f: RuntimeVerifyFailure): string {
       return `Runtime pageerror on ${f.route}: ${f.detail}`;
     case "blank":
       return `Blank screen detected on ${f.route}: ${f.detail}`;
+    case "broken-image":
+      return `Broken image on ${f.route}: ${f.detail}`;
+    case "overflow":
+      return `Responsive layout overflow on ${f.route}: ${f.detail}`;
+    case "overlap":
+      return `Overlapping UI element on ${f.route}: ${f.detail}`;
     case "route":
       return `Playwright Gate 2 failed on ${f.route}: route returned ${f.detail}`;
     case "api":
@@ -146,9 +164,12 @@ export class SingleVpsPlaywrightRunner {
     baseUrl: string,
     route: string,
     timeoutMs: number,
-  ): Promise<{ failures: RuntimeVerifyFailure[]; notes: string[] }> {
+    viewport: AuditViewport,
+    captureScreenshot: boolean,
+  ): Promise<{ failures: RuntimeVerifyFailure[]; notes: string[]; screenshot?: UiScreenshotRecord }> {
     const failures: RuntimeVerifyFailure[] = [];
     const notes: string[] = [];
+    let screenshot: UiScreenshotRecord | undefined;
     const seen = new Set<string>();
     const add = (kind: string, detail: string) => {
       const key = `${kind}:${detail}`;
@@ -186,9 +207,36 @@ export class SingleVpsPlaywrightRunner {
         add("route", docVerdict.detail);
         return { failures, notes };
       }
+      await page.addStyleTag({ content: DISABLE_ANIMATIONS_CSS }).catch(() => {});
+      await page
+        .evaluate(() => Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 1500))]))
+        .catch(() => {});
       await page.waitForTimeout(SETTLE_MS);
       const bodyTextLen = await page.evaluate(() => document.body?.innerText?.trim().length ?? 0);
-      if (bodyTextLen === 0) add("blank", "empty document.body.innerText");
+      if (bodyTextLen === 0) {
+        add("blank", "empty document.body.innerText");
+      } else {
+        const vpLabel = `${viewport.name} ${viewport.width}x${viewport.height}`;
+        const layoutIssues = await page.evaluate(collectUiLayoutIssuesInPage, vpLabel).catch(() => []);
+        for (const issue of layoutIssues) {
+          add(issue.kind, issue.detail);
+        }
+      }
+      if (captureScreenshot) {
+        const buf = await page
+          .screenshot({ fullPage: true, type: "png", animations: "disabled", timeout: 10_000 })
+          .catch(() => null);
+        if (buf && buf.byteLength <= MAX_SCREENSHOT_BYTES) {
+          screenshot = {
+            route,
+            viewport: viewport.name,
+            dataBase64: buf.toString("base64"),
+            mimeType: "image/png",
+          };
+        } else if (buf && notes.length < 10) {
+          notes.push(`Skipped screenshot for ${route} (${viewport.name}): exceeded ${MAX_SCREENSHOT_BYTES} bytes`);
+        }
+      }
     } catch (err) {
       add("navigation", err instanceof Error ? err.message.split("\n")[0]!.slice(0, 300) : String(err));
     } finally {
@@ -196,26 +244,35 @@ export class SingleVpsPlaywrightRunner {
       page.off("pageerror", onPageError);
       page.off("response", onResponse);
     }
-    return { failures, notes };
+    return { failures, notes, screenshot };
   }
 
   private async runSingleVerification(input: RuntimeVerifyInput): Promise<RuntimeVerifyResult> {
     const start = Date.now();
     const timeoutMs = input.timeoutMs ?? 30_000;
+    const captureScreenshots = input.captureScreenshots !== false;
     const baseUrl = input.baseUrl.replace(/\/$/, "");
     const checkedRoutes: string[] = [];
     const failures: RuntimeVerifyFailure[] = [];
     const notes: string[] = [];
+    const screenshots: UiScreenshotRecord[] = [];
 
     const finish = (): RuntimeVerifyResult => {
       const passed = failures.length === 0;
       const lines = passed
         ? [
-            `Single-VPS Playwright passed (${checkedRoutes.length} route(s) verified, 0 console/hydration errors).`,
+            `Single-VPS Playwright passed (${checkedRoutes.length} route(s) verified across desktop & mobile, 0 console/hydration/layout errors).`,
           ]
         : [`Playwright Gate 2 found ${failures.length} problem(s):`, ...failures.map(formatFailure)];
       if (notes.length > 0) lines.push("Notes (not failures):", ...notes.slice(0, 10));
-      return { passed, logs: lines.join("\n"), durationMs: Date.now() - start, checkedRoutes, failures };
+      return {
+        passed,
+        logs: lines.join("\n"),
+        durationMs: Date.now() - start,
+        checkedRoutes,
+        failures,
+        ...(screenshots.length > 0 ? { screenshots } : {}),
+      };
     };
 
     const healthRes = await fetch(`${baseUrl}/api/health`, {
@@ -227,21 +284,33 @@ export class SingleVpsPlaywrightRunner {
       return finish();
     }
 
+    const staticRoutes = input.routes
+      .map((raw) => (raw.startsWith("/") ? raw : `/${raw}`))
+      .filter((r) => !r.includes("["));
+
     let context: BrowserContext | null = null;
     try {
       const browser = await this.getBrowser();
-      context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
-      const page = await context.newPage();
-      page.setDefaultTimeout(Math.min(timeoutMs, NAV_TIMEOUT_MS));
+      const routeFailed = new Set<string>();
+      for (const viewport of AUDIT_VIEWPORTS) {
+        context = await browser.newContext({ viewport: { width: viewport.width, height: viewport.height } });
+        const page = await context.newPage();
+        page.setDefaultTimeout(Math.min(timeoutMs, NAV_TIMEOUT_MS));
 
-      for (const rawRoute of input.routes) {
-        const route = rawRoute.startsWith("/") ? rawRoute : `/${rawRoute}`;
-        // Dynamic segments (e.g. /projects/[id]) cannot be visited without a real id.
-        if (route.includes("[")) continue;
-        const res = await this.checkRoute(page, baseUrl, route, timeoutMs);
-        failures.push(...res.failures);
-        notes.push(...res.notes);
-        if (res.failures.length === 0) checkedRoutes.push(route);
+        for (let i = 0; i < staticRoutes.length; i += 1) {
+          const route = staticRoutes[i]!;
+          const shouldCapture = captureScreenshots && i < MAX_SCREENSHOT_ROUTES;
+          const res = await this.checkRoute(page, baseUrl, route, timeoutMs, viewport, shouldCapture);
+          failures.push(...res.failures);
+          notes.push(...res.notes);
+          if (res.screenshot) screenshots.push(res.screenshot);
+          if (res.failures.length > 0) routeFailed.add(route);
+        }
+        await context.close().catch(() => {});
+        context = null;
+      }
+      for (const route of staticRoutes) {
+        if (!routeFailed.has(route)) checkedRoutes.push(route);
       }
     } catch (err) {
       failures.push({

@@ -11,6 +11,8 @@
     "db:push": "prisma db push"
   },
   "dependencies": {
+    "@aws-sdk/client-ec2": "^3.1196.0",
+    "@aws-sdk/client-ecs": "^3.1196.0",
     "@prisma/adapter-pg": "7.10.1",
     "@prisma/client": "7.10.1",
     "hono": "^4.7.10",

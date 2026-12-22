@@ -6,7 +6,7 @@
  */
 
 export type BrowserSignalVerdict =
-  | { fail: true; kind: "pageerror" | "hydration" | "scripts-dead" | "http"; detail: string }
+  | { fail: true; kind: "pageerror" | "hydration" | "scripts-dead" | "broken-image" | "http"; detail: string }
   | { fail: false; note?: string };
 
 const HYDRATION_RE =
@@ -47,6 +47,9 @@ export function classifyResponse(res: { url: string; status: number; resourceTyp
   if (isFavicon(res.url)) return { fail: false };
   if (res.url.includes("/_next/static/")) {
     return { fail: true, kind: "scripts-dead", detail: `${res.url} -> HTTP ${res.status}` };
+  }
+  if (res.resourceType === "image") {
+    return { fail: true, kind: "broken-image", detail: `image ${res.url} -> HTTP ${res.status}` };
   }
   return { fail: false, note: `${res.resourceType ?? "resource"} ${res.url} -> HTTP ${res.status}` };
 }

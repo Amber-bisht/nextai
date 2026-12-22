@@ -1,0 +1,47 @@
+# Single-task AWS ECS Fargate sandbox image (Node 22 + Bun + Playwright Chromium + pre-installed Next.js template).
+# Build from the repository root (`next-amber/`):
+#   docker buildx build --platform linux/amd64 -f apps/sandbox-vps/Dockerfile.fargate -t nextai-sandbox:latest .
+
+FROM mcr.microsoft.com/playwright:v1.52.0-noble
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 \
+    PLAYWRIGHT_DISABLE_CHROMIUM_SANDBOX=1 \
+    BUN_INSTALL=/usr/local/bun \
+    PATH="/usr/local/bun/bin:${PATH}"
+
+# Install Bun runtime and curl/git
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends ca-certificates curl git unzip \
+  && rm -rf /var/lib/apt/lists/* \
+  && curl -fsSL https://bun.sh/install | bash
+
+# Install sandbox-vps runtime dependencies (reusing guest-agent + Playwright Gate 2 runner)
+WORKDIR /opt/sandbox-agent
+COPY apps/sandbox-vps/package.json ./
+RUN bun install --production
+
+COPY apps/sandbox-vps/guest ./guest
+COPY apps/sandbox-vps/src ./src
+COPY apps/sandbox-vps/fargate-entry.ts ./fargate-entry.ts
+
+# Pre-bake Next.js 16 + Prisma + Supabase base template & node_modules into /workspace
+# so per-run boot skips `npm install`.
+WORKDIR /workspace
+COPY templates/nextjs-supabase-base/ ./
+RUN npm ci --include=dev --no-audit --no-fund \
+  && npx prisma generate || true \
+  && git init -b main \
+  && git config user.name "nextai" \
+  && git config user.email "bot@nextai.local" \
+  && git add -A \
+  && git commit -m "base template" --allow-empty
+
+ENV GUEST_AGENT_PORT=9090 \
+    APP_PORT=3000 \
+    IDLE_TTL_MS=900000
+
+EXPOSE 9090 3000
+
+WORKDIR /opt/sandbox-agent
+CMD ["bun", "run", "fargate-entry.ts"]

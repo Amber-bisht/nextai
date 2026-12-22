@@ -29,12 +29,20 @@ export interface GrepMatch {
   text: string;
 }
 
+export interface RuntimeVerifyScreenshot {
+  route: string;
+  viewport: "desktop" | "mobile";
+  dataBase64: string;
+  mimeType: "image/png";
+}
+
 export interface RuntimeVerifyResult {
   passed: boolean;
   logs: string;
   durationMs: number;
   checkedRoutes?: string[];
   failures?: Array<{ route: string; kind: string; detail: string }>;
+  screenshots?: RuntimeVerifyScreenshot[];
 }
 
 export interface DiffFileEntry {
@@ -72,7 +80,7 @@ export interface WriteFileOptions {
 
 export interface SandboxInstance {
   id: string;
-  provider: "local" | "firecracker";
+  provider: "local" | "firecracker" | "fargate";
   workDir: string;
   lastActivityAt: number;
   touch(): void;
@@ -98,10 +106,10 @@ export interface SandboxInstance {
 }
 
 export interface SandboxProvider {
-  readonly name: "local" | "firecracker";
+  readonly name: "local" | "firecracker" | "fargate";
   boot(runId: string, envVars?: Record<string, string>): Promise<SandboxInstance>;
   rehydrate?(runId: string, workDir: string): SandboxInstance | null;
-  /** local: the work dir exists; firecracker: GET /vms/:id answers 200. */
+  /** local: the work dir exists; firecracker: GET /vms/:id answers 200; fargate: DescribeTasks is RUNNING. */
   isAlive?(instance: SandboxInstance): Promise<boolean>;
 }
 
@@ -1013,7 +1021,7 @@ export class SandboxRpcError extends Error {
   }
 }
 
-type RpcFn = <T>(
+export type RpcFn = <T>(
   path: string,
   method: "GET" | "POST" | "DELETE",
   body?: unknown,
@@ -1021,7 +1029,7 @@ type RpcFn = <T>(
   timeoutMs?: number,
 ) => Promise<T>;
 
-const DEFAULT_RPC_TIMEOUT_MS = 130_000;
+export const DEFAULT_RPC_TIMEOUT_MS = 130_000;
 
 function isVmNotFound(err: unknown): boolean {
   return err instanceof SandboxRpcError && err.status === 404 && /vm not found/i.test(err.message);
@@ -1130,18 +1138,33 @@ export class FirecrackerSandboxProvider implements SandboxProvider {
   }
 }
 
-class FirecrackerSandboxInstance implements SandboxInstance {
-  readonly provider = "firecracker" as const;
+export class RemoteSandboxInstance implements SandboxInstance {
+  readonly provider: "firecracker" | "fargate";
   readonly workDir: string;
   lastActivityAt = Date.now();
   private readManyUnsupported = false;
+  private readonly routePrefix: string;
+  private readonly destroyFn?: () => Promise<void>;
 
   constructor(
     readonly id: string,
     private readonly defaultPreviewUrl: string,
     private readonly rpc: RpcFn,
+    opts?: {
+      provider?: "firecracker" | "fargate";
+      workDir?: string;
+      routePrefix?: string;
+      destroyFn?: () => Promise<void>;
+    },
   ) {
-    this.workDir = `fc:${id}`;
+    this.provider = opts?.provider ?? "firecracker";
+    this.workDir = opts?.workDir ?? `fc:${id}`;
+    this.routePrefix = opts?.routePrefix ?? `/vms/${id}`;
+    this.destroyFn = opts?.destroyFn;
+  }
+
+  private p(subPath: string): string {
+    return `${this.routePrefix}${subPath}`;
   }
 
   touch(): void {
@@ -1152,7 +1175,7 @@ class FirecrackerSandboxInstance implements SandboxInstance {
     this.touch();
     const commandTimeout = opts?.timeoutMs ?? 60_000;
     return this.rpc<ExecResult>(
-      `/vms/${this.id}/exec`,
+      this.p("/exec"),
       "POST",
       {
         argv,
@@ -1160,7 +1183,7 @@ class FirecrackerSandboxInstance implements SandboxInstance {
         ...(opts?.env ? { env: sanitizeEnvVars(opts.env) } : {}),
       },
       opts?.signal,
-      // The HTTP call must outlive the command's own timeout inside the VM.
+      // The HTTP call must outlive the command's own timeout inside the VM/container.
       Math.max(DEFAULT_RPC_TIMEOUT_MS, commandTimeout + 15_000),
     );
   }
@@ -1168,7 +1191,7 @@ class FirecrackerSandboxInstance implements SandboxInstance {
   async readFile(relPath: string): Promise<string> {
     this.touch();
     assertSafePath("/workspace", relPath, { allowProtected: true, allowEnvFiles: false });
-    const res = await this.rpc<{ content: string }>(`/vms/${this.id}/files/read`, "POST", {
+    const res = await this.rpc<{ content: string }>(this.p("/files/read"), "POST", {
       path: relPath,
     });
     return res.content;
@@ -1193,7 +1216,7 @@ class FirecrackerSandboxInstance implements SandboxInstance {
       if (!this.readManyUnsupported) {
         try {
           const res = await this.rpc<{ files?: Array<{ path: string; content: string | null }> }>(
-            `/vms/${this.id}/files/read-many`,
+            this.p("/files/read-many"),
             "POST",
             { paths: chunk.map((i) => relPaths[i]) },
           );
@@ -1230,7 +1253,7 @@ class FirecrackerSandboxInstance implements SandboxInstance {
   async readFileBuffer(relPath: string): Promise<Buffer> {
     this.touch();
     assertSafePath("/workspace", relPath, { allowProtected: true, allowEnvFiles: false });
-    const res = await this.rpc<{ base64: string }>(`/vms/${this.id}/files/read`, "POST", {
+    const res = await this.rpc<{ base64: string }>(this.p("/files/read"), "POST", {
       path: relPath,
       base64: true,
     });
@@ -1243,7 +1266,7 @@ class FirecrackerSandboxInstance implements SandboxInstance {
       allowProtected: opts?.allowProtected === true,
       allowEnvFiles: false,
     });
-    await this.rpc(`/vms/${this.id}/files/write`, "POST", { path: relPath, content });
+    await this.rpc(this.p("/files/write"), "POST", { path: relPath, content });
   }
 
   async writeFileBuffer(relPath: string, data: Buffer, opts?: WriteFileOptions): Promise<void> {
@@ -1252,7 +1275,7 @@ class FirecrackerSandboxInstance implements SandboxInstance {
       allowProtected: opts?.allowProtected === true,
       allowEnvFiles: false,
     });
-    await this.rpc(`/vms/${this.id}/files/write`, "POST", {
+    await this.rpc(this.p("/files/write"), "POST", {
       path: relPath,
       base64: data.toString("base64"),
     });
@@ -1261,19 +1284,19 @@ class FirecrackerSandboxInstance implements SandboxInstance {
   async deleteFile(relPath: string): Promise<void> {
     this.touch();
     assertSafePath("/workspace", relPath, { allowEnvFiles: false });
-    await this.rpc(`/vms/${this.id}/files/delete`, "POST", { path: relPath });
+    await this.rpc(this.p("/files/delete"), "POST", { path: relPath });
   }
 
   async writeEnvFiles(envVars: Record<string, string>): Promise<void> {
     this.touch();
     const clean = sanitizeEnvVars(envVars);
-    // Merge into the VM's .env.local (Contract 2); never wipe keys written earlier.
-    await this.rpc(`/vms/${this.id}/env`, "POST", { envVars: clean, replace: false });
+    // Merge into the sandbox's .env.local (Contract 2); never wipe keys written earlier.
+    await this.rpc(this.p("/env"), "POST", { envVars: clean, replace: false });
   }
 
   async listFiles(relDir = "."): Promise<string[]> {
     this.touch();
-    const res = await this.rpc<{ files: string[] }>(`/vms/${this.id}/files/list`, "POST", {
+    const res = await this.rpc<{ files: string[] }>(this.p("/files/list"), "POST", {
       relDir,
     });
     // Older agents do not apply every hide rule yet.
@@ -1282,7 +1305,7 @@ class FirecrackerSandboxInstance implements SandboxInstance {
 
   async listDocs(filter?: string): Promise<string[]> {
     this.touch();
-    const res = await this.rpc<{ docs: string[] }>(`/vms/${this.id}/docs/list`, "POST", {
+    const res = await this.rpc<{ docs: string[] }>(this.p("/docs/list"), "POST", {
       filter,
     });
     return res.docs;
@@ -1290,7 +1313,7 @@ class FirecrackerSandboxInstance implements SandboxInstance {
 
   async grep(pattern: string, relDir = "."): Promise<GrepMatch[]> {
     this.touch();
-    const res = await this.rpc<{ matches: GrepMatch[] }>(`/vms/${this.id}/files/grep`, "POST", {
+    const res = await this.rpc<{ matches: GrepMatch[] }>(this.p("/files/grep"), "POST", {
       pattern,
       relDir,
     });
@@ -1299,11 +1322,11 @@ class FirecrackerSandboxInstance implements SandboxInstance {
 
   async gitCheckpoint(message: string): Promise<string> {
     this.touch();
-    const res = await this.rpc<{ hash: string }>(`/vms/${this.id}/git/checkpoint`, "POST", {
+    const res = await this.rpc<{ hash: string }>(this.p("/git/checkpoint"), "POST", {
       message,
     });
     if (!res.hash || !/^[a-f0-9]{40}$/i.test(res.hash)) {
-      throw new Error(`gitCheckpoint failed: VPS agent returned no commit hash`);
+      throw new Error(`gitCheckpoint failed: sandbox agent returned no commit hash`);
     }
     return res.hash;
   }
@@ -1311,7 +1334,7 @@ class FirecrackerSandboxInstance implements SandboxInstance {
   async gitCheckpoints(): Promise<GitCheckpointInfo[]> {
     this.touch();
     const res = await this.rpc<{ checkpoints: GitCheckpointInfo[] }>(
-      `/vms/${this.id}/git/checkpoints`,
+      this.p("/git/checkpoints"),
       "GET",
     );
     return res.checkpoints;
@@ -1319,7 +1342,7 @@ class FirecrackerSandboxInstance implements SandboxInstance {
 
   async gitDiff(fromHash?: string, toHash?: string): Promise<GitDiffResult> {
     this.touch();
-    return this.rpc<GitDiffResult>(`/vms/${this.id}/git/diff`, "POST", {
+    return this.rpc<GitDiffResult>(this.p("/git/diff"), "POST", {
       fromHash,
       toHash,
     });
@@ -1330,37 +1353,43 @@ class FirecrackerSandboxInstance implements SandboxInstance {
     if (!SAFE_GIT_HASH_RE.test(commitHash)) {
       throw new Error(`Invalid git commit hash: ${commitHash}`);
     }
-    await this.rpc(`/vms/${this.id}/git/rollback`, "POST", { commitHash });
+    await this.rpc(this.p("/git/rollback"), "POST", { commitHash });
   }
 
   async startServer(): Promise<RunningServer> {
     this.touch();
-    const res = await this.rpc<{ port: number; previewUrl?: string }>(
-      `/vms/${this.id}/server/start`,
+    const res = await this.rpc<{ port?: number; previewUrl?: string }>(
+      this.p("/server/start"),
       "POST",
       {},
     );
     return {
-      port: res.port,
+      port: res.port ?? 3000,
       previewUrl: res.previewUrl ?? this.defaultPreviewUrl,
       stop: async () => {
-        await this.rpc(`/vms/${this.id}/server/stop`, "POST", {}).catch(() => {});
+        await this.rpc(this.p("/server/stop"), "POST", {}).catch(() => {});
       },
     };
   }
 
   async verifyRuntime(routes: string[], apiRoutes?: string[]): Promise<RuntimeVerifyResult> {
     this.touch();
-    return this.rpc<RuntimeVerifyResult>(`/vms/${this.id}/verify-runtime`, "POST", {
+    return this.rpc<RuntimeVerifyResult>(this.p("/verify-runtime"), "POST", {
       routes,
       apiRoutes,
     });
   }
 
   async destroy(): Promise<void> {
-    await this.rpc(`/vms/${this.id}`, "DELETE");
+    if (this.destroyFn) {
+      await this.destroyFn();
+      return;
+    }
+    await this.rpc(this.p(""), "DELETE");
   }
 }
+
+const FirecrackerSandboxInstance = RemoteSandboxInstance;
 
 /**
  * Resolves the configured provider. The local provider runs model-written code on the API
@@ -1371,13 +1400,17 @@ export function createSandboxProvider(): SandboxProvider {
   if (mode === "firecracker") {
     return new FirecrackerSandboxProvider();
   }
+  if (mode === "fargate") {
+    const { FargateSandboxProvider } = require("./fargate-sandbox") as typeof import("./fargate-sandbox");
+    return new FargateSandboxProvider();
+  }
   if (
     process.env.NODE_ENV === "production" &&
     process.env.ALLOW_LOCAL_SANDBOX_IN_PRODUCTION !== "1"
   ) {
     throw new Error(
       `Refusing to start: SANDBOX_PROVIDER resolves to "local" while NODE_ENV=production. ` +
-        "The local sandbox runs generated code on the API host. Set SANDBOX_PROVIDER=firecracker, " +
+        "The local sandbox runs generated code on the API host. Set SANDBOX_PROVIDER=firecracker or fargate, " +
         "or set ALLOW_LOCAL_SANDBOX_IN_PRODUCTION=1 to accept that risk.",
     );
   }

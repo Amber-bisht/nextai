@@ -1,0 +1,26 @@
+services:
+  api:
+    image: ghcr.io/amber-bisht/next-amber/nextai-api:latest
+    container_name: nextai-api
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      PORT: "4000"
+      NODE_ENV: "production"
+      HOME: "/root"
+      AGY_BIN: "/usr/local/bin/agy"
+      USE_GEMINI_CLI: "1"
+    ports:
+      # Host port 4010 (4000 is already used on this VPS); exposed via Nginx at api-nextai.amberbisht.me
+      - "127.0.0.1:4010:4000"
+    volumes:
+      # Host-installed & authenticated Antigravity CLI (`agy`)
+      - /root/.local/bin/agy:/usr/local/bin/agy:ro
+      - /root/.gemini:/root/.gemini
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:4000/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s

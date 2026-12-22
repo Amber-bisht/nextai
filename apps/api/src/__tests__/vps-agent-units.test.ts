@@ -12,6 +12,12 @@ import {
   buildTapFirewallRules,
 } from "../../../sandbox-vps/src/network-rules";
 import { isValidRunId, parsePreviewHost, resolvePreviewRoute } from "../../../sandbox-vps/src/preview-proxy";
+import { formatFailure } from "../../../sandbox-vps/src/playwright-runner";
+import {
+  AUDIT_VIEWPORTS,
+  collectUiLayoutIssuesInPage,
+  formatRouteSlug,
+} from "../../../sandbox-vps/src/ui-layout-audit";
 
 describe("TAP firewall rule builder (S2)", () => {
   const rules = buildTapFirewallRules("fc-tap-7", "172.22.7.2");
@@ -155,12 +161,16 @@ describe("Playwright signal classifier (EF7)", () => {
     expect(v.fail && v.kind).toBe("pageerror");
   });
 
-  test("responses: static assets fail, 401/403/404 fetches and favicon do not", () => {
+  test("responses: static assets and broken images fail, 401/403/404 fetches and favicon do not", () => {
     expect(classifyResponse({ url: "http://x/_next/static/chunks/app.js", status: 404 }).fail).toBe(true);
+    const brokenImg = classifyResponse({ url: "http://x/assets/hero.png", status: 404, resourceType: "image" });
+    expect(brokenImg.fail).toBe(true);
+    expect(brokenImg.fail && brokenImg.kind).toBe("broken-image");
+    expect(classifyResponse({ url: "http://x/bucket/item.jpg", status: 403, resourceType: "image" }).fail).toBe(true);
     expect(classifyResponse({ url: "http://x/api/me", status: 401, resourceType: "fetch" }).fail).toBe(false);
     expect(classifyResponse({ url: "http://x/api/admin", status: 403, resourceType: "xhr" }).fail).toBe(false);
     expect(classifyResponse({ url: "http://x/api/item", status: 404, resourceType: "fetch" }).fail).toBe(false);
-    expect(classifyResponse({ url: "http://x/favicon.ico", status: 404 }).fail).toBe(false);
+    expect(classifyResponse({ url: "http://x/favicon.ico", status: 404, resourceType: "image" }).fail).toBe(false);
     expect(classifyResponse({ url: "http://x/_next/static/chunks/app.js", status: 200 }).fail).toBe(false);
   });
 
@@ -199,5 +209,65 @@ describe("optional jailer (S8)", () => {
     expect(argv.slice(argv.indexOf("--"))).toEqual(["--", "--api-sock", "/run/firecracker.socket"]);
     expect(jailRootDir(cfg, "/usr/local/bin/firecracker", "abc-123")).toBe("/srv/jailer/firecracker/abc-123/root");
     expect(() => buildJailerArgv(cfg, "/usr/local/bin/firecracker", "bad/id")).toThrow();
+  });
+});
+
+describe("UI layout audit & viewports", () => {
+  test("audits desktop and mobile viewports and formats route slugs & failures", () => {
+    expect(AUDIT_VIEWPORTS.map((v) => v.name)).toEqual(["desktop", "mobile"]);
+    expect(formatRouteSlug("/")).toBe("home");
+    expect(formatRouteSlug("/products/featured/")).toBe("products-featured");
+    expect(formatFailure({ route: "/", kind: "broken-image", detail: "img 404" })).toContain("Broken image on /");
+    expect(formatFailure({ route: "/", kind: "overflow", detail: "scrollWidth=480" })).toContain("Responsive layout overflow on /");
+    expect(formatFailure({ route: "/", kind: "overlap", detail: "covered" })).toContain("Overlapping UI element on /");
+  });
+
+  test("collectUiLayoutIssuesInPage detects broken image, horizontal overflow culprit, and covered button", () => {
+    const prevDoc = globalThis.document;
+    const prevWin = globalThis.window;
+    const makeEl = (tag: string, cls: string, rect: { left: number; top: number; right: number; bottom: number; width: number; height: number }) => {
+      const el = {
+        tagName: tag.toUpperCase(),
+        id: "",
+        className: cls,
+        disabled: false,
+        type: "",
+        getAttribute: (name: string) => (name === "src" ? "/missing.png" : null),
+        contains: (other: unknown) => other === el,
+        getBoundingClientRect: () => rect,
+      };
+      return el;
+    };
+    const brokenImg = {
+      ...makeEl("img", "hero-img", { left: 0, top: 0, right: 200, bottom: 150, width: 200, height: 150 }),
+      complete: true,
+      naturalWidth: 0,
+      loading: "eager",
+      currentSrc: "/missing.png",
+    };
+    const wideBox = makeEl("div", "w-[500px] card", { left: 0, top: 200, right: 500, bottom: 300, width: 500, height: 100 });
+    const blocker = makeEl("div", "fixed-overlay", { left: 10, top: 10, right: 120, bottom: 60, width: 110, height: 50 });
+    const btn = makeEl("button", "buy-btn", { left: 10, top: 10, right: 120, bottom: 60, width: 110, height: 50 });
+
+    (globalThis as Record<string, unknown>).window = {
+      innerWidth: 390,
+      innerHeight: 844,
+      getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1", overflowX: "visible", pointerEvents: "auto" }),
+    };
+    (globalThis as Record<string, unknown>).document = {
+      documentElement: { scrollWidth: 500, clientWidth: 390 },
+      body: { querySelectorAll: () => [wideBox] },
+      querySelectorAll: (sel: string) => (sel === "img" ? [brokenImg] : [btn]),
+      elementFromPoint: () => blocker,
+    };
+    try {
+      const issues = collectUiLayoutIssuesInPage("mobile 390x844");
+      expect(issues.some((i) => i.kind === "broken-image" && i.detail.includes("/missing.png"))).toBe(true);
+      expect(issues.some((i) => i.kind === "overflow" && i.detail.includes("scrollWidth=500px > clientWidth=390px") && i.detail.includes("<div.w-[500px].card>"))).toBe(true);
+      expect(issues.some((i) => i.kind === "overlap" && i.detail.includes("<button.buy-btn>") && i.detail.includes("<div.fixed-overlay>"))).toBe(true);
+    } finally {
+      (globalThis as Record<string, unknown>).document = prevDoc;
+      (globalThis as Record<string, unknown>).window = prevWin;
+    }
   });
 });

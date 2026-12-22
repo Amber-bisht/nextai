@@ -1,4 +1,16 @@
-import type { ExecResult, RuntimeVerifyResult, SandboxInstance } from "../infra/sandbox";
+import type {
+  ExecResult,
+  RuntimeVerifyResult,
+  RuntimeVerifyScreenshot,
+  SandboxInstance,
+} from "../infra/sandbox";
+import {
+  AUDIT_VIEWPORTS,
+  collectUiLayoutIssuesInPage,
+  DISABLE_ANIMATIONS_CSS,
+  MAX_SCREENSHOT_BYTES,
+  MAX_SCREENSHOT_ROUTES,
+} from "../../../sandbox-vps/src/ui-layout-audit";
 import { readSandboxFiles } from "./codebase-context";
 import { parseTscErrors } from "./compaction";
 import {
@@ -32,6 +44,8 @@ export interface VerificationResult {
   timedOut?: boolean;
   /** Every failure found in this pass. */
   failures?: GateFailure[];
+  /** Optional desktop/mobile PNG screenshots captured during Gate 2 Playwright verification. */
+  screenshots?: RuntimeVerifyScreenshot[];
 }
 
 export interface VerifyOptions {
@@ -237,7 +251,13 @@ async function checkLocalRuntime(
   previewUrl: string,
   routes: string[],
   apiRoutes: string[],
-): Promise<{ failures: GateFailure[]; lines: string[]; verifiedCount: number; usedPlaywright: boolean }> {
+): Promise<{
+  failures: GateFailure[];
+  lines: string[];
+  verifiedCount: number;
+  usedPlaywright: boolean;
+  screenshots: RuntimeVerifyScreenshot[];
+}> {
   // Checks run concurrently; failures are reported in route order so logs (and the
   // compaction error hash) do not depend on timing.
   const found: Array<{ order: number; failure: GateFailure }> = [];
@@ -349,16 +369,18 @@ async function checkLocalRuntime(
   });
 
   let usedPlaywright = false;
+  let screenshots: RuntimeVerifyScreenshot[] = [];
   if (
     found.length === 0 &&
     process.env.NODE_ENV !== "test" &&
     process.env.DISABLE_LOCAL_PLAYWRIGHT !== "1"
   ) {
     const pwRoutes = Array.from(new Set([...pageRoutes, ...discoveredLinks.keys()])).slice(0, 6);
-    const pwFailures = await runLocalPlaywrightSmoke(previewUrl, pwRoutes);
-    if (pwFailures !== null) {
+    const pwResult = await runLocalPlaywrightSmoke(previewUrl, pwRoutes);
+    if (pwResult !== null) {
       usedPlaywright = true;
-      for (const f of pwFailures) {
+      screenshots = pwResult.screenshots;
+      for (const f of pwResult.failures) {
         fail(f.kind, f.route, f.message);
       }
     }
@@ -370,124 +392,166 @@ async function checkLocalRuntime(
     lines: failures.map((f) => f.message),
     verifiedCount: verified.filter(Boolean).length + (failures.length === 0 ? discoveredLinks.size : 0),
     usedPlaywright,
+    screenshots,
   };
 }
 
 async function runLocalPlaywrightSmoke(
   previewUrl: string,
   routes: string[],
-): Promise<Array<{ kind: string; route: string; message: string }> | null> {
+): Promise<{
+  failures: Array<{ kind: string; route: string; message: string }>;
+  screenshots: RuntimeVerifyScreenshot[];
+} | null> {
   try {
     const pw = await import("playwright");
     const browser = await pw.chromium.launch({ headless: true });
     const failures: Array<{ kind: string; route: string; message: string }> = [];
+    const screenshots: RuntimeVerifyScreenshot[] = [];
     try {
-      const context = await browser.newContext();
-      try {
-        const page = await context.newPage();
-        for (const route of routes) {
-          const pageErrors: string[] = [];
-          const badResponses: string[] = [];
-          const onPageError = (err: Error) => pageErrors.push(err.message);
-          const onConsole = (msg: { type: () => string; text: () => string }) => {
-            if (msg.type() === "error") {
-              const txt = msg.text();
-              if (/hydration|Unhandled|ReferenceError|TypeError|SyntaxError/i.test(txt)) {
-                pageErrors.push(txt.slice(0, 200));
+      for (const viewport of AUDIT_VIEWPORTS) {
+        const context = await browser.newContext({
+          viewport: { width: viewport.width, height: viewport.height },
+        });
+        try {
+          const page = await context.newPage();
+          const vpLabel = `${viewport.name} ${viewport.width}x${viewport.height}`;
+          for (let i = 0; i < routes.length; i += 1) {
+            const route = routes[i]!;
+            const pageErrors: string[] = [];
+            const badResponses: string[] = [];
+            const onPageError = (err: Error) => pageErrors.push(err.message);
+            const onConsole = (msg: { type: () => string; text: () => string }) => {
+              if (msg.type() === "error") {
+                const txt = msg.text();
+                if (/hydration|Unhandled|ReferenceError|TypeError|SyntaxError/i.test(txt)) {
+                  pageErrors.push(txt.slice(0, 200));
+                }
               }
-            }
-          };
-          const onResponse = (res: { status: () => number; url: () => string }) => {
-            const st = res.status();
-            const url = res.url();
-            if (st >= 500 || (st === 404 && !url.includes("favicon.ico"))) {
-              badResponses.push(`${st} ${url.replace(previewUrl, "")}`);
-            }
-          };
-          page.on("pageerror", onPageError);
-          page.on("console", onConsole);
-          page.on("response", onResponse);
-          try {
-            await page.goto(`${previewUrl}${route}`, { waitUntil: "domcontentloaded", timeout: 12_000 });
-            await page.waitForTimeout(450);
-            const bodyLen = await page.evaluate(() => (document.body?.innerText ?? "").trim().length).catch(() => 0);
-            if (pageErrors.length > 0) {
-              failures.push({
-                kind: "console",
-                route,
-                message: `Console/Hydration error on ${route}: ${pageErrors[0]}`,
-              });
-            } else if (badResponses.length > 0) {
-              failures.push({
-                kind: "route",
-                route,
-                message: `Runtime asset/API error on ${route}: ${badResponses[0]}`,
-              });
-            } else if (bodyLen === 0) {
-              failures.push({
-                kind: "console",
-                route,
-                message: `Blank screen detected on ${route}`,
-              });
-            } else if (route === "/" && failures.length === 0) {
-              const targetHref = await page
-                .evaluate(() => {
-                  const links = Array.from(document.querySelectorAll("a[href]")) as HTMLAnchorElement[];
-                  for (const a of links) {
-                    const href = a.getAttribute("href") ?? "";
-                    if (
-                      href.startsWith("/") &&
-                      href !== "/" &&
-                      !href.startsWith("/login") &&
-                      !href.startsWith("/admin") &&
-                      !href.startsWith("/api")
-                    ) {
-                      return href;
-                    }
-                  }
-                  return null;
-                })
-                .catch(() => null);
-              if (targetHref) {
-                const navRes = await page.goto(`${previewUrl}${targetHref}`, {
-                  waitUntil: "domcontentloaded",
-                  timeout: 10_000,
+            };
+            const onResponse = (res: { status: () => number; url: () => string }) => {
+              const st = res.status();
+              const url = res.url();
+              if (st >= 500 || (st === 404 && !url.includes("favicon.ico"))) {
+                badResponses.push(`${st} ${url.replace(previewUrl, "")}`);
+              }
+            };
+            page.on("pageerror", onPageError);
+            page.on("console", onConsole);
+            page.on("response", onResponse);
+            try {
+              await page.goto(`${previewUrl}${route}`, { waitUntil: "load", timeout: 12_000 });
+              await page.addStyleTag({ content: DISABLE_ANIMATIONS_CSS }).catch(() => {});
+              await page
+                .evaluate(() => Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 1500))]))
+                .catch(() => {});
+              await page.waitForTimeout(450);
+              const bodyLen = await page.evaluate(() => (document.body?.innerText ?? "").trim().length).catch(() => 0);
+              if (pageErrors.length > 0) {
+                failures.push({
+                  kind: "console",
+                  route,
+                  message: `Console/Hydration error on ${route} [${vpLabel}]: ${pageErrors[0]}`,
                 });
-                await page.waitForTimeout(300);
-                if (!navRes || navRes.status() >= 400) {
+              } else if (badResponses.length > 0) {
+                failures.push({
+                  kind: "route",
+                  route,
+                  message: `Runtime asset/API error on ${route} [${vpLabel}]: ${badResponses[0]}`,
+                });
+              } else if (bodyLen === 0) {
+                failures.push({
+                  kind: "console",
+                  route,
+                  message: `Blank screen detected on ${route} [${vpLabel}]`,
+                });
+              } else {
+                const layoutIssues = await page
+                  .evaluate(collectUiLayoutIssuesInPage, vpLabel)
+                  .catch(() => []);
+                for (const issue of layoutIssues) {
                   failures.push({
-                    kind: "route",
-                    route: targetHref,
-                    message: `Interactive navigation from / to ${targetHref} returned HTTP ${navRes?.status() ?? "no response"}`,
-                  });
-                } else if (pageErrors.length > 0) {
-                  failures.push({
-                    kind: "console",
-                    route: targetHref,
-                    message: `Console/Hydration error on ${targetHref}: ${pageErrors[0]}`,
+                    kind: issue.kind,
+                    route,
+                    message: issue.detail,
                   });
                 }
               }
+
+              if (i < MAX_SCREENSHOT_ROUTES) {
+                const buf = await page
+                  .screenshot({ fullPage: true, type: "png", animations: "disabled", timeout: 10_000 })
+                  .catch(() => null);
+                if (buf && buf.byteLength <= MAX_SCREENSHOT_BYTES) {
+                  screenshots.push({
+                    route,
+                    viewport: viewport.name,
+                    dataBase64: buf.toString("base64"),
+                    mimeType: "image/png",
+                  });
+                }
+              }
+
+              if (viewport.name === "desktop" && route === "/" && failures.length === 0) {
+                const targetHref = await page
+                  .evaluate(() => {
+                    const links = Array.from(document.querySelectorAll("a[href]")) as HTMLAnchorElement[];
+                    for (const a of links) {
+                      const href = a.getAttribute("href") ?? "";
+                      if (
+                        href.startsWith("/") &&
+                        href !== "/" &&
+                        !href.startsWith("/login") &&
+                        !href.startsWith("/admin") &&
+                        !href.startsWith("/api")
+                      ) {
+                        return href;
+                      }
+                    }
+                    return null;
+                  })
+                  .catch(() => null);
+                if (targetHref) {
+                  const navRes = await page.goto(`${previewUrl}${targetHref}`, {
+                    waitUntil: "domcontentloaded",
+                    timeout: 10_000,
+                  });
+                  await page.waitForTimeout(300);
+                  if (!navRes || navRes.status() >= 400) {
+                    failures.push({
+                      kind: "route",
+                      route: targetHref,
+                      message: `Interactive navigation from / to ${targetHref} returned HTTP ${navRes?.status() ?? "no response"}`,
+                    });
+                  } else if (pageErrors.length > 0) {
+                    failures.push({
+                      kind: "console",
+                      route: targetHref,
+                      message: `Console/Hydration error on ${targetHref}: ${pageErrors[0]}`,
+                    });
+                  }
+                }
+              }
+            } catch (err) {
+              failures.push({
+                kind: "timeout",
+                route,
+                message: `Playwright navigation failed on ${route} [${vpLabel}]: ${errorText(err)}`,
+              });
+            } finally {
+              page.off("pageerror", onPageError);
+              page.off("console", onConsole);
+              page.off("response", onResponse);
             }
-          } catch (err) {
-            failures.push({
-              kind: "timeout",
-              route,
-              message: `Playwright navigation failed on ${route}: ${errorText(err)}`,
-            });
-          } finally {
-            page.off("pageerror", onPageError);
-            page.off("console", onConsole);
-            page.off("response", onResponse);
           }
+        } finally {
+          await context.close().catch(() => undefined);
         }
-      } finally {
-        await context.close().catch(() => undefined);
       }
     } finally {
       await browser.close().catch(() => undefined);
     }
-    return failures;
+    return { failures, screenshots };
   } catch {
     return null;
   }
@@ -739,6 +803,7 @@ async function runGates(
         durationMs: Date.now() - start,
         usedPlaywright: true,
         failures,
+        ...(pwRes.screenshots && pwRes.screenshots.length > 0 ? { screenshots: pwRes.screenshots } : {}),
       };
     }
     return {
@@ -746,6 +811,7 @@ async function runGates(
       logs: pwRes.logs,
       durationMs: Date.now() - start,
       usedPlaywright: true,
+      ...(pwRes.screenshots && pwRes.screenshots.length > 0 ? { screenshots: pwRes.screenshots } : {}),
     };
   }
 
@@ -769,7 +835,7 @@ async function runGates(
     };
   }
   try {
-    const { failures, lines, verifiedCount, usedPlaywright } = await checkLocalRuntime(
+    const { failures, lines, verifiedCount, usedPlaywright, screenshots } = await checkLocalRuntime(
       server.previewUrl,
       routes,
       opts.apiRoutes ?? [],
@@ -784,6 +850,7 @@ async function runGates(
         durationMs: Date.now() - start,
         usedPlaywright,
         failures,
+        ...(screenshots.length > 0 ? { screenshots } : {}),
       };
     }
     return {
@@ -791,6 +858,7 @@ async function runGates(
       logs: `All gates passed (${verifiedCount} route(s) verified, static chunks OK).`,
       durationMs: Date.now() - start,
       usedPlaywright,
+      ...(screenshots.length > 0 ? { screenshots } : {}),
     };
   } finally {
     await server.stop();
