@@ -6,6 +6,7 @@ import {
   Activity,
   ArrowLeft,
   Database,
+  Download,
   ExternalLink,
   Github,
   Loader2,
@@ -48,10 +49,13 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
   canPushUpdate,
   publishing,
   canExportGithub,
+  canExportEnv,
+  exportingEnv,
   onCancel,
   onOpenDbSetup,
   onMigrate,
   onOpenExport,
+  onExportEnv,
   onPushUpdate,
 }: {
   project: ProjectRecord | null;
@@ -66,10 +70,13 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
   canPushUpdate: boolean;
   publishing: boolean;
   canExportGithub: boolean;
+  canExportEnv: boolean;
+  exportingEnv: boolean;
   onCancel: () => void;
   onOpenDbSetup: () => void;
   onMigrate: () => void;
   onOpenExport: () => void;
+  onExportEnv: () => void;
   onPushUpdate: () => void;
 }) {
   const phaseLabel = PHASE_LABEL[currentPhase] ?? currentPhase.replaceAll("_", " ");
@@ -167,6 +174,31 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
             {migrating ? "Syncing Database..." : "Sync Database"}
           </Button>
         )}
+
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={onExportEnv}
+                disabled={!canExportEnv || exportingEnv}
+              >
+                {exportingEnv ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Download className="w-3.5 h-3.5" />
+                )}
+                {exportingEnv ? "Exporting..." : "Export .env"}
+              </Button>
+            </span>
+          </TooltipTrigger>
+          <TooltipContent>
+            {canExportEnv
+              ? "Download runtime .env.local for local development"
+              : "Available once environment variables are configured"}
+          </TooltipContent>
+        </Tooltip>
 
         {project?.repoUrl ? (
           <div className="flex items-center gap-2">

@@ -564,3 +564,65 @@ describe("idle auto-push (S4)", () => {
     }
   });
 });
+
+describe("/env-export", () => {
+  test("requires auth and enforces ownership", async () => {
+    const { app } = createApp();
+    const otherCookie = await loginCookie("other-user@example.com");
+    const entry = await seedRun();
+    entry.pendingEnvVars = { API_KEY: "secret-123" };
+
+    const unauth = await app.request(`/api/runs/${entry.state.id}/env-export`);
+    expect(unauth.status).toBe(401);
+
+    const forbidden = await app.request(`/api/runs/${entry.state.id}/env-export`, {
+      headers: { cookie: otherCookie },
+    });
+    expect(forbidden.status).toBe(404);
+  });
+
+  test("returns 404 when no env vars are configured yet", async () => {
+    const { app } = createApp();
+    const cookie = await loginCookie(OWNER);
+    const entry = await seedRun();
+    entry.pendingEnvVars = undefined;
+
+    const res = await app.request(`/api/runs/${entry.state.id}/env-export`, {
+      headers: { cookie },
+    });
+    expect(res.status).toBe(404);
+  });
+
+  test("downloads formatted .env.local without platform-only provisioning secrets even when hibernated", async () => {
+    const { app } = createApp();
+    const cookie = await loginCookie(OWNER);
+    const entry = await seedRun();
+    entry.sandbox = undefined;
+    entry.state.sandboxState = "DESTROYED";
+    entry.pendingEnvVars = {
+      DATABASE_URL: "postgresql://user:pass@db.example.com:5432/app",
+      NEXT_PUBLIC_APP_NAME: "My Store App",
+      SUPABASE_GOOGLE_CLIENT_ID: "platform-client-id",
+      SUPABASE_GOOGLE_CLIENT_SECRET: "platform-client-secret",
+      SUPABASE_DB_PASSWORD: "raw-db-password",
+    };
+
+    const res = await app.request(`/api/runs/${entry.state.id}/env-export`, {
+      headers: { cookie },
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/plain");
+    expect(res.headers.get("content-disposition")).toBe('attachment; filename=".env.local"');
+    expect(res.headers.get("cache-control")).toBe("no-store, private");
+    expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+
+    const body = await res.text();
+    expect(body).toContain("DATABASE_URL=postgresql://user:pass@db.example.com:5432/app\n");
+    expect(body).toContain('NEXT_PUBLIC_APP_NAME="My Store App"\n');
+    expect(body).not.toContain("SUPABASE_GOOGLE_CLIENT_ID");
+    expect(body).not.toContain("SUPABASE_GOOGLE_CLIENT_SECRET");
+    expect(body).not.toContain("SUPABASE_DB_PASSWORD");
+    expect(body).not.toContain("platform-client-secret");
+    expect(body).not.toContain("raw-db-password");
+  });
+});

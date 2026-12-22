@@ -35,7 +35,7 @@ import {
   WorkspaceTabBar,
   type WorkspaceTabId,
 } from "@/components/workspace/WorkspaceOutputPanels";
-import { apiFetch, fetchAuthStatus, type AuthStatus } from "@/lib/api";
+import { apiFetch, apiUrl, fetchAuthStatus, toErrorMessage, type AuthStatus } from "@/lib/api";
 import { readFileAsBase64, useStableCallback } from "@/lib/hooks";
 import {
   ACTIVE_RUN_PHASES,
@@ -108,6 +108,7 @@ export default function WorkspacePage() {
   const [showExportModal, setShowExportModal] = useState(false);
   const [exportRepoName, setExportRepoName] = useState("");
   const [publishing, setPublishing] = useState(false);
+  const [exportingEnv, setExportingEnv] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
   const [rollbackCandidate, setRollbackCandidate] = useState<GitCheckpointItem | null>(null);
   const [rollingBack, setRollingBack] = useState(false);
@@ -658,6 +659,37 @@ export default function WorkspacePage() {
     setExportError(null);
     setShowExportModal(true);
   });
+  const handleExportEnv = useStableCallback(async () => {
+    if (!runId || exportingEnv) return;
+    setActionError(null);
+    setExportingEnv(true);
+    try {
+      const res = await fetch(apiUrl(`/api/runs/${encodeURIComponent(runId)}/env-export`), {
+        credentials: "include",
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => null);
+        setActionError(toErrorMessage(body, "Could not export .env.local."));
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      try {
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = ".env.local";
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    } catch (err) {
+      setActionError(toErrorMessage(err, "Could not export .env.local."));
+    } finally {
+      setExportingEnv(false);
+    }
+  });
   const onPushUpdate = useStableCallback(() => void publish(false));
   const onPublishFromDialog = useStableCallback(() => void publish(true));
   const onCloseExport = useStableCallback(() => setShowExportModal(false));
@@ -692,6 +724,12 @@ export default function WorkspacePage() {
   );
   const canFollowUp = (currentPhase === "READY" || currentPhase === "FAILED") && hasWorkspaceSource;
   const canExportGithub = Boolean(runId && !project?.repoUrl && currentPhase === "READY");
+  const canExportEnv = Boolean(
+    runId &&
+      ((runState?.envKeys?.length ?? 0) > 0 ||
+        (project?.envKeys?.length ?? 0) > 0 ||
+        project?.supabaseProjectId),
+  );
   const canPushUpdate = Boolean(
     project?.repoUrl && currentPhase === "READY" && runState?.sandboxState === "RUNNING",
   );
@@ -731,12 +769,15 @@ export default function WorkspacePage() {
         showMigrate={showMigrate}
         migrating={migrating}
         canExportGithub={canExportGithub}
+        canExportEnv={canExportEnv}
+        exportingEnv={exportingEnv}
         canPushUpdate={canPushUpdate}
         publishing={publishing}
         onCancel={onCancel}
         onOpenDbSetup={openDbPopup}
         onMigrate={onMigrate}
         onOpenExport={onOpenExport}
+        onExportEnv={handleExportEnv}
         onPushUpdate={onPushUpdate}
       />
 

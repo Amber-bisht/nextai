@@ -189,11 +189,18 @@ function parseEnvFile(content: string): Record<string, string> {
   return out;
 }
 
-function formatEnvValue(value: string): string {
+export function formatEnvValue(value: string): string {
   if (/[\s#"']/.test(value)) {
     return JSON.stringify(value);
   }
   return value;
+}
+
+export function serializeEnvFile(envVars: Record<string, string>): string {
+  const clean = sanitizeEnvVars(envVars);
+  const entries = Object.entries(clean);
+  if (entries.length === 0) return "";
+  return `${entries.map(([k, v]) => `${k}=${formatEnvValue(v)}`).join("\n")}\n`;
 }
 
 function isErrnoCode(err: unknown, ...codes: string[]): boolean {
@@ -724,10 +731,7 @@ class LocalSandboxInstance implements SandboxInstance {
     const merged = { ...existing, ...clean };
 
     if (Object.keys(merged).length > 0) {
-      const envContent = Object.entries(merged)
-        .map(([k, v]) => `${k}=${formatEnvValue(v)}`)
-        .join("\n");
-      await writeFile(localPath, `${envContent}\n`, "utf8");
+      await writeFile(localPath, serializeEnvFile(merged), "utf8");
     }
 
     const examplePath = join(this.workDir, ".env.example");

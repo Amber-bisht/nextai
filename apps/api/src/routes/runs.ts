@@ -67,6 +67,7 @@ import {
 } from "../infra/runs-store";
 import {
   createSandboxProvider,
+  serializeEnvFile,
   type RunningServer,
   type SandboxInstance,
   type SandboxProvider,
@@ -742,6 +743,40 @@ function launchIterateExecution(
 }
 
 /**
+ * Resolves the run's merged runtime env (Supabase env overridden by user secrets) without
+ * requiring a live sandbox. Platform-only provisioning keys are stripped when returning `exportEnv`.
+ */
+async function resolveRunRuntimeEnv(
+  entry: StoredRun,
+  opts: { supabaseToken?: string; warnEvent?: string },
+): Promise<{ userEnv: Record<string, string>; runtimeEnv: Record<string, string> }> {
+  const runId = entry.state.id;
+  const secrets = await loadEncryptedRunSecrets(runId).catch(() => undefined);
+  const userEnv = { ...(secrets?.envVars ?? entry.pendingEnvVars ?? {}) };
+  const dbPassword = secrets?.dbPassword ?? entry.pendingDbPassword;
+
+  let supabaseEnv: Record<string, string> = {};
+  const projectRef = entry.state.supabaseProjectId;
+  if (opts.supabaseToken && projectRef && isValidSupabaseProjectRef(projectRef)) {
+    try {
+      supabaseEnv = await fetchSupabaseRuntimeEnv({
+        token: opts.supabaseToken,
+        projectRef,
+        dbPassword,
+      });
+    } catch (err) {
+      logStructured("warn", opts.warnEvent ?? "run.rehydrate_supabase_env_failed", {
+        runId,
+        error: redactConnectionSecrets(err instanceof Error ? err.message : String(err)),
+      });
+    }
+  }
+  // User-entered values (for example a custom DATABASE_URL) win over the fetched ones.
+  const runtimeEnv = { ...supabaseEnv, ...userEnv };
+  return { userEnv, runtimeEnv };
+}
+
+/**
  * Makes sure the run has a live sandbox for a follow-up (H1 / H9 / E1). A live handle is kept as is.
  * Otherwise a new sandbox is booted and the snapshot restored (the new sandbox is destroyed if the
  * restore fails), then the Supabase runtime env is fetched and written with the user's secrets.
@@ -771,32 +806,17 @@ export async function ensureLiveSandbox(
   }
 
   const secrets = await loadEncryptedRunSecrets(runId).catch(() => undefined);
-  const userEnv = { ...(secrets?.envVars ?? entry.pendingEnvVars ?? {}) };
-  const dbPassword = secrets?.dbPassword ?? entry.pendingDbPassword;
+  const userEnvSeed = { ...(secrets?.envVars ?? entry.pendingEnvVars ?? {}) };
 
-  const booted = await sandboxProvider.boot(runId, userEnv);
+  const booted = await sandboxProvider.boot(runId, userEnvSeed);
   let runtimeEnv: Record<string, string>;
   try {
     await restoreSnapshotToSandbox(runId, booted);
-
-    let supabaseEnv: Record<string, string> = {};
-    const projectRef = entry.state.supabaseProjectId;
-    if (opts.supabaseToken && projectRef && isValidSupabaseProjectRef(projectRef)) {
-      try {
-        supabaseEnv = await fetchSupabaseRuntimeEnv({
-          token: opts.supabaseToken,
-          projectRef,
-          dbPassword,
-        });
-      } catch (err) {
-        logStructured("warn", "run.rehydrate_supabase_env_failed", {
-          runId,
-          error: redactConnectionSecrets(err instanceof Error ? err.message : String(err)),
-        });
-      }
-    }
-    // User-entered values (for example a custom DATABASE_URL) win over the fetched ones.
-    runtimeEnv = { ...supabaseEnv, ...userEnv };
+    const resolved = await resolveRunRuntimeEnv(entry, {
+      supabaseToken: opts.supabaseToken,
+      warnEvent: "run.rehydrate_supabase_env_failed",
+    });
+    runtimeEnv = resolved.runtimeEnv;
     const sandboxEnv = stripPlatformOnlyProvisioningSecrets(runtimeEnv);
     if (Object.keys(sandboxEnv).length > 0) {
       await booted.writeEnvFiles(sandboxEnv);
@@ -2698,6 +2718,38 @@ runsRoute.get("/:id/traces", async (c) => {
     spans,
     usageEvents,
     conversationTurns: entry.state.conversationTurns ?? [],
+  });
+});
+
+runsRoute.get("/:id/env-export", async (c) => {
+  const session = await getSession(c);
+  if (!session.googleUser) {
+    return c.json({ error: "Unauthorized" }, 401);
+  }
+  const id = c.req.param("id");
+  const entry = await getOrLoadRun(id, session.googleUser.email);
+  if (!entry) {
+    return c.json({ error: "Run not found" }, 404);
+  }
+
+  const supabaseToken = await resolveRunSupabaseToken(c, id, session.googleUser.email);
+  const { runtimeEnv } = await resolveRunRuntimeEnv(entry, {
+    supabaseToken,
+    warnEvent: "run.env_export_supabase_failed",
+  });
+  const exportEnv = stripPlatformOnlyProvisioningSecrets(runtimeEnv);
+  delete exportEnv.SUPABASE_DB_PASSWORD;
+
+  const content = serializeEnvFile(exportEnv);
+  if (!content) {
+    return c.json({ error: "No environment variables configured for this project yet." }, 404);
+  }
+
+  return c.body(content, 200, {
+    "Content-Type": "text/plain; charset=utf-8",
+    "Content-Disposition": 'attachment; filename=".env.local"',
+    "Cache-Control": "no-store, private",
+    "X-Content-Type-Options": "nosniff",
   });
 });
 
