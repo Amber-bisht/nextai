@@ -171,6 +171,7 @@ export const WorkspaceChatFeed = memo(function WorkspaceChatFeed({
   actionError,
   retrying,
   onRetry,
+  onSelectSuggestion,
   hitlContent,
 }: {
   project: ProjectRecord | null;
@@ -184,6 +185,7 @@ export const WorkspaceChatFeed = memo(function WorkspaceChatFeed({
   actionError: string | null;
   retrying?: boolean;
   onRetry?: () => void;
+  onSelectSuggestion?: (prompt: string) => void;
   hitlContent?: ReactNode;
 }) {
   const showStreamBanner =
@@ -305,6 +307,24 @@ export const WorkspaceChatFeed = memo(function WorkspaceChatFeed({
                   tokenBus={tokenBus}
                 />
                 {failedAlert ?? <AssistantTurnSummary turn={latestTurn} />}
+                {!failedAlert &&
+                  latestTurn.status === "READY" &&
+                  onSelectSuggestion &&
+                  latestTurn.suggestedNextSteps &&
+                  latestTurn.suggestedNextSteps.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 pt-1">
+                      {latestTurn.suggestedNextSteps.slice(0, 4).map((suggestion) => (
+                        <button
+                          key={suggestion}
+                          type="button"
+                          onClick={() => onSelectSuggestion(suggestion)}
+                          className="text-left text-[11px] px-2.5 py-1 rounded-full border border-white/12 bg-white/[0.03] text-neutral-300 hover:border-[#FFC900]/50 hover:text-[#FFC900] hover:bg-[#FFC900]/10 transition cursor-pointer"
+                        >
+                          {suggestion}
+                        </button>
+                      ))}
+                    </div>
+                  )}
               </div>
             </Message>
           </div>

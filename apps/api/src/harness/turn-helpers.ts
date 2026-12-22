@@ -21,7 +21,15 @@ function normaliseRoute(r: string): string {
 /** Drops plan-only fields before a spec is stored. */
 export function finalizeSpec(spec: AppSpec): AppSpec {
   const { removedRoutes: _removed, ...rest } = spec;
-  return { ...rest, envSpecs: normalizePlannedEnvSpecs(rest.envSpecs) };
+  const cleanSuggestions = (rest.suggestedNextSteps ?? [])
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .slice(0, 4);
+  return {
+    ...rest,
+    envSpecs: normalizePlannedEnvSpecs(rest.envSpecs),
+    ...(cleanSuggestions.length > 0 ? { suggestedNextSteps: cleanSuggestions } : {}),
+  };
 }
 
 /**
@@ -52,6 +60,10 @@ export function mergeAppSpec(existing: AppSpec | undefined, planned: AppSpec): A
     packages: union(existing.packages, planned.packages),
     implementationPlan: planned.implementationPlan,
     featureChecklist: union(existing.featureChecklist ?? [], planned.featureChecklist ?? []),
+    suggestedNextSteps:
+      planned.suggestedNextSteps && planned.suggestedNextSteps.length > 0
+        ? planned.suggestedNextSteps.slice(0, 4)
+        : existing.suggestedNextSteps,
   });
 }
 

@@ -95,6 +95,8 @@ export const AppSpecSchema = z.object({
   implementationPlan: z.array(z.string()).default([]),
   /** Verifiable end-user feature requirements (route flows, seeding, UI actions). */
   featureChecklist: z.array(z.string()).optional(),
+  /** Follow-up suggestions (2-4 concise user-facing next feature prompts). */
+  suggestedNextSteps: z.array(z.string()).max(4).optional(),
   /** Follow-up plans only: routes / API routes this change removes (merged away, then dropped). */
   removedRoutes: z.array(z.string()).optional(),
 });
@@ -270,6 +272,8 @@ export interface ConversationTurn {
   answer?: string;
   /** Hash of the design preferences applied to `globals.css` as of this turn. */
   designHash?: string;
+  /** Clickable next-step follow-up prompts surfaced in the chat feed after a completed turn. */
+  suggestedNextSteps?: string[];
 }
 
 export interface UploadedAsset {

@@ -1,6 +1,6 @@
 "use client";
 
-import { memo, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { ArrowUp, Loader2, Square } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -16,6 +16,7 @@ export const FollowUpComposer = memo(function FollowUpComposer({
   isActiveBuild,
   iterating,
   defaultReviewPlan,
+  draftRequest,
   onSubmit,
   onCancel,
 }: {
@@ -24,12 +25,20 @@ export const FollowUpComposer = memo(function FollowUpComposer({
   iterating: boolean;
   /** The run's own setting; the toggle starts here for every turn. */
   defaultReviewPlan: boolean;
+  /** External draft populated from a clickable suggestion chip. */
+  draftRequest?: { id: number; prompt: string } | null;
   /** Resolves true when the request was accepted (the input is then cleared). */
   onSubmit: (prompt: string, requirePlanApproval: boolean) => Promise<boolean>;
   onCancel?: () => void;
 }) {
   const [prompt, setPrompt] = useState("");
   const [reviewOverride, setReviewOverride] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    if (!draftRequest) return;
+    setPrompt(draftRequest.prompt);
+    (document.getElementById("follow-up-prompt") as HTMLTextAreaElement | null)?.focus();
+  }, [draftRequest]);
   const reviewPlan = reviewOverride ?? defaultReviewPlan;
   const trimmed = prompt.trim();
   const tooShort = trimmed.length > 0 && trimmed.length < MIN_FOLLOW_UP_PROMPT_CHARS;

@@ -41,6 +41,8 @@ export interface ConversationTurnRecord {
   creditsUsed: number;
   /** Reply of an "ask" turn (no code was changed). */
   answer?: string;
+  /** Clickable follow-up prompt suggestions surfaced after the turn completes. */
+  suggestedNextSteps?: string[];
 }
 
 export interface GitCheckpointItem {

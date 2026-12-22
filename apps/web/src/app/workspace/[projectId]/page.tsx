@@ -100,6 +100,7 @@ export default function WorkspacePage() {
   const [submittingPlan, setSubmittingPlan] = useState(false);
   const [replanning, setReplanning] = useState(false);
   const [iterating, setIterating] = useState(false);
+  const [draftSuggestion, setDraftSuggestion] = useState<{ id: number; prompt: string } | null>(null);
   const [retrying, setRetrying] = useState(false);
   const [migrating, setMigrating] = useState(false);
 
@@ -649,6 +650,9 @@ export default function WorkspacePage() {
   const onClarifySubmit = useStableCallback((e: FormEvent) => void handleClarifySubmit(e));
   const onReplan = useStableCallback((e: FormEvent) => void handleReplan(e));
   const onCancel = useStableCallback(() => void handleCancelRun());
+  const onSelectSuggestion = useStableCallback((text: string) =>
+    setDraftSuggestion((prev) => ({ id: (prev?.id ?? 0) + 1, prompt: text })),
+  );
   const onMigrate = useStableCallback(() => void handleMigrate());
   const onOpenExport = useStableCallback(() => {
     setExportError(null);
@@ -751,6 +755,7 @@ export default function WorkspacePage() {
             actionError={actionError}
             retrying={retrying}
             onRetry={() => void handleRetryBuild()}
+            onSelectSuggestion={canFollowUp && !isActiveBuild ? onSelectSuggestion : undefined}
             hitlContent={
               <>
                 {currentPhase === "AWAITING_DB_SETUP" && (
@@ -819,6 +824,7 @@ export default function WorkspacePage() {
             isActiveBuild={isActiveBuild}
             iterating={iterating}
             defaultReviewPlan={Boolean(runState?.requirePlanApproval)}
+            draftRequest={draftSuggestion}
             onSubmit={submitFollowUp}
             onCancel={onCancel}
           />

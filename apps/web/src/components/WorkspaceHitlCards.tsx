@@ -107,6 +107,7 @@ export interface HitlAppSpec {
   envSpecs?: HitlEnvVarSpec[];
   packages: string[];
   implementationPlan: string[];
+  suggestedNextSteps?: string[];
 }
 
 export const DbSetupBannerCard = memo(function DbSetupBannerCard({

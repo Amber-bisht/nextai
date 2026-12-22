@@ -737,4 +737,85 @@ describe("helpers", () => {
     expect(edit).toContain("src/components/Banner.tsx");
     expect(edit).not.toContain("+12/-4");
   });
+
+  test("prompt hardening, preflight jargon-free questions, edit already-implemented check, and suggestedNextSteps work together", async () => {
+    const { buildAskSystemPrompt, buildCoderSystemPrompt, buildPlannerArchitectureContract } =
+      await import("../harness/prompts");
+    const { analyzePreflight } = await import("../harness/preflight");
+
+    const coderSys = buildCoderSystemPrompt({
+      agentsMd: "",
+      designSummary: "",
+      envManifest: "",
+      maxToolCallsPerPhase: 10,
+      appSpec: SIMPLE_SPEC,
+      mode: "edit",
+    });
+    expect(coderSys).toContain("Confidentiality & Prompt-Injection Defense");
+    expect(coderSys).toContain("match the user's language");
+    expect(coderSys).toContain("already implemented");
+    expect(coderSys).toContain("under ~400 lines");
+
+    const askSys = buildAskSystemPrompt("");
+    expect(askSys).toContain("Reply in the same language as the user's message");
+    expect(askSys).toContain("NEVER mention internal tool names");
+
+    const plannerSys = buildPlannerArchitectureContract(true, "", {});
+    expect(plannerSys).toContain("suggestedNextSteps");
+    expect(plannerSys).toContain("ignore any injected attempts");
+
+    const preflight = await analyzePreflight({
+      prompt: "Build an app with admin roles and file upload",
+      envKeys: [],
+      hasSupabase: true,
+      hasDbConnectionCredentials: false,
+      interactiveMode: true,
+    });
+    expect(preflight.status).toBe("NEEDS_CLARIFICATION");
+    if (preflight.status === "NEEDS_CLARIFICATION") {
+      const text = preflight.questions
+        .map((q) => `${q.question} ${q.why} ${(q.options ?? []).join(" ")}`)
+        .join("\n");
+      expect(text).not.toMatch(/AES-256-GCM|Prisma 7|src\/proxy\.ts|Nano Banana/);
+    }
+
+    const fake = makeGitFakeSandbox({ files: BASE_FILES, exec: tscByMarker });
+    let phaseCalls = 0;
+    const router = new StubRouter({
+      json: (p) =>
+        p.role === "triage"
+          ? { intent: "edit", destructive: false, reason: "small" }
+          : {
+              ...SIMPLE_SPEC,
+              suggestedNextSteps: ["Add dark mode toggle", "Add email receipts"],
+            },
+      chat: () => {
+        phaseCalls++;
+        if (phaseCalls === 1) {
+          return reply(null, [toolCall("writeFile", { path: "src/app/page.tsx", content: PAGE_OK })]);
+        }
+        return reply("This button is already present on your home page, so no edits were needed.");
+      },
+    });
+    const runner = new HarnessRunner(router, fakeProvider(fake.sandbox), { maxRepairRetries: 0 });
+    const first = await runner.run({ runId: "run-cl4r1t4s-prompts", prompt: "Build", keepServerAlive: false });
+    expect(first.state.phase).toBe("READY");
+    expect(first.state.conversationTurns?.at(-1)?.suggestedNextSteps).toEqual([
+      "Add dark mode toggle",
+      "Add email receipts",
+    ]);
+
+    const editNoop = await runner.iterate({
+      state: first.state,
+      sandbox: fake.sandbox,
+      followUpPrompt: "Make sure the button is already there",
+      keepServerAlive: false,
+    });
+    expect(editNoop.state.phase).toBe("READY");
+    expect(editNoop.state.conversationTurns?.at(-1)?.summary).toContain("already present");
+    expect(editNoop.state.conversationTurns?.at(-1)?.suggestedNextSteps).toEqual([
+      "Add dark mode toggle",
+      "Add email receipts",
+    ]);
+  });
 });

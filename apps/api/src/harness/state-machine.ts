@@ -1184,6 +1184,9 @@ export class HarnessRunner {
         status: "READY",
         creditsUsed: roundCredits((state.creditsUsed ?? 0) - creditsAtStart),
         designHash: designHash(state.design),
+        ...(appSpec.suggestedNextSteps && appSpec.suggestedNextSteps.length > 0
+          ? { suggestedNextSteps: appSpec.suggestedNextSteps.slice(0, 4) }
+          : {}),
       });
       state.confirmDestructive = undefined;
       emit("READY", `App verified and ready${state.previewUrl ? ` at ${state.previewUrl}` : ""}.`);
@@ -1636,6 +1639,11 @@ export class HarnessRunner {
       status: "READY",
       creditsUsed: roundCredits((state.creditsUsed ?? 0) - turn.creditsAtStart),
       designHash: params.designHash,
+      ...(params.mode !== "ask" &&
+      state.appSpec?.suggestedNextSteps &&
+      state.appSpec.suggestedNextSteps.length > 0
+        ? { suggestedNextSteps: state.appSpec.suggestedNextSteps.slice(0, 4) }
+        : {}),
     });
     this.endFollowUpTurn(state);
     tracker.emit(
@@ -1748,7 +1756,7 @@ export class HarnessRunner {
       maxLoopContextChars: this.config.maxLoopContextChars,
       deadlineMs: Math.min(Date.now() + this.config.phaseBudgetsMs.generateMs, turn.hardDeadlineMs),
       hardDeadlineMs: turn.hardDeadlineMs,
-      mutation: "require",
+      mutation: "nudge",
       signal: turn.signal,
       uiPolicy: resolvedUiPolicy,
       toolContext: editToolContext,
@@ -1783,6 +1791,20 @@ export class HarnessRunner {
       ],
     });
     for (const p of loop.changedPaths) changed.add(p);
+
+    if (!loop.mutatedFiles) {
+      if (!loop.finalMessage.trim()) {
+        throw new Error("Editor agent finished without applying any changes or explaining why.");
+      }
+      return this.finishFollowUpTurn(turn, {
+        mode: "edit",
+        summaryFallback: loop.finalMessage,
+        finalMessage: loop.finalMessage,
+        routes: spec.routes,
+        designHash: lastAppliedDesignHash(state.conversationTurns),
+        startServer: true,
+      });
+    }
 
     const checkpoint = await sandbox.gitCheckpoint("chk-edit");
     state.checkpoints.push(checkpoint);
