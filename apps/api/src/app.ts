@@ -62,6 +62,8 @@ export function createApp(): { app: Hono; resetRateLimits: () => void } {
           const resHeaders = new Headers(res.headers);
           resHeaders.delete("content-encoding");
           resHeaders.delete("content-length");
+          // Prevent Cloudflare from pinning ephemeral sandbox chunks for 1 year (`immutable`).
+          resHeaders.set("cache-control", "private, no-store");
           return new Response(res.body, { status: res.status, headers: resHeaders });
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
