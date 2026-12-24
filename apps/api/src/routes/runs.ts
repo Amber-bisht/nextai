@@ -2776,6 +2776,11 @@ runsRoute.post("/:id/wake", async (c) => {
       if (!entry.sandbox) {
         throw new Error("Sandbox failed to boot");
       }
+      await entry.sandbox.execArgv(["npx", "prisma", "generate"], { timeoutMs: 60_000 }).catch(() => {});
+      const buildRes = await entry.sandbox.execArgv(["npm", "run", "build"], { timeoutMs: 120_000 });
+      if (buildRes.exitCode !== 0) {
+        throw new Error(`Build failed while waking preview: ${(buildRes.stderr || buildRes.stdout).slice(0, 400)}`);
+      }
       if (!entry.server) {
         entry.server = await entry.sandbox.startServer();
       }
