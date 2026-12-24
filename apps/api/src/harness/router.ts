@@ -574,7 +574,16 @@ export class MultiModelRouter {
     };
 
     for (const target of ready) {
-      const result = await tryTarget(target);
+      let result = await tryTarget(target);
+      if (
+        !result &&
+        !streamDirty &&
+        errors.length > 0 &&
+        /malformed tool_calls JSON|empty gemini-cli output/i.test(errors[errors.length - 1]!)
+      ) {
+        await sleepAbortable(1_000, params.signal);
+        result = await tryTarget(target);
+      }
       if (result) return result;
     }
 

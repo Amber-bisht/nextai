@@ -4,6 +4,7 @@ import { cors } from "hono/cors";
 import { HTTPException } from "hono/http-exception";
 import { getPrisma, isDatabaseConfigured } from "./infra/db";
 import { logStructured } from "./infra/observability";
+import { adminFargateRoute } from "./routes/admin-fargate";
 import { authRoute } from "./routes/auth";
 import { projectsRoute } from "./routes/projects";
 import { createWriteRateLimiter } from "./routes/rate-limit";
@@ -100,6 +101,7 @@ export function createApp(): { app: Hono; resetRateLimits: () => void } {
   });
 
   app.route("/api/auth", authRoute);
+  app.route("/api/admin", adminFargateRoute);
   app.route("/api/supabase", supabaseRoute);
   app.route("/api/projects", projectsRoute);
   app.route("/api/runs", runsRoute);
