@@ -51,16 +51,22 @@ export function createApp(): { app: Hono; resetRateLimits: () => void } {
         headers.delete("host");
         headers.set("accept-encoding", "identity");
         const hasBody = c.req.method !== "GET" && c.req.method !== "HEAD";
-        const res = await fetch(upstreamUrl, {
-          method: c.req.method,
-          headers,
-          body: hasBody ? c.req.raw.body : undefined,
-          redirect: "manual",
-        });
-        const resHeaders = new Headers(res.headers);
-        resHeaders.delete("content-encoding");
-        resHeaders.delete("content-length");
-        return new Response(res.body, { status: res.status, headers: resHeaders });
+        try {
+          const res = await fetch(upstreamUrl, {
+            method: c.req.method,
+            headers,
+            body: hasBody ? c.req.raw.body : undefined,
+            redirect: "manual",
+            signal: AbortSignal.timeout(15_000),
+          });
+          const resHeaders = new Headers(res.headers);
+          resHeaders.delete("content-encoding");
+          resHeaders.delete("content-length");
+          return new Response(res.body, { status: res.status, headers: resHeaders });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return c.text(`Preview upstream unreachable (${target}): ${msg}`, 502);
+        }
       }
     }
     return next();

@@ -73,26 +73,20 @@ jobs:
         env:
           GHCR_ACTOR: ${{ github.actor }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          API_ENV_FILE: ${{ secrets.API_ENV_FILE }}
         with:
           host: ${{ secrets.VPS_HOST }}
           username: ${{ secrets.VPS_USER }}
           password: ${{ secrets.VPS_PASSWORD }}
           port: ${{ secrets.VPS_PORT || 22 }}
-          envs: GHCR_ACTOR,GHCR_TOKEN,API_ENV_FILE
+          envs: GHCR_ACTOR,GHCR_TOKEN
           script_stop: true
           script: |
             set -e
             mkdir -p /opt/nextai
             cd /opt/nextai
 
-            if [ -n "$API_ENV_FILE" ]; then
-              umask 077
-              printf '%s\n' "$API_ENV_FILE" > .env.tmp
-              mv .env.tmp .env
-              chmod 600 .env
-            elif [ ! -f .env ]; then
-              echo "ERROR: Neither GitHub secret API_ENV_FILE nor /opt/nextai/.env exists."
+            if [ ! -f .env ]; then
+              echo "ERROR: /opt/nextai/.env is missing on the VPS."
               exit 1
             fi
 
