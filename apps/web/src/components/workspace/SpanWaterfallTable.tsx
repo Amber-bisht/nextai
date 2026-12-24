@@ -424,11 +424,11 @@ const SpanRowGroup = memo(function SpanRowGroup({
 
         {/* Model / Provider */}
         <td className="px-2.5 py-1.5 font-mono text-[11px] text-[#9CDCFE] truncate max-w-[160px]">
-          {span.provider && span.model
-            ? span.model === "auto" || span.model === "default"
+          {span.model
+            ? span.model.replace(/^gemini-cli\//i, "")
+            : span.provider && span.provider !== "gemini-cli"
               ? span.provider
-              : `${span.provider}/${span.model}`
-            : span.model || span.provider || "—"}
+              : "—"}
         </td>
 
         {/* True Gantt Waterfall Track */}

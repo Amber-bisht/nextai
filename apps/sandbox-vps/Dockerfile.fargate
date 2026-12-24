@@ -2,7 +2,7 @@
 # Build from the repository root (`next-amber/`):
 #   docker buildx build --platform linux/amd64 -f apps/sandbox-vps/Dockerfile.fargate -t nextai-sandbox:latest .
 
-FROM mcr.microsoft.com/playwright:v1.52.0-noble
+FROM mcr.microsoft.com/playwright:v1.66.1-noble
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 \
