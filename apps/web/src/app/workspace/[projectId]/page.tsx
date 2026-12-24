@@ -109,6 +109,7 @@ export default function WorkspacePage() {
   const [exportRepoName, setExportRepoName] = useState("");
   const [publishing, setPublishing] = useState(false);
   const [exportingEnv, setExportingEnv] = useState(false);
+  const [wakingPreview, setWakingPreview] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
   const [rollbackCandidate, setRollbackCandidate] = useState<GitCheckpointItem | null>(null);
   const [rollingBack, setRollingBack] = useState(false);
@@ -690,6 +691,28 @@ export default function WorkspacePage() {
       setExportingEnv(false);
     }
   });
+  const handleWakePreview = useStableCallback(async () => {
+    if (!runId || wakingPreview) return;
+    setActionError(null);
+    setWakingPreview(true);
+    try {
+      const res = await apiFetch<{ ok?: boolean; previewUrl?: string }>(
+        `/api/runs/${encodeURIComponent(runId)}/wake`,
+        { method: "POST", fallbackError: "Could not wake live preview." },
+      );
+      if (!res.ok) {
+        setActionError(res.error ?? "Could not wake live preview.");
+        return;
+      }
+      if (res.data?.previewUrl) {
+        setPreviewUrl(res.data.previewUrl);
+      }
+      setPreviewReloadKey((k) => k + 1);
+      void syncNow();
+    } finally {
+      setWakingPreview(false);
+    }
+  });
   const onPushUpdate = useStableCallback(() => void publish(false));
   const onPublishFromDialog = useStableCallback(() => void publish(true));
   const onCloseExport = useStableCallback(() => setShowExportModal(false));
@@ -902,6 +925,8 @@ export default function WorkspacePage() {
               isWaitingHuman={isWaitingHuman}
               sandboxState={runState?.sandboxState}
               hasSnapshot={Boolean(runState?.snapshot)}
+              wakingPreview={wakingPreview}
+              onWakePreview={handleWakePreview}
             />
           </div>
 

@@ -168,6 +168,8 @@ export const PreviewPanel = memo(function PreviewPanel({
   isWaitingHuman,
   sandboxState,
   hasSnapshot,
+  wakingPreview,
+  onWakePreview,
 }: {
   previewUrl: string | null;
   /** Bumped to force the iframe to reload (e.g. after a rollback rebuilt the same URL). */
@@ -176,6 +178,8 @@ export const PreviewPanel = memo(function PreviewPanel({
   isWaitingHuman: boolean;
   sandboxState?: string;
   hasSnapshot: boolean;
+  wakingPreview?: boolean;
+  onWakePreview?: () => void;
 }) {
   const sandboxAttr = useMemo(
     () => (previewUrl ? previewSandboxAttr(previewUrl) : ""),
@@ -240,9 +244,20 @@ export const PreviewPanel = memo(function PreviewPanel({
           </p>
           <p className="text-xs text-muted-foreground max-w-md leading-relaxed">
             {destroyedWithSnapshot
-              ? "Browse files in Generated Code, export code, or send a follow-up request to wake your live preview."
+              ? "Browse files in Generated Code, export code, or wake your live preview (runs up to 15 min of inactivity)."
               : "Complete the setup step in the assistant panel and your full-stack app build will start automatically."}
           </p>
+          {destroyedWithSnapshot && onWakePreview && (
+            <Button
+              size="sm"
+              onClick={onWakePreview}
+              disabled={wakingPreview}
+              className="mt-2"
+            >
+              {wakingPreview && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              {wakingPreview ? "Waking Preview..." : "Wake Preview (15 min)"}
+            </Button>
+          )}
         </div>
       )}
     </div>

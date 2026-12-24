@@ -2753,6 +2753,41 @@ runsRoute.get("/:id/env-export", async (c) => {
   });
 });
 
+runsRoute.post("/:id/wake", async (c) => {
+  const session = await getSession(c);
+  if (!session.googleUser) {
+    return c.json({ error: "Unauthorized" }, 401);
+  }
+  const id = c.req.param("id");
+  const entry = await getOrLoadRun(id, session.googleUser.email);
+  if (!entry) {
+    return c.json({ error: "Run not found" }, 404);
+  }
+  if (entry.transitionBusy) {
+    return c.json({ error: "Run transition already in progress" }, 409);
+  }
+
+  entry.transitionBusy = true;
+  try {
+    const supabaseToken = await resolveRunSupabaseToken(c, id, session.googleUser.email);
+    await ensureLiveSandbox(entry, { supabaseToken });
+    if (!entry.sandbox) {
+      return c.json({ error: "Sandbox failed to boot" }, 503);
+    }
+    if (!entry.server) {
+      entry.server = await entry.sandbox.startServer();
+    }
+    entry.state.previewUrl = entry.server.previewUrl;
+    entry.state.sandboxState = "RUNNING";
+    await savePersistedRunState(entry.state);
+    return c.json({ ok: true, previewUrl: entry.state.previewUrl });
+  } catch (err) {
+    return sandboxErrorResponse(c, err);
+  } finally {
+    entry.transitionBusy = false;
+  }
+});
+
 runsRoute.get("/:id/files", async (c) => {
   const session = await getSession(c);
   if (!session.googleUser) {
