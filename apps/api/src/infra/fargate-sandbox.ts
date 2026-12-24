@@ -104,6 +104,7 @@ export class FargateSandboxProvider implements SandboxProvider {
   private readonly fetchFn: typeof fetch;
   private readonly sleepFn: (ms: number) => Promise<void>;
   private readonly tasksByArn = new Map<string, ActiveFargateTask>();
+  private static readonly tasksByRunId = new Map<string, ActiveFargateTask>();
 
   constructor(opts?: {
     config?: Partial<FargateSandboxConfig>;
@@ -249,6 +250,10 @@ export class FargateSandboxProvider implements SandboxProvider {
   }
 
   private async stopTask(taskArn: string): Promise<void> {
+    const existing = this.tasksByArn.get(taskArn);
+    if (existing) {
+      FargateSandboxProvider.tasksByRunId.delete(existing.runId);
+    }
     this.tasksByArn.delete(taskArn);
     await this.ecs
       .send(
@@ -282,6 +287,7 @@ export class FargateSandboxProvider implements SandboxProvider {
         : `http://${publicIp}:${this.cfg.appPort}`;
       const record: ActiveFargateTask = { runId, taskArn, publicIp, token, previewUrl };
       this.tasksByArn.set(taskArn, record);
+      FargateSandboxProvider.tasksByRunId.set(runId, record);
       const instance = this.buildInstance(record);
       const clean = sanitizeEnvVars(envVars);
       if (Object.keys(clean).length > 0) {
@@ -312,5 +318,12 @@ export class FargateSandboxProvider implements SandboxProvider {
     } catch {
       return false;
     }
+  }
+
+  static getPreviewTarget(runId: string): string | null {
+    const task = FargateSandboxProvider.tasksByRunId.get(runId);
+    if (!task) return null;
+    const appPort = Number(process.env.APP_PORT ?? 3000);
+    return `http://${task.publicIp}:${appPort}`;
   }
 }

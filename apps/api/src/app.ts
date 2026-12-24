@@ -3,6 +3,7 @@ import { bodyLimit } from "hono/body-limit";
 import { cors } from "hono/cors";
 import { HTTPException } from "hono/http-exception";
 import { getPrisma, isDatabaseConfigured } from "./infra/db";
+import { FargateSandboxProvider } from "./infra/fargate-sandbox";
 import { logStructured } from "./infra/observability";
 import { adminFargateRoute } from "./routes/admin-fargate";
 import { authRoute } from "./routes/auth";
@@ -32,6 +33,34 @@ function isPreDestroyBackupPath(path: string): boolean {
  */
 export function createApp(): { app: Hono; resetRateLimits: () => void } {
   const app = new Hono();
+
+  // Fargate preview proxy: routes `<runId>.<FARGATE_PREVIEW_DOMAIN>` to the active task's :3000.
+  app.use("*", async (c, next) => {
+    const previewDomain = process.env.FARGATE_PREVIEW_DOMAIN?.trim().toLowerCase();
+    const rawHost = (c.req.header("host") ?? "").split(":")[0]!.toLowerCase();
+    if (previewDomain && rawHost.endsWith(`.${previewDomain}`)) {
+      const sub = rawHost.slice(0, -(previewDomain.length + 1));
+      if (/^run-[a-z0-9-]{8,64}$/i.test(sub)) {
+        const target = FargateSandboxProvider.getPreviewTarget(sub);
+        if (!target) {
+          return c.text("Preview not found or sandbox stopped. Send a follow-up or retry to wake it.", 404);
+        }
+        const url = new URL(c.req.url);
+        const upstreamUrl = `${target}${url.pathname}${url.search}`;
+        const headers = new Headers(c.req.raw.headers);
+        headers.delete("host");
+        const hasBody = c.req.method !== "GET" && c.req.method !== "HEAD";
+        const res = await fetch(upstreamUrl, {
+          method: c.req.method,
+          headers,
+          body: hasBody ? c.req.raw.body : undefined,
+          redirect: "manual",
+        });
+        return new Response(res.body, { status: res.status, headers: res.headers });
+      }
+    }
+    return next();
+  });
   const webOrigin = process.env.WEB_ORIGIN ?? "http://localhost:3000";
 
   app.use(
