@@ -49,6 +49,7 @@ export function createApp(): { app: Hono; resetRateLimits: () => void } {
         const upstreamUrl = `${target}${url.pathname}${url.search}`;
         const headers = new Headers(c.req.raw.headers);
         headers.delete("host");
+        headers.set("accept-encoding", "identity");
         const hasBody = c.req.method !== "GET" && c.req.method !== "HEAD";
         const res = await fetch(upstreamUrl, {
           method: c.req.method,
@@ -56,7 +57,10 @@ export function createApp(): { app: Hono; resetRateLimits: () => void } {
           body: hasBody ? c.req.raw.body : undefined,
           redirect: "manual",
         });
-        return new Response(res.body, { status: res.status, headers: res.headers });
+        const resHeaders = new Headers(res.headers);
+        resHeaders.delete("content-encoding");
+        resHeaders.delete("content-length");
+        return new Response(res.body, { status: res.status, headers: resHeaders });
       }
     }
     return next();
