@@ -3,6 +3,7 @@ import { DescribeNetworkInterfacesCommand, EC2Client } from "@aws-sdk/client-ec2
 import {
   DescribeTasksCommand,
   ECSClient,
+  ListTasksCommand,
   RunTaskCommand,
   StopTaskCommand,
   type Task,
@@ -320,10 +321,45 @@ export class FargateSandboxProvider implements SandboxProvider {
     }
   }
 
-  static getPreviewTarget(runId: string): string | null {
-    const task = FargateSandboxProvider.tasksByRunId.get(runId);
-    if (!task) return null;
+  static async getPreviewTarget(runId: string): Promise<string | null> {
     const appPort = Number(process.env.APP_PORT ?? 3000);
-    return `http://${task.publicIp}:${appPort}`;
+    const cached = FargateSandboxProvider.tasksByRunId.get(runId);
+    if (cached) {
+      return `http://${cached.publicIp}:${appPort}`;
+    }
+
+    // Fallback after API restart/deploy: discover running task from ECS by RUN_ID env override.
+    try {
+      const cfg = readConfigFromEnv();
+      const ecs = new ECSClient({ region: cfg.region });
+      const list = await ecs.send(new ListTasksCommand({ cluster: cfg.cluster, desiredStatus: "RUNNING" }));
+      const arns = list.taskArns ?? [];
+      if (arns.length === 0) return null;
+
+      const desc = await ecs.send(new DescribeTasksCommand({ cluster: cfg.cluster, tasks: arns }));
+      for (const task of desc.tasks ?? []) {
+        const envList = task.overrides?.containerOverrides?.[0]?.environment ?? [];
+        const taskRunId = envList.find((e) => e.name === "RUN_ID")?.value;
+        if (taskRunId !== runId || !task.taskArn) continue;
+        const eniId = extractEniId(task);
+        if (!eniId) continue;
+        const ec2 = new EC2Client({ region: cfg.region });
+        const eniRes = await ec2.send(new DescribeNetworkInterfacesCommand({ NetworkInterfaceIds: [eniId] }));
+        const publicIp = eniRes.NetworkInterfaces?.[0]?.Association?.PublicIp;
+        if (!publicIp) continue;
+        const previewUrl = cfg.previewDomain ? `https://${runId}.${cfg.previewDomain}` : `http://${publicIp}:${appPort}`;
+        FargateSandboxProvider.tasksByRunId.set(runId, {
+          runId,
+          taskArn: task.taskArn,
+          publicIp,
+          token: "",
+          previewUrl,
+        });
+        return `http://${publicIp}:${appPort}`;
+      }
+    } catch {
+      return null;
+    }
+    return null;
   }
 }

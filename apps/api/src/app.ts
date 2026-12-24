@@ -41,7 +41,7 @@ export function createApp(): { app: Hono; resetRateLimits: () => void } {
     if (previewDomain && rawHost.endsWith(`.${previewDomain}`)) {
       const sub = rawHost.slice(0, -(previewDomain.length + 1));
       if (/^run-[a-z0-9-]{8,64}$/i.test(sub)) {
-        const target = FargateSandboxProvider.getPreviewTarget(sub);
+        const target = await FargateSandboxProvider.getPreviewTarget(sub);
         if (!target) {
           return c.text("Preview not found or sandbox stopped. Send a follow-up or retry to wake it.", 404);
         }
