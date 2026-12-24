@@ -446,7 +446,7 @@ export class MultiModelRouter {
 
     if (available.length === 0) {
       throw new Error(
-        `Gemini CLI (agy) is not available or disabled for role "${params.role}". Install Antigravity CLI (agy) and ensure USE_GEMINI_CLI is not set to "0".`,
+        `AI model runtime is not available or disabled for role "${params.role}".`,
       );
     }
 
@@ -469,7 +469,7 @@ export class MultiModelRouter {
     const cooling: Array<{ target: ModelTarget; waitMs: number }> = [];
     for (const target of available) {
       if (this.health.isDropped(target)) {
-        errors.push(`${target.provider}/${target.model}: skipped (unavailable earlier)`);
+        errors.push(`next-ai/${target.model}: skipped (unavailable earlier)`);
         continue;
       }
       const waitMs = this.health.cooldownRemaining(target);
@@ -509,7 +509,7 @@ export class MultiModelRouter {
         deadlineMs,
         onToken,
       });
-      const label = `${target.provider}/${target.model}`;
+      const label = `next-ai/${target.model}`;
 
       if (outcome.ok) {
         const { parsed } = outcome;
@@ -593,7 +593,7 @@ export class MultiModelRouter {
       const pastDeadline = deadlineMs !== undefined && Date.now() + waitMs >= deadlineMs;
       if (waitMs > maxWait || pastDeadline) {
         errors.push(
-          `${item.target.provider}/${item.target.model}: skipped (cooling down for ${Math.ceil(waitMs / 1000)}s)`,
+          `next-ai/${item.target.model}: skipped (cooling down for ${Math.ceil(waitMs / 1000)}s)`,
         );
         continue;
       }
@@ -602,7 +602,7 @@ export class MultiModelRouter {
       if (result) return result;
     }
 
-    return fail("Gemini CLI failed");
+    return fail("AI model request failed");
   }
 
   private async runCliAttempt(
