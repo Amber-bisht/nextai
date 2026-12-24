@@ -1,29 +1,43 @@
 # nextai
 
-**Harness-Based Self-Healing Full-Stack Next.js Builder** with **BYOA (Bring Your Own Account)** GitHub + Supabase OAuth and 1-Click Vercel Deployment.
+**Harness-Based Self-Healing Full-Stack App Builder** with **BYOA (Bring Your Own Account)** GitHub + Supabase OAuth, ephemeral **AWS ECS Fargate** sandboxes, live previews, and 1-click export.
+
+- **Web Studio:** `https://nextai.amberbisht.me` (Vercel)
+- **API & Preview Proxy:** `https://api-nextai.amberbisht.me` & `https://<runId>.amberbisht.me` (VPS + Nginx + Docker/GHCR)
+
+---
 
 ## Architecture
 
-- **Web Studio (`apps/web`):** Next.js 16 App Router + React 19 + Tailwind v4 UI (Vercel Hobby).
-- **Harness Backend (`apps/api`):** Dockerized **Bun + Hono** server running a deterministic bounded state machine (`PLAN -> BOOT_SANDBOX -> GENERATE_CODE -> GATE_CHECK -> REPAIR -> READY`).
-- **Multi-Model Router:** Unified OpenAI-compatible client routing across **OpenRouter**, **NVIDIA NIM**, and **Groq** (`triage` log compaction).
-- **Guardrails & Two-Gate Verification:**
-  - **Gate 0.5 (<50ms):** Path-traversal guard, pinned framework protection, anti-legacy scanner (`pages/`, `next/router`, `@supabase/auth-helpers-nextjs`), and client-secret leak scanner.
-  - **Gate 1 (Static):** `prisma validate`/`generate` (skipped when the schema is unchanged), `tsc --noEmit`, then `next build` with `NEXTAI_SKIP_BUILD_TYPECHECK=1` so the build does not type-check a second time (a plain `npm run build` of a generated app, e.g. on Vercel, still type-checks).
-  - **Gate 2 (Runtime):** Live server `/api/health`, route HTML, and `/_next/static/**` chunk verification (`scripts-dead` detection).
-- **App template (`templates/nextjs-supabase-base`):** every generated app starts from this Next.js 16 + Prisma 7 + Supabase SSR template; its `AGENTS.md` is injected into every model prompt.
-- **Firecracker VPS agent (`apps/sandbox-vps`):** optional remote sandbox provider (microVMs + one Playwright runner).
-- **Git Checkpoints & Rollback:** Auto-commits per phase and rolls back (`git reset --hard && git clean -fd`) if a repair attempt increases error count.
+- **Web Studio (`apps/web`):** Next.js 16 App Router + React 19 + Tailwind v4 UI deployed on Vercel.
+- **Harness Backend (`apps/api`):** Dockerized **Bun + Hono** API running a bounded state machine:
+  `PREFLIGHT -> PLAN -> (HITL Approvals) -> PROVISION_DB -> BOOT_SANDBOX -> GENERATE_CODE -> GATE_CHECK -> REPAIR -> READY`
+- **Ephemeral Sandboxes (`SANDBOX_PROVIDER`):**
+  - **`fargate` (Production, near-$0 idle):** Launches isolated **AWS ECS Fargate Spot** tasks (`2 vCPU / 4 GB`, fallback to `FARGATE`) with a 15-minute inactivity watchdog, per-run bearer auth, automatic snapshot restore & missing-dependency sync, and manual **Wake Preview (15 min)** support.
+  - **`firecracker` (Optional VPS mode):** Remote KVM microVMs via `apps/sandbox-vps`.
+  - **`local` (Dev mode):** Runs locally on the dev machine (refused under `NODE_ENV=production` unless opted in).
+- **Guardrails & Multi-Gate Verification:**
+  - **Gate 0.5 (Static Guard):** Path-traversal protection, pinned framework protection, anti-legacy checks (`pages/`, `next/router`, deprecated auth helpers), UI policy rules, and client-secret leak scanning.
+  - **Gate 1 (Build):** `prisma validate`/`generate` (skipped when schema is unchanged), `tsc --noEmit`, then `next build` with `NEXTAI_SKIP_BUILD_TYPECHECK=1`.
+  - **Gate 2 (Runtime & Responsive Playwright QA):** Runs headless Chromium inside the sandbox on **desktop (`1280×800`)** and **mobile (`390×844`)** viewports with animations frozen — checking HTTP status, console/hydration errors, blank pages, broken images (`naturalWidth === 0` or image HTTP `>= 400`), horizontal overflow with culprit selector, overlapping interactive controls, and optional full-page PNG screenshots.
+- **Developer & Admin Features:**
+  - Live SSE token streaming, Trace Span Waterfall (`PHASE`, `LLM_CALL`, `TOOL_CALL`, `SANDBOX`), latency/TTFT & credit metering.
+  - Git checkpoints, unified diffs, and safe rollback.
+  - 1-click **Export `.env`** (owner-scoped `GET /api/runs/:id/env-export`, stripping platform-only OAuth provisioning keys and raw DB password).
+  - Admin-only **`/ec2`** console (`GET /api/admin/fargate-tasks`, stop single task, emergency stop-all).
+- **App Template (`templates/nextjs-supabase-base`):** Every generated app starts from this template with pre-baked `node_modules` inside the Fargate image.
+
+---
 
 ## Quickstart (Local Dev)
 
 ```bash
 # 1. Install dependencies
-cd apps/api && bun install
-cd ../web && npm install
+bun install
+cd apps/web && npm install
 cd ../../templates/nextjs-supabase-base && npm ci --include=dev
 
-# 2. Configure API keys
+# 2. Configure environment
 cp apps/api/.env.example apps/api/.env
 cp apps/web/.env.example apps/web/.env.local
 
@@ -32,51 +46,66 @@ npm run dev:api   # http://localhost:4000
 npm run dev:web   # http://localhost:3000
 ```
 
-## Configuration
+---
 
-All API variables live in `apps/api/.env.example` (copy to `apps/api/.env`). Variables added by the hardening pass:
+## Key Configuration
 
+### API (`apps/api/.env`)
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
-| `ADMIN_EMAILS` | empty | Comma-separated, case-insensitive. Admins see every run in the Session Inspector; everyone else only sees their own runs. |
-| `DAILY_CREDIT_CAP` | `300` | Per-user daily credit cap, checked before runs and model calls. `0` or less disables it. |
-| `RATE_LIMIT_WRITES_PER_MIN` | `30` | Per-user limit for write routes (create, iterate, replan, ...). Over the limit the API answers 429 `RATE_LIMITED`. |
-| `MAX_REQUEST_BODY_BYTES` | `20971520` (20 MiB) | Request body size limit for the API. Over it the API answers 413. |
-| `ALLOW_LOCAL_SANDBOX_IN_PRODUCTION` | unset | The local sandbox runs model-written code on the API host; with `NODE_ENV=production` the API refuses to start with it unless this is `1`. |
-| `ALLOW_INSECURE_DEV_SECRET` | unset | `SESSION_SECRET` is always required and known placeholders are rejected. Set to `1` for local development only to use a fixed dev secret (also implied by `NODE_ENV=test`). |
-| `GITHUB_OAUTH_SCOPES` | `repo read:user` | Scopes requested by the GitHub OAuth app. See "Operating notes". |
-| `MODEL_<ROLE>_CHAIN` | built-in chain | Comma-separated `provider:model` list that replaces the whole chain for a role (`PLANNER`, `CODER`, `TRIAGE`, `FIXER`). `MODEL_<ROLE>` still works and accepts a model id or `provider:model`. |
-| `ROUTER_DISABLE_FREE_TIER` | unset | `1` drops every `:free` model target from all chains. |
+| `WEB_ORIGIN` | `http://localhost:3000` | Allowed Studio frontend origin (CORS + OAuth redirect). |
+| `API_ORIGIN` | `http://localhost:4000` | Public API origin (OAuth callback base URL). |
+| `SESSION_SECRET` | _required_ | Strong secret (`openssl rand -hex 32`) encrypting sessions & run secrets. |
+| `DATABASE_URL` / `DIRECT_URL` | _required_ | PostgreSQL URL (use IPv4 Supabase Session Pooler in Docker/cloud). |
+| `ADMIN_EMAILS` | empty | Comma-separated emails allowed to access `/ec2` and Session Inspector. |
+| `DAILY_CREDIT_CAP` | `300` | Per-user daily credit cap (`0` disables it). |
+| `RATE_LIMIT_WRITES_PER_MIN` | `30` | Per-user write rate limit. |
+| `SANDBOX_PROVIDER` | `local` | `local`, `firecracker`, or `fargate`. |
+| `AWS_REGION` | `ap-southeast-2` | AWS region for ECS Fargate tasks. |
+| `ECS_CLUSTER` | `nextai-sandbox-cluster` | ECS cluster name. |
+| `ECS_TASK_DEFINITION` | `nextai-sandbox` | ECS task definition family. |
+| `ECS_SUBNET_IDS` | — | Comma-separated public subnet IDs (`assignPublicIp: ENABLED`, no NAT needed). |
+| `ECS_SECURITY_GROUP_ID` | — | Security Group allowing ports `9090` and `3000` from the API server IP. |
+| `ECS_CAPACITY_PROVIDER` | `FARGATE_SPOT` | `FARGATE_SPOT` (with `FARGATE` fallback) or `FARGATE`. |
+| `FARGATE_PREVIEW_DOMAIN` | — | Wildcard preview base domain (e.g. `amberbisht.me` for `<runId>.amberbisht.me`). |
 
-Web Studio (`apps/web/.env.example`): `NEXT_PUBLIC_API_URL`; optionally `API_PROXY_TARGET` at build time to proxy `/api/*` through the web origin (same-origin cookies).
+### Web Studio (`apps/web`)
+Set in Vercel environment variables:
+- `NEXT_PUBLIC_API_URL=https://api-nextai.amberbisht.me`
+- *(Optional)* `API_PROXY_TARGET=https://api-nextai.amberbisht.me` at build time for same-origin `/api/*` cookies.
 
-## Operating notes
+---
 
-- **One API replica.** Run state, sandbox handles and busy flags live in the API process. Redis (`REDIS_URL`) only fans out the event and token stream; it does not make the API safe to scale horizontally. Run exactly one API replica. On restart, only runs whose heartbeat is stale are marked failed.
-- **The local sandbox is for development.** `SANDBOX_PROVIDER=local` runs generated code (`next build`, `next start`) on the API host as the API user. It is refused when `NODE_ENV=production` (see `ALLOW_LOCAL_SANDBOX_IN_PRODUCTION`). Use the Firecracker provider in production.
-- **Firecracker VPS.** The VPS agent must be reached over TLS only (the API sends env values and the shared secret to it), either with the agent's own certificate settings or behind the reverse-proxy example, and the host must apply the firewall rules from `apps/sandbox-vps` (no VM-to-VM or VM-to-host traffic, egress only on DNS, HTTP(S) and Postgres ports). See `apps/sandbox-vps/README.md` and `apps/sandbox-vps/scripts/setup-vps.sh`.
-- **GitHub access.** The OAuth app asks for the `repo` scope by default, which grants read/write on every repository of the user, private ones included. Narrow it with `GITHUB_OAUTH_SCOPES` (e.g. `public_repo`) if users only publish public repos. The least-privilege option is a GitHub App installed on selected repositories; that needs to be created and configured by the owner and is not part of this code base. Idle auto-push only pushes to a repo the user already published and never creates one.
-- **Model providers and data.** The router rotates several keys per provider and can send user prompts and generated code to free-tier (`:free`) endpoints. Check each provider's terms (key rotation across free accounts) and data policy (free tiers may log or train on inputs) before running this for other people. Set `ROUTER_DISABLE_FREE_TIER=1` to keep user code off free-tier endpoints.
-- **Generated apps and TLS.** The template's `src/lib/prisma.ts` connects with TLS to every non-local database host (encrypted, `sslmode=require` semantics without CA verification); the file comment explains how to switch to full verification with the Supabase CA.
+## Production Deployment & CI/CD
 
-## CI
+1. **Web (`apps/web`):** Deployed automatically via **Vercel** (Root Directory: `apps/web`).
+2. **Sandbox Image (`.github/workflows/build-sandbox-image.yml`):** Builds `apps/sandbox-vps/Dockerfile.fargate` (`linux/amd64`) on GitHub Actions and pushes to `ghcr.io/amber-bisht/next-amber/nextai-sandbox:latest`. Keep the GHCR package public so ECS pulls without registry secrets.
+3. **API (`.github/workflows/deploy-api.yml`):** Builds `apps/api/Dockerfile` (`oven/bun:1.3-slim`) on GitHub Actions, pushes to `ghcr.io/amber-bisht/next-amber/nextai-api:latest`, uploads `docker-compose.prod.yml` to `/opt/nextai` on the VPS, restarts the container on `127.0.0.1:4010:4000`, and verifies `/health`.
+   - Required GitHub Secrets: `VPS_HOST`, `VPS_USER`, `VPS_PASSWORD` (optional `VPS_PORT`).
+   - Environment file `/opt/nextai/.env` is managed directly on the VPS (not overwritten by CI).
+4. **Cloudflare Preview Cache Bypass:** Add a Cache Rule matching `(starts_with(http.host, "run-"))` with **Bypass cache** so ephemeral preview chunks are never pinned across rebuilds (other subdomains stay cached).
 
-`.github/workflows/ci.yml` installs the workspaces, type-checks `apps/api`, `apps/sandbox-vps` and `apps/web` (`npm run typecheck` from the root does the same locally), and runs `bun test apps/api/src/__tests__`. The test job installs the template with dev dependencies because the suite boots local sandboxes and runs real `next build`s.
+---
 
-## Verification & Benchmarks
+## Operating Notes
+
+- **One API replica:** Run state, busy flags, and active handles live in memory (persisted to Postgres for restarts and preview discovery). Run exactly one API replica.
+- **No ALB / No NAT Gateway:** Fargate tasks run in public subnets with `assignPublicIp: ENABLED` and a Security Group locked strictly to the API server IP. Preview requests to `<runId>.<FARGATE_PREVIEW_DOMAIN>` are reverse-proxied through `apps/api` with `Cache-Control: private, no-store` and safe `content-encoding` handling.
+- **Snapshot Rehydration:** On follow-up edits or **Wake Preview**, `ensureLiveSandbox` restores snapshot files, merges Supabase + encrypted user env, installs any missing `package.json` dependencies into `node_modules`, builds, and starts `:3000`.
+- **GitHub Access:** Default OAuth scope is `repo read:user`; narrow via `GITHUB_OAUTH_SCOPES` if needed.
+
+---
+
+## Local Verification
 
 ```bash
-# Milestone 1: Sandbox + Guardrails + Two-Gate Verifier smoke test
+# Typecheck all packages
+npm run typecheck
+
+# Run API test suite
+bun test apps/api/src/__tests__
+
+# Smoke tests / evals
 bun --cwd apps/api src/scripts/test-m1.ts
-
-# Milestone 2: Self-healing state machine test (mocked LLM, $0)
 bun --cwd apps/api src/scripts/test-m2.ts
-
-# Run 15-prompt benchmark (Single-Shot vs Self-Healing Harness)
-bun --cwd apps/api src/evals/run-evals.ts
 ```
-
-| Mode | Pass Rate | Avg Time to Live URL | Avg Tokens |
-| :--- | :--- | :--- | :--- |
-| Single-Shot (`maxRepairRetries = 0`) | _Run `run-evals.ts`_ | — | — |
-| Self-Healing Harness (`maxRepairRetries = 4`) | _Run `run-evals.ts`_ | — | — |
