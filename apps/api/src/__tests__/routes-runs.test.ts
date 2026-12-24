@@ -626,3 +626,100 @@ describe("/env-export", () => {
     expect(body).not.toContain("raw-db-password");
   });
 });
+
+describe("/wake", () => {
+  test("installs missing snapshot deps, skips duplicate prisma generate, and emits READY over SSE", async () => {
+    const { app } = createApp();
+    const cookie = await loginCookie(OWNER);
+    const entry = await seedRun({ phase: "READY" });
+    const src = new FakeSandbox("sb-wake-src", "/fake/src", {
+      "package.json": JSON.stringify({
+        name: "app",
+        scripts: { build: "prisma generate && next build" },
+        dependencies: { stripe: "^23.4.0" },
+      }),
+    });
+    await captureSandboxSnapshot(entry.state.id, src);
+
+    const execEnvs: Array<{ argv: string[]; env?: Record<string, string> }> = [];
+    const origBoot = provider.boot.bind(provider);
+    provider.boot = async (runId, envVars) => {
+      const sb = (await origBoot(runId, envVars)) as FakeSandbox;
+      sb.execArgv = (async (argv: string[], opts?: { env?: Record<string, string> }) => {
+        sb.execCalls.push(argv);
+        execEnvs.push({ argv, env: opts?.env });
+        if (argv[0] === "node" && argv[1] === "-e") {
+          return { exitCode: 1, stdout: "stripe\n", stderr: "", durationMs: 1, timedOut: false };
+        }
+        return { exitCode: 0, stdout: "", stderr: "", durationMs: 1, timedOut: false };
+      }) as FakeSandbox["execArgv"];
+      return sb;
+    };
+
+    try {
+      const res = await app.request(`/api/runs/${entry.state.id}/wake`, {
+        method: "POST",
+        headers: { cookie },
+      });
+      expect(res.status).toBe(202);
+      await waitFor(() => !entry.transitionBusy && entry.state.phase === "READY" && Boolean(entry.state.previewUrl));
+      expect(entry.state.sandboxState).toBe("RUNNING");
+      expect(execEnvs.some((e) => e.argv[0] === "npm" && e.argv[1] === "install" && e.argv.includes("--include=dev"))).toBe(true);
+      expect(execEnvs.some((e) => e.argv[0] === "npx" && e.argv[1] === "prisma")).toBe(false);
+      const buildCall = execEnvs.find((e) => e.argv[0] === "npm" && e.argv[1] === "run" && e.argv[2] === "build");
+      expect(buildCall?.env?.NEXTAI_SKIP_BUILD_TYPECHECK).toBe("1");
+    } finally {
+      provider.boot = origBoot;
+    }
+  });
+
+  test("destroys sandbox on build failure and reports error tail instead of Prisma banner head", async () => {
+    const { app } = createApp();
+    const cookie = await loginCookie(OWNER);
+    const entry = await seedRun({ phase: "READY" });
+    const src = new FakeSandbox("sb-wake-fail-src", "/fake/fail", {
+      "package.json": JSON.stringify({
+        name: "app",
+        scripts: { build: "prisma generate && next build" },
+      }),
+    });
+    await captureSandboxSnapshot(entry.state.id, src);
+
+    let bootedSb: FakeSandbox | undefined;
+    const origBoot = provider.boot.bind(provider);
+    provider.boot = async (runId, envVars) => {
+      const sb = (await origBoot(runId, envVars)) as FakeSandbox;
+      bootedSb = sb;
+      sb.execArgv = async (argv) => {
+        sb.execCalls.push(argv);
+        if (argv[0] === "npm" && argv[1] === "run" && argv[2] === "build") {
+          return {
+            exitCode: 1,
+            stdout: "Prisma update available banner",
+            stderr: `REAL ERROR: Can't resolve 'stripe' ${"x".repeat(700)}`,
+            durationMs: 1,
+            timedOut: false,
+          };
+        }
+        return { exitCode: 0, stdout: "", stderr: "", durationMs: 1, timedOut: false };
+      };
+      return sb;
+    };
+
+    try {
+      const res = await app.request(`/api/runs/${entry.state.id}/wake`, {
+        method: "POST",
+        headers: { cookie },
+      });
+      expect(res.status).toBe(202);
+      await waitFor(() => !entry.transitionBusy && entry.state.phase === "FAILED");
+      expect(bootedSb?.destroyed).toBe(true);
+      expect(entry.state.sandboxState).toBe("DESTROYED");
+      expect(entry.state.previewUrl).toBeUndefined();
+      expect(entry.state.error).toContain("x".repeat(20));
+      expect(entry.state.error).not.toContain("Prisma update available banner");
+    } finally {
+      provider.boot = origBoot;
+    }
+  });
+});

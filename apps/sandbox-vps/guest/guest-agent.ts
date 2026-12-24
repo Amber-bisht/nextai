@@ -1,8 +1,10 @@
 import { Hono } from "hono";
 import { timingSafeEqual } from "node:crypto";
 import {
+  closeSync,
   existsSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   rmSync,
@@ -616,20 +618,41 @@ export function createGuestApp(opts: GuestAppOptions = {}): Hono {
       throw new GuestError("Invalid port");
     }
     const targetPort = String(targetPortNum);
-    const proc = Bun.spawn(["./node_modules/.bin/next", "start", "-p", targetPort, "-H", "0.0.0.0"], {
-      cwd: WORKSPACE,
-      env: childEnv(),
-      stdin: "ignore",
-      stdout: "ignore",
-      stderr: "ignore",
-      detached: true,
-    });
+    const previewLogPath = "/tmp/next-preview.log";
+    const logFd = openSync(previewLogPath, "w");
+    let proc: ReturnType<typeof Bun.spawn>;
+    try {
+      proc = Bun.spawn(["./node_modules/.bin/next", "start", "-p", targetPort, "-H", "0.0.0.0"], {
+        cwd: WORKSPACE,
+        env: childEnv(),
+        stdin: "ignore",
+        stdout: logFd,
+        stderr: logFd,
+        detached: true,
+      });
+    } finally {
+      closeSync(logFd);
+    }
     previewProc = proc;
+
+    const readTail = () => {
+      try {
+        return readFileSync(previewLogPath, "utf8").trim().slice(-800);
+      } catch {
+        return "";
+      }
+    };
 
     for (let i = 0; i < 60; i++) {
       if (proc.exitCode !== null) {
         previewProc = null;
-        return c.json({ error: `Next.js server exited prematurely (code ${proc.exitCode}).` }, 500);
+        const tail = readTail();
+        return c.json(
+          {
+            error: `Next.js server exited prematurely (code ${proc.exitCode}).${tail ? `\n${tail}` : ""}`,
+          },
+          500,
+        );
       }
       const res = await fetch(`http://127.0.0.1:${targetPort}/api/health`).catch(() => null);
       if (res?.ok) return c.json({ ok: true });
@@ -637,7 +660,13 @@ export function createGuestApp(opts: GuestAppOptions = {}): Hono {
     }
     killGroup(proc.pid);
     previewProc = null;
-    return c.json({ error: "Next.js server inside Firecracker VM failed to start." }, 500);
+    const tail = readTail();
+    return c.json(
+      {
+        error: `Next.js server failed to respond on :${targetPort}/api/health.${tail ? `\n${tail}` : ""}`,
+      },
+      500,
+    );
   });
 
   app.post("/server/stop", async (c) => {

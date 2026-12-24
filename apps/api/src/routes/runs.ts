@@ -776,15 +776,88 @@ async function resolveRunRuntimeEnv(
   return { userEnv, runtimeEnv };
 }
 
+const MISSING_DEPS_CHECK_SCRIPT =
+  'const fs=require("fs"),p=require("path"),pkg=JSON.parse(fs.readFileSync("package.json","utf8"));' +
+  'const deps={...(pkg.dependencies||{}),...(pkg.devDependencies||{})};' +
+  'const missing=Object.keys(deps).filter(k=>!fs.existsSync(p.join("node_modules",k,"package.json")));' +
+  'if(missing.length){console.log(missing.join("\\n"));process.exit(1);}';
+
+/**
+ * Installs any packages declared in the restored snapshot's `package.json` that are absent
+ * from the base container image's `node_modules`. Skips instantly when everything is present.
+ */
+async function syncMissingSnapshotDeps(
+  sandbox: SandboxInstance,
+  onStatus?: (msg: string) => void,
+): Promise<string[]> {
+  let pkgText: string;
+  try {
+    pkgText = await sandbox.readFile("package.json");
+  } catch {
+    return [];
+  }
+  if (!pkgText.trim()) return [];
+
+  const check = await sandbox.execArgv(["node", "-e", MISSING_DEPS_CHECK_SCRIPT], {
+    timeoutMs: 15_000,
+  });
+  if (check.exitCode === 0) return [];
+
+  const missing = check.stdout
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (missing.length === 0) return [];
+
+  onStatus?.(`Installing missing packages (${missing.join(", ")})...`);
+  let install = await sandbox.execArgv(
+    ["npm", "install", "--include=dev", "--no-audit", "--no-fund", "--ignore-scripts"],
+    { timeoutMs: 120_000 },
+  );
+  if (install.exitCode !== 0) {
+    const combined = `${install.stdout}\n${install.stderr}`;
+    if (/\bERESOLVE\b|unable to resolve dependency tree|peer\s+react/i.test(combined)) {
+      install = await sandbox.execArgv(
+        [
+          "npm",
+          "install",
+          "--include=dev",
+          "--no-audit",
+          "--no-fund",
+          "--ignore-scripts",
+          "--legacy-peer-deps",
+        ],
+        { timeoutMs: 120_000 },
+      );
+    }
+  }
+  if (install.exitCode !== 0) {
+    const tail = `${install.stdout}\n${install.stderr}`.trim().slice(-600);
+    throw new Error(`Failed to install snapshot dependencies (${missing.join(", ")}): ${tail}`);
+  }
+  return missing;
+}
+
+function buildHasPrismaGenerate(pkgText: string | null): boolean {
+  if (!pkgText) return false;
+  try {
+    const pkg = JSON.parse(pkgText) as { scripts?: Record<string, string> };
+    return Boolean(pkg.scripts?.build && /\bprisma\s+generate\b/.test(pkg.scripts.build));
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Makes sure the run has a live sandbox for a follow-up (H1 / H9 / E1). A live handle is kept as is.
  * Otherwise a new sandbox is booted and the snapshot restored (the new sandbox is destroyed if the
  * restore fails), then the Supabase runtime env is fetched and written with the user's secrets.
- * Returns that env so it can be passed to `iterate` as `runtimeEnv`.
+ * Missing npm dependencies from the snapshot's package.json are installed automatically so builds
+ * and follow-ups don't fail on a fresh container image.
  */
 export async function ensureLiveSandbox(
   entry: StoredRun,
-  opts: { supabaseToken?: string },
+  opts: { supabaseToken?: string; onStatus?: (msg: string) => void },
 ): Promise<{ rehydrated: boolean; runtimeEnv?: Record<string, string> }> {
   const runId = entry.state.id;
   if (entry.sandbox) {
@@ -821,6 +894,7 @@ export async function ensureLiveSandbox(
     if (Object.keys(sandboxEnv).length > 0) {
       await booted.writeEnvFiles(sandboxEnv);
     }
+    await syncMissingSnapshotDeps(booted, opts.onStatus);
   } catch (err) {
     await booted.destroy().catch(() => {});
     entry.state.sandboxState = "DESTROYED";
@@ -2771,27 +2845,60 @@ runsRoute.post("/:id/wake", async (c) => {
   const supabaseToken = await resolveRunSupabaseToken(c, id, session.googleUser.email);
   void (async () => {
     try {
-      appendRunEvent(entry.state, "BOOT_SANDBOX", "Waking preview sandbox...");
-      await ensureLiveSandbox(entry, { supabaseToken });
+      entry.state.error = undefined;
+      entry.state.previewUrl = undefined;
+      emitRunEvent(entry, "BOOT_SANDBOX", "Waking preview sandbox...");
+      const { rehydrated } = await ensureLiveSandbox(entry, {
+        supabaseToken,
+        onStatus: (msg) => emitRunEvent(entry, "BOOT_SANDBOX", msg),
+      });
       if (!entry.sandbox) {
         throw new Error("Sandbox failed to boot");
       }
-      await entry.sandbox.execArgv(["npx", "prisma", "generate"], { timeoutMs: 60_000 }).catch(() => {});
-      const buildRes = await entry.sandbox.execArgv(["npm", "run", "build"], { timeoutMs: 120_000 });
+      if (!rehydrated) {
+        await syncMissingSnapshotDeps(entry.sandbox, (msg) =>
+          emitRunEvent(entry, "BOOT_SANDBOX", msg),
+        );
+      }
+
+      const pkgText = await entry.sandbox.readFile("package.json").catch(() => null);
+      if (!buildHasPrismaGenerate(pkgText)) {
+        const schema = await entry.sandbox.readFile("prisma/schema.prisma").catch(() => null);
+        if (schema) {
+          emitRunEvent(entry, "BOOT_SANDBOX", "Generating Prisma client...");
+          await entry.sandbox.execArgv(["npx", "prisma", "generate"], { timeoutMs: 60_000 });
+        }
+      }
+
+      emitRunEvent(entry, "BOOT_SANDBOX", "Building preview bundle...");
+      const buildRes = await entry.sandbox.execArgv(["npm", "run", "build"], {
+        timeoutMs: 120_000,
+        env: { NEXTAI_SKIP_BUILD_TYPECHECK: "1" },
+      });
       if (buildRes.exitCode !== 0) {
-        throw new Error(`Build failed while waking preview: ${(buildRes.stderr || buildRes.stdout).slice(0, 400)}`);
+        const tail = `${buildRes.stdout}\n${buildRes.stderr}`.trim().slice(-600);
+        throw new Error(`Build failed while waking preview: ${tail || `exit ${buildRes.exitCode}`}`);
       }
-      if (!entry.server) {
-        entry.server = await entry.sandbox.startServer();
-      }
+
+      emitRunEvent(entry, "BOOT_SANDBOX", "Starting live preview server...");
+      entry.server = await entry.sandbox.startServer();
       entry.state.previewUrl = entry.server.previewUrl;
       entry.state.sandboxState = "RUNNING";
-      appendRunEvent(entry.state, "READY", "Live preview is awake.");
-      await savePersistedRunState(entry.state);
+      entry.state.error = undefined;
+      emitRunEvent(entry, "READY", `Live preview is awake at ${entry.state.previewUrl}.`);
+      await persistFinalState(entry);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      appendRunEvent(entry.state, "FAILED", `Wake preview failed: ${msg}`);
-      await savePersistedRunState(entry.state).catch(() => {});
+      const msg = redactConnectionSecrets(err instanceof Error ? err.message : String(err));
+      // Tear down the failed sandbox so an orphaned task with dead :3000 doesn't stay billing.
+      const broken = entry.sandbox;
+      entry.sandbox = undefined;
+      entry.server = undefined;
+      entry.state.previewUrl = undefined;
+      entry.state.sandboxState = "DESTROYED";
+      entry.state.error = `Wake preview failed: ${msg}`;
+      await broken?.destroy().catch(() => {});
+      emitRunEvent(entry, "FAILED", entry.state.error);
+      await persistFinalState(entry).catch(() => {});
     } finally {
       entry.transitionBusy = false;
     }

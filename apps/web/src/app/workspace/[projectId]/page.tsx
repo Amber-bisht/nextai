@@ -706,8 +706,12 @@ export default function WorkspacePage() {
       }
       if (res.data?.previewUrl) {
         setPreviewUrl(res.data.previewUrl);
+        setPreviewReloadKey((k) => k + 1);
+      } else {
+        setPreviewUrl(null);
+        setCurrentPhase("BOOT_SANDBOX");
       }
-      setPreviewReloadKey((k) => k + 1);
+      openStream();
       void syncNow();
     } finally {
       setWakingPreview(false);
