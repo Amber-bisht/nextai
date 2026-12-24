@@ -2768,24 +2768,31 @@ runsRoute.post("/:id/wake", async (c) => {
   }
 
   entry.transitionBusy = true;
-  try {
-    const supabaseToken = await resolveRunSupabaseToken(c, id, session.googleUser.email);
-    await ensureLiveSandbox(entry, { supabaseToken });
-    if (!entry.sandbox) {
-      return c.json({ error: "Sandbox failed to boot" }, 503);
+  const supabaseToken = await resolveRunSupabaseToken(c, id, session.googleUser.email);
+  void (async () => {
+    try {
+      appendRunEvent(entry.state, "BOOT_SANDBOX", "Waking preview sandbox...");
+      await ensureLiveSandbox(entry, { supabaseToken });
+      if (!entry.sandbox) {
+        throw new Error("Sandbox failed to boot");
+      }
+      if (!entry.server) {
+        entry.server = await entry.sandbox.startServer();
+      }
+      entry.state.previewUrl = entry.server.previewUrl;
+      entry.state.sandboxState = "RUNNING";
+      appendRunEvent(entry.state, "READY", "Live preview is awake.");
+      await savePersistedRunState(entry.state);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      appendRunEvent(entry.state, "FAILED", `Wake preview failed: ${msg}`);
+      await savePersistedRunState(entry.state).catch(() => {});
+    } finally {
+      entry.transitionBusy = false;
     }
-    if (!entry.server) {
-      entry.server = await entry.sandbox.startServer();
-    }
-    entry.state.previewUrl = entry.server.previewUrl;
-    entry.state.sandboxState = "RUNNING";
-    await savePersistedRunState(entry.state);
-    return c.json({ ok: true, previewUrl: entry.state.previewUrl });
-  } catch (err) {
-    return sandboxErrorResponse(c, err);
-  } finally {
-    entry.transitionBusy = false;
-  }
+  })();
+
+  return c.json({ ok: true, status: "WAKING" }, 202);
 });
 
 runsRoute.get("/:id/files", async (c) => {
